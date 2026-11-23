@@ -54,7 +54,9 @@ use oxidefs_core::cabi::{
     dmu_get_stream_hdrtype, drr_object_payload_size, drr_spill_payload_size,
     drr_write_payload_size, DmuReplayRecord, DrrBegin, DrrEnd, DrrFree, DrrFreeobjects, DrrObject,
     DrrObjectRange, DrrRedact, DrrSpill, DrrWrite, DrrWriteByref, DrrWriteEmbedded, ZioCksum,
-    DMU_BACKUP_MAGIC, DMU_COMPOUNDSTREAM, DRR_BEGIN, DRR_END, DRR_NUMTYPES,
+    DMU_BACKUP_MAGIC, DMU_COMPOUNDSTREAM, DRR_BEGIN, DRR_END, DRR_FREE, DRR_FREEOBJECTS,
+    DRR_NUMTYPES, DRR_OBJECT, DRR_OBJECT_RANGE, DRR_REDACT, DRR_SPILL, DRR_WRITE, DRR_WRITE_BYREF,
+    DRR_WRITE_EMBEDDED,
 };
 use oxidefs_kernel::fdio::{FdIo, FdIoError};
 
@@ -409,13 +411,44 @@ impl<Io: FdIo> StreamWriter<Io> {
 // ─────────────────────────────────────────────────────────────────────
 
 /// A record read from the stream: the parsed 312-byte header plus its
-/// payload bytes (empty when `drr_payloadlen == 0`).
+/// payload bytes (empty for the record types C reads with a zero-length
+/// payload).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecvRecord {
     /// The record header (interpret `header.drr_u` via `as_drr_*`).
     pub header: DmuReplayRecord,
     /// The payload bytes that followed the header.
     pub payload: Vec<u8>,
+}
+
+/// The wire length of `header`'s payload (C `receive_read_record`):
+/// derived from the record **type**, never from `drr_payloadlen` — the C
+/// sender (`dmu_send.c` `dump_record`) does not set `drr_payloadlen` for
+/// any non-BEGIN record at all (only `dmu_send_begin` writes it, and only
+/// for a non-empty BEGIN nvlist), so trusting it for anything else reads
+/// zero bytes and silently desyncs the whole stream (every later header
+/// is parsed out of payload bytes).
+///
+/// `None` marks a record this C build's `receive_read_record` rejects via
+/// its `default:` → EINVAL (`DRR_WRITE_BYREF` was removed upstream).
+fn record_payload_size(header: &DmuReplayRecord) -> Option<u64> {
+    match header.drr_type {
+        // C `dmu_recv_begin`: `payloadlen = drr_begin->drr_payloadlen`.
+        DRR_BEGIN => Some(header.drr_payloadlen as u64),
+        DRR_OBJECT => Some(drr_object_payload_size(&header.as_drr_object())),
+        DRR_WRITE => Some(drr_write_payload_size(&header.as_drr_write())),
+        DRR_SPILL => Some(drr_spill_payload_size(&header.as_drr_spill())),
+        // C `receive_read_record` reads `P2ROUNDUP(drr_psize, 8)` bytes.
+        DRR_WRITE_EMBEDDED => {
+            let e = header.as_drr_write_embedded();
+            Some(((e.drr_psize as u64) + 7) & !7)
+        }
+        // C `receive_read_record` passes a zero-length payload.
+        DRR_FREEOBJECTS | DRR_FREE | DRR_END | DRR_OBJECT_RANGE | DRR_REDACT => Some(0),
+        // `DRR_WRITE_BYREF` (and anything the phase check above missed):
+        // C has no case for it → EINVAL.
+        DRR_WRITE_BYREF | _ => None,
+    }
 }
 
 /// `zfs receive`-side codec: reads records from `fd`, verifying the
@@ -558,8 +591,16 @@ impl<Io: FdIo> StreamReader<Io> {
             &hdr[DmuReplayRecord::CHECKSUM_ABS_OFFSET..],
         );
 
-        // The payload (C `receive_read` of `drr_payloadlen` bytes).
-        let payload_len = header.drr_payloadlen as usize;
+        // The payload (C `receive_read_record`): sized from the record
+        // type. `drr_payloadlen` is only valid for `DRR_BEGIN` — the C
+        // sender leaves it zero for every other record, and a wrong size
+        // here desyncs the entire stream.
+        let payload_len = match record_payload_size(&header) {
+            Some(n) => n as usize,
+            // C `receive_read_record` `default:` → EINVAL (e.g. a
+            // `DRR_WRITE_BYREF`, removed upstream).
+            None => return Err(StreamError::InvalidRecordSequence),
+        };
         let payload = if payload_len == 0 {
             Vec::new()
         } else {
@@ -811,6 +852,123 @@ mod tests {
             rec.as_drr_end().drr_checksum.zc_word,
             fletcher4_compute(&wire[..end_off]).as_words()
         );
+    }
+
+    // ── C parity: `drr_payloadlen` is zero for non-BEGIN records ──
+
+    /// Zero `drr_payloadlen` (header offset 4) at the given header
+    /// offsets, then recompute the stored checksum tails — the C sender
+    /// (`dmu_send.c` `dump_record`) never sets the field for non-BEGIN
+    /// records, and a fresh full send's BEGIN has an empty nvlist. The
+    /// field lies in the leading 280 bytes that every later record's tail
+    /// covers, so zero-then-recompute (in stream order) reproduces the C
+    /// forward pass exactly.
+    fn zero_payloadlen(wire: &mut [u8], header_offsets: &[usize]) {
+        use crate::chksum::fletcher4_compute;
+
+        for &off in header_offsets {
+            wire[off + 4..off + 8].copy_from_slice(&[0u8; 4]);
+        }
+
+        let store = |wire: &mut [u8], pos: usize, words: [u64; 4]| {
+            for i in 0..4usize {
+                wire[pos + i * 8..pos + i * 8 + 8].copy_from_slice(&words[i].to_ne_bytes());
+            }
+        };
+
+        for &off in header_offsets {
+            if wire[off] as u32 == DRR_END {
+                // `drr_end.drr_checksum`: everything before the END header.
+                let ck = fletcher4_compute(&wire[..off]);
+                store(wire, off + 8, ck.as_words());
+            }
+            if wire[off] as u32 != DRR_BEGIN {
+                // The stored tail: everything before the tail itself.
+                let tail = fletcher4_compute(&wire[..off + DmuReplayRecord::CHECKSUM_ABS_OFFSET]);
+                store(
+                    wire,
+                    off + DmuReplayRecord::CHECKSUM_ABS_OFFSET,
+                    tail.as_words(),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn c_sender_leaves_payloadlen_zero() {
+        // The C sender leaves `drr_payloadlen == 0` on every record:
+        // the reader must size each payload from the record type (C
+        // `receive_read_record`), or it desyncs the stream at the first
+        // `DRR_WRITE`.
+        let mut wire = build_wire(); // BEGIN, OBJECT (16 B), WRITE (8 B), END
+        zero_payloadlen(
+            &mut wire,
+            &[
+                0usize,                         // BEGIN
+                DmuReplayRecord::SIZE,          // OBJECT
+                2 * DmuReplayRecord::SIZE + 16, // WRITE
+                3 * DmuReplayRecord::SIZE + 24, // END
+            ],
+        );
+        let rio = MemFdIo::new();
+        rio.register(FD, wire);
+        let recs = read_all(rio);
+        assert_eq!(recs.len(), 4);
+        assert_eq!(recs[1].header.drr_payloadlen, 0, "wire carries zero");
+        assert_eq!(
+            recs[1].payload,
+            vec![0xABu8; 16],
+            "OBJECT bonus sized from the record type"
+        );
+        assert_eq!(recs[2].header.drr_payloadlen, 0, "wire carries zero");
+        assert_eq!(
+            recs[2].payload,
+            vec![1u8, 2, 3, 4, 5, 6, 7, 8],
+            "WRITE data sized from the record type"
+        );
+    }
+
+    #[test]
+    fn c_sender_x01_sa_bonus_and_write() {
+        // The X01 shape: a C ZPL znode (bonustype `DMU_OT_SA`, bonuslen
+        // 176) followed by its data write (lsize 1024) — the records
+        // that failed with `invalid argument` while payloads were sized
+        // from `drr_payloadlen`.
+        let io = MemFdIo::new();
+        io.register(FD, Vec::new());
+        let mut o = test_object();
+        o.drr_bonustype = 44; // DMU_OT_SA
+        o.drr_bonuslen = 176;
+        let bonus: Vec<u8> = (0..176u16).map(|i| (i % 251) as u8).collect();
+        let mut wrec = test_write();
+        wrec.drr_logical_size = 1024;
+        let data: Vec<u8> = (0..1024u16).map(|i| (i % 251) as u8).collect();
+        let mut w = StreamWriter::new(io, FD);
+        w.write_begin(&test_begin(), &[]).expect("BEGIN");
+        w.write_object(&o, &bonus).expect("OBJECT");
+        w.write_write(&wrec, &data).expect("WRITE");
+        w.write_end(&test_end()).expect("END");
+        let mut wire = w.into_inner().written(FD);
+        zero_payloadlen(
+            &mut wire,
+            &[
+                0usize,                                                         // BEGIN
+                DmuReplayRecord::SIZE,                                          // OBJECT
+                DmuReplayRecord::SIZE + 176 + DmuReplayRecord::SIZE,            // WRITE
+                DmuReplayRecord::SIZE + 176 + 2 * DmuReplayRecord::SIZE + 1024, // END
+            ],
+        );
+        let rio = MemFdIo::new();
+        rio.register(FD, wire);
+        let recs = read_all(rio);
+        assert_eq!(recs.len(), 4);
+        assert_eq!(recs[1].header.as_drr_object(), o);
+        assert_eq!(recs[1].payload, bonus, "176-byte SA bonus intact");
+        assert_eq!(recs[2].header.as_drr_write(), wrec);
+        assert_eq!(recs[2].payload, data, "1024-byte write intact");
+        // `read_all` also consumed through `DRR_END` — verifying the END
+        // checksum against the running state folded over the correctly
+        // sized payloads — and then saw a clean EOF.
     }
 
     // ── checksum failures ──

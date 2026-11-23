@@ -44,6 +44,38 @@ fn allocate_validates_and_sets_phys() {
 }
 
 #[test]
+fn allocate_accepts_a_c_zpl_sa_bonus() {
+    // C-parity (W5.4 X01 `zfs→oxide` receive fix): a C ZPL dataset's znode
+    // carries a `DMU_OT_SA` bonus type with a **non-empty** SA attribute
+    // region (size / mtime / ACL). C's `dnode_allocate` / `dnode_reallocate`
+    // ASSERTs accept that pairing (`bonustype != DMU_OT_NONE && bonuslen !=
+    // 0`, `module/zfs/dnode.c`); the old check (`SA` → zero length only)
+    // rejected it with `EINVAL` — the root cause of the X01 direction-B
+    // receive failure.
+    let dn = Dnode::new(OS, OBJ, 4096);
+    dn.allocate(TXG, ot::ZNODE, DBLKSZ, ot::SA, 168).unwrap();
+    assert_eq!(dn.phys().dn_bonustype, ot::SA);
+    assert_eq!(dn.phys().dn_bonuslen, 168);
+    assert_eq!(
+        dn.phys().dn_nblkptr,
+        1,
+        "a bonus-holding dnode carries one blkptr"
+    );
+    // `DMU_OT_NONE` still requires an empty bonus (C parity).
+    let bad = Dnode::new(OS, OBJ, 4096);
+    assert_eq!(
+        bad.allocate(TXG, ot::ZNODE, DBLKSZ, ot::NONE, 168),
+        Err(Error::InvalidArgument)
+    );
+    // A non-`NONE`/`SA`/`UINT64_METADATA` bonus type still requires a length.
+    let bad2 = Dnode::new(OS, OBJ, 4096);
+    assert_eq!(
+        bad2.allocate(TXG, ot::ZNODE, DBLKSZ, ot::UINT64_OTHER, 0),
+        Err(Error::InvalidArgument)
+    );
+}
+
+#[test]
 fn bonus_dnode_carries_exactly_one_blkptr() {
     // C locates the bonus at `core(64) + dn_nblkptr * sizeof(blkptr_t)`;
     // K2 anchors it after exactly one blkptr (fixed tail offset). So every
@@ -142,5 +174,19 @@ fn reallocate_requires_allocated_and_empty() {
     assert_eq!(
         dn.reallocate(TXG, ot::ZVOL, 512, ot::NONE, 0),
         Err(Error::NotSupported)
+    );
+
+    // A pending deferred free armed by `free_all` (the receive-reclaim
+    // path) is cancelled by the reallocate: C's reclaim leaves
+    // `dn_free_txg == 0` (only C `dnode_free` arms the gate; the reclaim
+    // uses `dnode_free_range` + `dnode_reallocate`). Left armed, the next
+    // `dnode_sync`'s free gate would destroy the just-reallocated record
+    // (the W5.4 X01 obj-34 kill — see `tests/commit.rs`).
+    let _freed = dn.free_all(TXG);
+    assert!(dn.is_freeing());
+    dn.reallocate(TXG, ot::ZVOL, 8192, ot::NONE, 0).unwrap();
+    assert!(
+        !dn.is_freeing(),
+        "a reallocated dnode is alive (C `dn_free_txg == 0`)"
     );
 }

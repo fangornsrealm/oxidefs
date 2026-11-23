@@ -691,14 +691,21 @@ impl DmuSuperblock {
     /// [`Self::alloc_block`] rotor is for DVA-stamped blocks only.
     pub fn alloc_block_top0(&mut self, size: u64) -> OxideResult<u64> {
         let asize = self.psize_to_asize(size);
-        match &self.c_space {
+        let res = match &self.c_space {
             Some(space) => space
                 .first()
                 .ok_or(Error::NoSpaceLeft)?
                 .alloc(asize)
                 .ok_or(Error::NoSpaceLeft),
             None => Ok(self.space.alloc(asize)?),
-        }
+        };
+        crate::recv_dbg!(
+            "TRC sb.alloc_block_top0 size={} asize={} -> {:?}",
+            size,
+            asize,
+            res
+        );
+        res
     }
 
     /// Free a block (see [`DmuSpace::free`]).
@@ -719,6 +726,13 @@ impl DmuSuperblock {
     /// [`Error::Corrupt`] if the C-model pool's group does not cover the
     /// offset (the block is not in this top vdev's address space).
     pub fn free_block(&mut self, vdev: u64, offset: u64, size: u64) -> OxideResult<()> {
+        crate::recv_dbg!(
+            "TRC sb.free_block vdev={} offset={} size={} asize={}",
+            vdev,
+            offset,
+            size,
+            self.psize_to_asize(size)
+        );
         let asize = self.psize_to_asize(size);
         if let Some(space) = &self.c_space {
             space.free(vdev, offset, asize)
@@ -906,6 +920,12 @@ impl DmuSuperblock {
                 }
             }
         }
+        crate::recv_dbg!(
+            "TRC sb.alloc_block_replicas size={} copies={} -> {:?}",
+            size,
+            copies,
+            dvas
+        );
         Ok(dvas)
     }
 
@@ -1042,6 +1062,12 @@ impl DmuSuperblock {
         // so it must live on the first top: a rotor pick on a later top would
         // leave the record unreadable / un-freeable through the RAW path.
         let fresh = self.alloc_block_top0(DNODE_BYTES)?;
+        crate::recv_dbg!(
+            "TRC sb.cow_c_view os={} obj={} fresh_home={}",
+            os_id,
+            objid,
+            fresh
+        );
         write_raw(fresh, record, txg, executor)?;
         self.objset_mut(os_id)
             .expect("objset record present")

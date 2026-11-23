@@ -70,6 +70,21 @@ macro_rules! p07ab {
     }};
 }
 
+/// W5.4 cross-backend receive trace. Silent by default (the `ofs` CLI is
+/// silent on success); set `OFS_DEBUG_RECV` in the environment to re-enable
+/// the per-record receive traces (record type / object id / the fields the
+/// structural checks inspect, and the specific check that rejects a record).
+/// The forensics hook for the `zfs→oxide` receive (X01 direction B).
+#[macro_export]
+macro_rules! recv_dbg {
+    ($($arg:tt)*) => {{
+        #[cfg(not(feature = "no_std"))]
+        if std::env::var_os("OFS_DEBUG_RECV").is_some() {
+            eprintln!($($arg)*);
+        }
+    }};
+}
+
 // Convenience re-exports.
 pub use arc::{
     arc_cksum_compute, arc_cksum_is_equal, arc_cksum_verify, ArcCache, ArcError, ArcStats, Buf,

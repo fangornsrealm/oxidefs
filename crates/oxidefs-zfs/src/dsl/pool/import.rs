@@ -124,13 +124,273 @@ pub(super) fn c_props_zap_entry(props: &mut DslProps, name: &str, value: &[u8]) 
     Ok(())
 }
 
-/// A C props-ZAP value for property `base`: a registry integer property
-/// keeps its 8-byte little-endian value, and so does an unknown 8-byte
-/// value (C's index-type properties outside the MVP registry are stored as
-/// 8-byte integers); everything else is the raw byte string, with C's
+/// Decode a C **index-kind** dataset prop's props-ZAP record (Klara 2.4.4's
+/// `zfs_prop_init` registers these via `zprop_register_index`,
+/// `module/zcommon/zfs_prop.c:412-573`) to the name C's
+/// `zprop_index_to_string` produces (the first table entry with a matching
+/// value wins, `zprop_common.c:351-358`). Their records are the u64 **index**
+/// into the prop's `zprop_index_t` table, not a C string (observed on a live
+/// pool: `zfs create -o compression=off` stores index 2 =
+/// `ZIO_COMPRESS_OFF`; C's `zfs get` maps 2 back to `off`).
+///
+/// `None` when the prop is not index-kind in C or the index is outside its
+/// table — the caller keeps the raw-bytes fallback, which the P3.1 gate
+/// refuses as unmodeled (never decode to a modeled name a C pool never
+/// meant).
+///
+/// The values are transcribed from Klara 2.4.4 (the C parity target):
+/// the tables `zfs_prop.c:84-410`; `zio.h:95-123` (`ZIO_CHECKSUM_*`,
+/// `ZIO_CHECKSUM_VERIFY` = 1 << 8) and `zio.h:170` (`ZIO_COMPLEVEL_ZSTD(
+/// level)` = `ZIO_COMPRESS_ZSTD | (level << SPA_COMPRESSBITS)`,
+/// `SPA_COMPRESSBITS` 7, `spa.h:102`); `zio_compress.h:42-121` (the
+/// `zio_compress` and `zio_zstd_levels` enums); `fs/zfs.h:484-580`
+/// (`ZFS_CANMOUNT_*` / `ZFS_LOGBIAS_*` / `ZFS_CACHE_*` / `ZFS_SYNC_*` /
+/// `ZFS_XATTR_*` / `ZFS_DNSIZE_*` / `ZFS_REDUNDANT_METADATA_*` /
+/// `ZFS_VOLMODE_*` / `ZFS_DIRECT_*` / `ZFS_KEYFORMAT_*` /
+/// `ZFS_PREFETCH_*`) and `fs/zfs.h:1966-1975` (`ZIO_CRYPT_*`);
+/// `zfs_ioctl.h:60-74` (`ZFS_SNAPDIR_*` / `ZFS_SNAPDEV_*` / `ZFS_ACLTYPE_*`)
+/// and `zfs_ioctl.h:494-496` (`ZFS_CASE_*`); `zfs_acl.h:198-203`
+/// (`ZFS_ACL_*`); `u8_textprep.h:56-70` (`U8_TEXTPREP_*`) and
+/// `fs/zfs.h:692` (`ZPL_VERSION` = 5).
+pub(super) fn c_index_prop_name(prop: &str, index: u64) -> Option<&'static str> {
+    /// `ZIO_COMPLEVEL_ZSTD(level)` = `16 | (level << 7)` (`zio.h:170`).
+    const fn zstd_level(level: u64) -> u64 {
+        16 | (level << 7)
+    }
+    // C's `boolean_table` { off: 0, on: 1 } (`zfs_prop.c:318`).
+    const BOOL: &[(u64, &str)] = &[(0, "off"), (1, "on")];
+    // C's `checksum_table` (`zfs_prop.c:84`) over `ZIO_CHECKSUM_*`.
+    const CHECKSUM: &[(u64, &str)] = &[
+        (1, "on"),
+        (2, "off"),
+        (6, "fletcher2"),
+        (7, "fletcher4"),
+        (8, "sha256"),
+        (10, "noparity"),
+        (11, "sha512"),
+        (12, "skein"),
+        (13, "edonr"),
+        (14, "blake3"),
+    ];
+    // C's `dedup_table` (`zfs_prop.c:98`): `ZIO_CHECKSUM_*` values, the
+    // `*,verify` names or-ed with `ZIO_CHECKSUM_VERIFY` (256).
+    const DEDUP: &[(u64, &str)] = &[
+        (1, "on"),
+        (2, "off"),
+        (257, "verify"),
+        (8, "sha256"),
+        (264, "sha256,verify"),
+        (11, "sha512"),
+        (267, "sha512,verify"),
+        (12, "skein"),
+        (268, "skein,verify"),
+        (269, "edonr,verify"),
+        (14, "blake3"),
+        (270, "blake3,verify"),
+    ];
+    // C's `compress_table` (`zfs_prop.c:119`) over `zio_compress`
+    // (`zio_compress.h:42`); the `zstd*` rows are `ZIO_COMPLEVEL_ZSTD`
+    // (the zstd-level `zio_zstd_levels` enum: 1-19, 103-123).
+    const COMPRESS: &[(u64, &str)] = &[
+        (1, "on"),
+        (2, "off"),
+        (3, "lzjb"),
+        (5, "gzip-1"),
+        (6, "gzip-2"),
+        (7, "gzip-3"),
+        (8, "gzip-4"),
+        (9, "gzip-5"),
+        (10, "gzip"),
+        (11, "gzip-7"),
+        (12, "gzip-8"),
+        (13, "gzip-9"),
+        (14, "zle"),
+        (15, "lz4"),
+        (16, "zstd"),
+        (zstd_level(1), "zstd-1"),
+        (zstd_level(2), "zstd-2"),
+        (zstd_level(3), "zstd-3"),
+        (zstd_level(4), "zstd-4"),
+        (zstd_level(5), "zstd-5"),
+        (zstd_level(6), "zstd-6"),
+        (zstd_level(7), "zstd-7"),
+        (zstd_level(8), "zstd-8"),
+        (zstd_level(9), "zstd-9"),
+        (zstd_level(10), "zstd-10"),
+        (zstd_level(11), "zstd-11"),
+        (zstd_level(12), "zstd-12"),
+        (zstd_level(13), "zstd-13"),
+        (zstd_level(14), "zstd-14"),
+        (zstd_level(15), "zstd-15"),
+        (zstd_level(16), "zstd-16"),
+        (zstd_level(17), "zstd-17"),
+        (zstd_level(18), "zstd-18"),
+        (zstd_level(19), "zstd-19"),
+        // `zstd-fast` is `ZIO_COMPLEVEL_ZSTD(ZIO_ZSTD_LEVEL_FAST_1)` (the
+        // `FAST_DEFAULT`) and `zstd-fast-1` carries the same value — the
+        // first table entry wins. `FAST_2`…`FAST_1000` are 104…123.
+        (zstd_level(103), "zstd-fast"),
+        (zstd_level(104), "zstd-fast-2"),
+        (zstd_level(105), "zstd-fast-3"),
+        (zstd_level(106), "zstd-fast-4"),
+        (zstd_level(107), "zstd-fast-5"),
+        (zstd_level(108), "zstd-fast-6"),
+        (zstd_level(109), "zstd-fast-7"),
+        (zstd_level(110), "zstd-fast-8"),
+        (zstd_level(111), "zstd-fast-9"),
+        (zstd_level(112), "zstd-fast-10"),
+        (zstd_level(113), "zstd-fast-20"),
+        (zstd_level(114), "zstd-fast-30"),
+        (zstd_level(115), "zstd-fast-40"),
+        (zstd_level(116), "zstd-fast-50"),
+        (zstd_level(117), "zstd-fast-60"),
+        (zstd_level(118), "zstd-fast-70"),
+        (zstd_level(119), "zstd-fast-80"),
+        (zstd_level(120), "zstd-fast-90"),
+        (zstd_level(121), "zstd-fast-100"),
+        (zstd_level(122), "zstd-fast-500"),
+        (zstd_level(123), "zstd-fast-1000"),
+    ];
+    // C's `crypto_table` (`zfs_prop.c:219`) over `ZIO_CRYPT_*`.
+    const CRYPTO: &[(u64, &str)] = &[
+        (1, "on"),
+        (2, "off"),
+        (3, "aes-128-ccm"),
+        (4, "aes-192-ccm"),
+        (5, "aes-256-ccm"),
+        (6, "aes-128-gcm"),
+        (7, "aes-192-gcm"),
+        (8, "aes-256-gcm"),
+    ];
+    // C's `sync_table` (`zfs_prop.c:358`) over `ZFS_SYNC_*`.
+    const SYNC: &[(u64, &str)] = &[(0, "standard"), (1, "always"), (2, "disabled")];
+    // C's `snapdir_table` / `snapdev_table` (`zfs_prop.c:239-250`).
+    const SNAPDIR: &[(u64, &str)] = &[(0, "hidden"), (1, "visible"), (2, "disabled")];
+    const SNAPDEV: &[(u64, &str)] = &[(0, "hidden"), (1, "visible")];
+    // C's `acl_mode_table` / `acl_inherit_table` (`zfs_prop.c:252-278`)
+    // over `ZFS_ACL_*` (`zfs_acl.h:198-203`); `secure` is a deprecated
+    // alias of `restricted` (the first entry wins).
+    const ACLMODE: &[(u64, &str)] = &[
+        (0, "discard"),
+        (2, "groupmask"),
+        (3, "passthrough"),
+        (4, "restricted"),
+    ];
+    const ACLINHERIT: &[(u64, &str)] = &[
+        (0, "discard"),
+        (1, "noallow"),
+        (4, "restricted"),
+        (3, "passthrough"),
+        (5, "passthrough-x"),
+    ];
+    // C's `acltype_table` (`zfs_prop.c:260-268`); `disabled` / `noacl` /
+    // `posixacl` are deprecated aliases (first entry wins).
+    const ACLTYPE: &[(u64, &str)] = &[(0, "off"), (1, "posix"), (2, "nfsv4")];
+    // C's `case_table` (`zfs_prop.c:280-285`) over `ZFS_CASE_*`.
+    const CASE: &[(u64, &str)] = &[(0, "sensitive"), (1, "insensitive"), (2, "mixed")];
+    // C's `canmount_table` (`zfs_prop.c:337-342`) over `ZFS_CANMOUNT_*`.
+    const CANMOUNT: &[(u64, &str)] = &[(0, "off"), (1, "on"), (2, "noauto")];
+    // C's `xattr_table` (`zfs_prop.c:365-371`); `on` is a deprecated
+    // alias of `sa` (first entry wins).
+    const XATTR: &[(u64, &str)] = &[(0, "off"), (2, "sa"), (1, "dir")];
+    // C's `cache_table` (`zfs_prop.c:344-349`) over `ZFS_CACHE_*`.
+    const CACHE: &[(u64, &str)] = &[(0, "none"), (1, "metadata"), (2, "all")];
+    // C's `logbias_table` (`zfs_prop.c:331-335`) over `ZFS_LOGBIAS_*`.
+    const LOGBIAS: &[(u64, &str)] = &[(0, "latency"), (1, "throughput")];
+    // C's `dnsize_table` (`zfs_prop.c:373-382`) over `ZFS_DNSIZE_*`.
+    const DNSIZE: &[(u64, &str)] = &[
+        (0, "legacy"),
+        (1, "auto"),
+        (1024, "1k"),
+        (2048, "2k"),
+        (4096, "4k"),
+        (8192, "8k"),
+        (16384, "16k"),
+    ];
+    // C's `redundant_metadata_table` (`zfs_prop.c:384-390`).
+    const REDUNDANT: &[(u64, &str)] = &[(0, "all"), (1, "most"), (2, "some"), (3, "none")];
+    // C's `volmode_table` (`zfs_prop.c:392-400`); `geom` is a deprecated
+    // alias of `full` (first entry wins).
+    const VOLMODE: &[(u64, &str)] = &[(0, "default"), (1, "full"), (2, "dev"), (3, "none")];
+    // C's `prefetch_table` (`zfs_prop.c:351`) over `ZFS_PREFETCH_*`
+    // (`fs/zfs.h:578`).
+    const PREFETCH: &[(u64, &str)] = &[(0, "none"), (1, "metadata"), (2, "all")];
+    // C's `direct_table` (`zfs_prop.c:401`) over `ZFS_DIRECT_*`
+    // (`fs/zfs.h:551`).
+    const DIRECT: &[(u64, &str)] = &[(0, "disabled"), (1, "standard"), (2, "always")];
+    // C's `keyformat_table` (`zfs_prop.c:227`) over `ZFS_KEYFORMAT_*`
+    // (`fs/zfs.h:563`).
+    const KEYFORMAT: &[(u64, &str)] = &[(0, "none"), (1, "raw"), (2, "hex"), (3, "passphrase")];
+    // C's `normalize_table` (`zfs_prop.c:299`) over `U8_TEXTPREP_*`
+    // (`u8_textprep.h:56-70`): NFD 0x10, NFKD 0x20, NFC 0x50, NFKC 0x60.
+    const NORMALIZE: &[(u64, &str)] = &[
+        (0, "none"),
+        (16, "formD"),
+        (96, "formKC"),
+        (80, "formC"),
+        (32, "formKD"),
+    ];
+    // C's `version_table` (`zfs_prop.c:308`): `1`…`5`, `current` =
+    // `ZPL_VERSION` = 5 (`fs/zfs.h:692`; first entry wins over `5`).
+    const VERSION: &[(u64, &str)] = &[(1, "1"), (2, "2"), (3, "3"), (4, "4"), (5, "5")];
+
+    match prop {
+        "atime" | "devices" | "exec" | "nbmand" | "overlay" | "readonly" | "relatime"
+        | "setuid" | "vscan" | "zoned" => c_index_lookup(BOOL, index),
+        "checksum" => c_index_lookup(CHECKSUM, index),
+        "dedup" => c_index_lookup(DEDUP, index),
+        "compression" => c_index_lookup(COMPRESS, index),
+        "encryption" => c_index_lookup(CRYPTO, index),
+        "sync" => c_index_lookup(SYNC, index),
+        "snapdir" => c_index_lookup(SNAPDIR, index),
+        "snapdev" => c_index_lookup(SNAPDEV, index),
+        "aclmode" => c_index_lookup(ACLMODE, index),
+        "aclinherit" => c_index_lookup(ACLINHERIT, index),
+        "acltype" => c_index_lookup(ACLTYPE, index),
+        "casesensitivity" => c_index_lookup(CASE, index),
+        "canmount" => c_index_lookup(CANMOUNT, index),
+        "xattr" => c_index_lookup(XATTR, index),
+        "primarycache" | "secondarycache" => c_index_lookup(CACHE, index),
+        "logbias" => c_index_lookup(LOGBIAS, index),
+        "dnodesize" => c_index_lookup(DNSIZE, index),
+        "redundant_metadata" => c_index_lookup(REDUNDANT, index),
+        "volmode" => c_index_lookup(VOLMODE, index),
+        "prefetch" => c_index_lookup(PREFETCH, index),
+        "direct" => c_index_lookup(DIRECT, index),
+        "keyformat" => c_index_lookup(KEYFORMAT, index),
+        "normalization" => c_index_lookup(NORMALIZE, index),
+        "version" => c_index_lookup(VERSION, index),
+        "utf8only" => c_index_lookup(BOOL, index),
+        // Not index-kind in C (`mountpoint`, `sharenfs`, `origin`,
+        // `keylocation`, `keydata`, …) or outside OX's registry — the
+        // caller keeps its raw-bytes / `Int` fallback.
+        _ => None,
+    }
+}
+
+/// The first `table` entry with a matching value — C's
+/// `zprop_index_to_string` returns the first table entry it matches
+/// (`zprop_common.c:351-358`), so a deprecated alias (e.g. `xattr`'s `on` =
+/// `sa` = 2) resolves to the earlier canonical name.
+fn c_index_lookup<'a>(table: &'a [(u64, &'a str)], index: u64) -> Option<&'a str> {
+    table.iter().find(|(v, _)| *v == index).map(|(_, n)| *n)
+}
+
+/// A C props-ZAP value for property `base`: C's index-kind dataset props
+/// carry the u64 index of their `zprop_index_t` table — decoded to the
+/// table name ([`c_index_prop_name`]); a registry integer property keeps
+/// its 8-byte little-endian value, and so does an unknown 8-byte value
+/// (C's index-kind props outside OX's registry are stored as 8-byte
+/// integers); everything else is the raw byte string, with C's
 /// NUL terminator (C's string `zap_update` is `intsz=1, numints=strlen+1`)\
 /// stripped — it is not part of the value (C reads it as a C string).
 pub(super) fn c_props_zap_value(base: &str, value: &[u8]) -> OxideResult<DslPropValue> {
+    if value.len() == 8 {
+        let b: [u8; 8] = value.try_into().map_err(|_| Error::Corrupt)?;
+        if let Some(name) = c_index_prop_name(base, u64::from_le_bytes(b)) {
+            return Ok(DslPropValue::Str(name.to_string()));
+        }
+    }
     let is_int = match prop_desc(base) {
         Some(d) if d.kind == DslPropKind::Int => true,
         None => value.len() == 8,
@@ -580,3 +840,144 @@ pub(super) fn read_ds_bonus(
 // ─────────────────────────────────────────────────────────────────
 // Tests (the PLAN §6 green gate)
 // ─────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+#[cfg(not(feature = "no_std"))]
+mod tests {
+    use super::*;
+
+    fn le(v: u64) -> [u8; 8] {
+        v.to_le_bytes()
+    }
+
+    #[test]
+    fn index_decode_matches_c_tables() {
+        // `compression` (the gate-relevant one; live proof: C stored `off`
+        // as index 2, `zfs get` reads it back as `off`).
+        assert_eq!(c_index_prop_name("compression", 1), Some("on"));
+        assert_eq!(c_index_prop_name("compression", 2), Some("off"));
+        assert_eq!(c_index_prop_name("compression", 3), Some("lzjb"));
+        assert_eq!(c_index_prop_name("compression", 5), Some("gzip-1"));
+        // C's `compress_table` lists `"gzip"` before `"gzip-6"` for the same
+        // value (10) — first entry wins.
+        assert_eq!(c_index_prop_name("compression", 10), Some("gzip"));
+        assert_eq!(c_index_prop_name("compression", 13), Some("gzip-9"));
+        assert_eq!(c_index_prop_name("compression", 14), Some("zle"));
+        assert_eq!(c_index_prop_name("compression", 15), Some("lz4"));
+        assert_eq!(c_index_prop_name("compression", 16), Some("zstd"));
+        assert_eq!(
+            c_index_prop_name("compression", 16 | (1 << 7)),
+            Some("zstd-1")
+        );
+        assert_eq!(
+            c_index_prop_name("compression", 16 | (19 << 7)),
+            Some("zstd-19")
+        );
+        // zstd fast levels: `FAST_1` = 103 carries both `zstd-fast` (the
+        // `FAST_DEFAULT`) and `zstd-fast-1`; `FAST_2`…`FAST_1000` are
+        // 104…123 (`zio_zstd_levels`).
+        assert_eq!(
+            c_index_prop_name("compression", 16 | (103 << 7)),
+            Some("zstd-fast")
+        );
+        assert_eq!(
+            c_index_prop_name("compression", 16 | (104 << 7)),
+            Some("zstd-fast-2")
+        );
+        assert_eq!(
+            c_index_prop_name("compression", 16 | (112 << 7)),
+            Some("zstd-fast-10")
+        );
+        assert_eq!(
+            c_index_prop_name("compression", 16 | (113 << 7)),
+            Some("zstd-fast-20")
+        );
+        assert_eq!(
+            c_index_prop_name("compression", 16 | (121 << 7)),
+            Some("zstd-fast-100")
+        );
+        assert_eq!(
+            c_index_prop_name("compression", 16 | (122 << 7)),
+            Some("zstd-fast-500")
+        );
+        assert_eq!(
+            c_index_prop_name("compression", 16 | (123 << 7)),
+            Some("zstd-fast-1000")
+        );
+        // 124 is outside C's table (`FAST_MAX` = 123); so is `FAST` itself (102).
+        assert_eq!(c_index_prop_name("compression", 16 | (124 << 7)), None);
+        assert_eq!(c_index_prop_name("compression", 16 | (102 << 7)), None);
+        assert_eq!(c_index_prop_name("compression", 999), None);
+
+        // The other gate-relevant index props.
+        assert_eq!(c_index_prop_name("dedup", 2), Some("off"));
+        assert_eq!(c_index_prop_name("dedup", 257), Some("verify"));
+        assert_eq!(c_index_prop_name("dedup", 8 | 256), Some("sha256,verify"));
+        assert_eq!(c_index_prop_name("encryption", 2), Some("off"));
+        assert_eq!(c_index_prop_name("encryption", 8), Some("aes-256-gcm"));
+        assert_eq!(c_index_prop_name("checksum", 7), Some("fletcher4"));
+        assert_eq!(c_index_prop_name("checksum", 10), Some("noparity"));
+
+        // Boolean family + first-wins aliases.
+        assert_eq!(c_index_prop_name("atime", 0), Some("off"));
+        assert_eq!(c_index_prop_name("atime", 1), Some("on"));
+        assert_eq!(c_index_prop_name("xattr", 2), Some("sa"));
+        assert_eq!(c_index_prop_name("xattr", 1), Some("dir"));
+        assert_eq!(c_index_prop_name("volmode", 1), Some("full"));
+
+        // The rest of C's index-kind set.
+        assert_eq!(c_index_prop_name("sync", 0), Some("standard"));
+        assert_eq!(c_index_prop_name("snapdir", 2), Some("disabled"));
+        assert_eq!(c_index_prop_name("aclmode", 4), Some("restricted"));
+        assert_eq!(c_index_prop_name("aclinherit", 5), Some("passthrough-x"));
+        assert_eq!(c_index_prop_name("acltype", 2), Some("nfsv4"));
+        assert_eq!(c_index_prop_name("casesensitivity", 2), Some("mixed"));
+        assert_eq!(c_index_prop_name("canmount", 2), Some("noauto"));
+        assert_eq!(c_index_prop_name("primarycache", 2), Some("all"));
+        assert_eq!(c_index_prop_name("logbias", 1), Some("throughput"));
+        assert_eq!(c_index_prop_name("dnodesize", 4096), Some("4k"));
+        assert_eq!(c_index_prop_name("redundant_metadata", 3), Some("none"));
+        assert_eq!(c_index_prop_name("prefetch", 1), Some("metadata"));
+        assert_eq!(c_index_prop_name("direct", 1), Some("standard"));
+        assert_eq!(c_index_prop_name("keyformat", 3), Some("passphrase"));
+        assert_eq!(c_index_prop_name("normalization", 80), Some("formC"));
+        assert_eq!(c_index_prop_name("normalization", 96), Some("formKC"));
+        assert_eq!(c_index_prop_name("version", 5), Some("5"));
+        assert_eq!(c_index_prop_name("utf8only", 0), Some("off"));
+
+        // Not index-kind in C, or outside OX's registry.
+        assert_eq!(c_index_prop_name("mountpoint", 2), None);
+        assert_eq!(c_index_prop_name("sharenfs", 0), None);
+    }
+
+    #[test]
+    fn value_decode_uses_the_index_then_the_registry_kind() {
+        // C's index-kind record → the table name (the X01-B defect site).
+        assert_eq!(
+            c_props_zap_value("compression", &le(2)).unwrap(),
+            DslPropValue::Str("off".into())
+        );
+        assert_eq!(
+            c_props_zap_value("compression", &le(15)).unwrap(),
+            DslPropValue::Str("lz4".into())
+        );
+        // A registry integer property keeps its u64 value.
+        assert_eq!(
+            c_props_zap_value("recordsize", &le(131072)).unwrap(),
+            DslPropValue::Int(131072)
+        );
+        // An unknown property's 8-byte record → `Int` (C's index-kind props
+        // outside OX's registry are stored that way too).
+        assert_eq!(
+            c_props_zap_value("some_user_prop", &le(7)).unwrap(),
+            DslPropValue::Int(7)
+        );
+        // C's NUL-terminated string records stay C strings.
+        let mut v = b"legacy".to_vec();
+        v.push(0);
+        assert_eq!(
+            c_props_zap_value("mountpoint", &v).unwrap(),
+            DslPropValue::Str("legacy".into())
+        );
+    }
+}

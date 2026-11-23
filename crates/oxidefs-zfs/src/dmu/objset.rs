@@ -282,14 +282,18 @@ impl Objset {
         if self.dnodes.contains_key(&objid) {
             return Err(Error::AlreadyExists);
         }
-        // The bonus / type pairing (the C `dnode_allocate` ASSERT, mirrored in
-        // `Dnode::validate_attributes`): `NONE` and `SA` carry an **empty**
-        // bonus at allocation (a `DMU_OT_SA` object is created empty and the SA
-        // engine grows its bonus); every other bonus type carries a non-empty
-        // one.
-        let paired = (bonustype == ot::NONE && bonus.is_empty())
-            || (bonustype == ot::SA && bonus.is_empty())
-            || (bonustype != ot::NONE && bonustype != ot::SA && !bonus.is_empty());
+        // The bonus / type pairing (the C `dnode_allocate` /
+        // `dnode_reallocate` ASSERT, `module/zfs/dnode.c`): `NONE`, `SA`, and
+        // `UINT64_METADATA` may carry an **empty** bonus; every other
+        // (non-`NONE`) bonus type carries a **non-empty** one. A C ZPL
+        // dataset's znode objects are exactly the latter — a `DMU_OT_SA` bonus
+        // type with a non-empty SA attribute region (the znode's size / mtime /
+        // ACL) — which a receive must accept verbatim.
+        let paired = if bonus.is_empty() {
+            matches!(bonustype, ot::NONE | ot::SA | ot::UINT64_METADATA)
+        } else {
+            bonustype != ot::NONE
+        };
         if !paired {
             return Err(Error::InvalidArgument);
         }
@@ -609,6 +613,7 @@ impl Objset {
         arc: &ArcCache,
         executor: &impl ZioExecutor,
     ) -> OxideResult<u64> {
+        crate::recv_dbg!("TRC free_object obj={} os={}", objid, self.id);
         // Ensure the dnode is in memory (load it if the object is durable but
         // not yet held).
         if !self.dnodes.contains_key(&objid) {
@@ -638,6 +643,13 @@ impl Objset {
         // `dnode_sync_free`'s slot zeroing + the `metaslab_free` of the data
         // blocks — never the array block).
         let is_c_view = self.sb.c_views.contains_key(&(self.id, objid));
+        crate::recv_dbg!(
+            "TRC free_object obj={} c_view={} dnode_offset={} freed_blocks={}",
+            objid,
+            is_c_view,
+            dnode_offset,
+            freed.len()
+        );
         let mut freed_bytes = 0u64;
         for (vdev, offset, size) in freed {
             self.sb.free_block(vdev, offset, size)?;
@@ -901,6 +913,13 @@ impl Objset {
         arc: &ArcCache,
         executor: &impl ZioExecutor,
     ) -> OxideResult<()> {
+        crate::recv_dbg!(
+            "TRC free_range obj={} off={} len={} os={}",
+            objid,
+            off,
+            len,
+            self.id
+        );
         if !self.dnodes.contains_key(&objid) {
             let offset = self
                 .record()
@@ -1002,6 +1021,15 @@ impl Objset {
         txg: Txg,
         executor: &impl ZioExecutor,
     ) -> OxideResult<()> {
+        crate::recv_dbg!(
+            "TRC reclaim_object obj={} ot={} dblksz={} bonustype={} bonuslen={} os={}",
+            objid,
+            ot,
+            dblksz,
+            bonustype,
+            bonus.len(),
+            self.id
+        );
         if !self.dnodes.contains_key(&objid) {
             let offset = self
                 .record()
@@ -1019,6 +1047,7 @@ impl Objset {
         // Free the object's data blocks (emptying the bptree — the
         // `reallocate` precondition; C `do_free_range`'s `DMU_OBJECT_END` free).
         let freed = dn.free_all(txg);
+        let freed_n = freed.len();
         for (vdev, offset, size) in freed {
             self.sb.free_block(vdev, offset, size)?;
         }
@@ -1030,6 +1059,13 @@ impl Objset {
         self.refresh_used();
         let dnode_bytes = dn.phys().to_bytes();
         let offset = dn.dnode_offset;
+        crate::recv_dbg!(
+            "TRC reclaim_object obj={} pre-sync dnode_offset={} c_view={} freed_blocks={}",
+            objid,
+            offset,
+            self.sb.c_views.contains_key(&(self.id, objid)),
+            freed_n
+        );
         self.sync_dnode_record(objid, &dnode_bytes, offset, Some(arc), txg, executor)
     }
 
@@ -1661,6 +1697,13 @@ impl Objset {
         txg: Txg,
         executor: &impl ZioExecutor,
     ) -> OxideResult<()> {
+        crate::recv_dbg!(
+            "TRC sync_dnode_record obj={} c_view={} offset={} os={}",
+            objid,
+            self.sb.c_views.contains_key(&(self.id, objid)),
+            offset,
+            self.id
+        );
         if self.sb.c_views.contains_key(&(self.id, objid)) {
             if self.id == DMU_MOS_OBJSET_ID {
                 match arc {

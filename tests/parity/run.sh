@@ -5,8 +5,10 @@
 #   make parity BACKEND=oxide    a single backend
 #   make parity interop=1        also run the interop section (last; §3)
 #   make parity cross=1          also run the cross section (last; §3)
-#                                 — implies BACKEND=both; the X01–X05 cross
-#                                 rows are documented SKIPs (K8a / K6-13)
+#                                 — implies BACKEND=both; the X01–X04 cross
+#                                 legs are LIVE both-direction runs (W5.4,
+#                                 16.01); X05 (replicate) stays a documented
+#                                 SKIP (K6-13)
 #
 # BACKEND=zfs  → ZPOOL=zpool ZFS=zfs over a root-owned loop device
 # BACKEND=oxide → ZPOOL=opool ZFS=ofs in engine mode (OFS_ROOT workdir)
@@ -271,49 +273,45 @@ run_interop() {
     fi
 }
 
-# ── cross (X01–X04 cross-backend — last, per harness §3) ─────────────────
+# ── cross (X01–X05 cross-backend — last, per harness §3) ─────────────────
 run_cross() {
     printf '== cross (X01–X04 cross-backend) ==\n'
     # The same-backend X01–X04 legs (the per-backend `run_x` calls above) are
-    # green (K6-12/K6-13). The CROSS-backend halves are layout-gated at the
-    # source dataset's layout — the layout is carried in the stream — and are
-    # "pass-or-documented" for I4 (14.18). They are NOT blocked by the ZPL
-    # mount surface (spine #3 I2/I3 made oxide's C-shape dataset C-mountable —
-    # the I01 A→B leg + the K8a closure, 2026-11-11, are green); the blocker
-    # is the send/receive SURFACE, and it is tracked OUT of I4 scope:
+    # green (K6-12/K6-13). The CROSS-backend halves used to be the documented
+    # residual (the `SpaPool` send/receive surface gap, tracked out of I4
+    # scope — 14.18). W5 closed it (16.01): `SpaPool::send` / `receive`
+    # (W5.1/W5.2) + `AnyPool` CLI dispatch (W5.3), so the cross legs are now
+    # LIVE both-direction runs (W5.4): each leg drives BOTH backends — C
+    # builds the C-shape source pool, oxide imports it and sends (or C sends
+    # and oxide receives into the imported pool), and the receiving backend
+    # mounts + reads the files back byte-exact (received-state asserts,
+    # never stream-byte equality). The oxide side stays C-shape (the spine
+    # #3 surface) in both directions; a standalone-source cross leg remains
+    # layout-gated by design (the stream carries the source's layout, 16.01
+    # §1).
     #
-    #   oxide→zfs: `ofs send` rides the STANDALONE surface (a zfsfs-native
-    #               source). C receives the stream faithfully and creates the
-    #               dataset, but cannot mount it ("unable to fetch ZFS version
-    #               for filesystem") — the source's zfsfs layout is carried in
-    #               the stream. Flipping this half to PASS needs a send on the
-    #               SPA (C-shape) surface — GAP: no `SpaPool::send`
-    #               (engine::Pool has one, SpaPool does not — a K6-class
-    #               follow-up, tracked, out of I4 scope).
-    #   zfs→oxide: `zfs send` → `ofs receive --target` (the STANDALONE receive).
-    #               The A→B translation landed on the mount / I-O surface, not
-    #               the standalone receive (14.04), so the standalone receive
-    #               cannot interpret the C-shape stream ("cannot receive
-    #               '<t>': invalid argument"). Same blocker class (no
-    #               `SpaPool::receive`).
-    #   X05: the replicate (compound-stream) half is a DIFFERENT gate — the
-    #        engine's `ofs send --replicate` refuses honestly (K6-13, an
-    #        unimplemented compound-stream send); it stays SKIP regardless.
-    #
-    # Outcome for I4: the cross-X rows stay SKIP — the precise documented
-    # residual above (the `SpaPool` send/receive gap), NOT a regression; the
-    # same-backend legs stay green; the I01 A→B data-plane (the C-mountable
-    # surface) is the leg that flips to PASS.
-    printf 'SKIP  X01 cross: layout-gated at the source dataset (carried in the stream) — oxide→zfs needs a SPA-surface send (no SpaPool::send), zfs→oxide needs a SPA-surface receive (no SpaPool::receive); the same-backend send/receive halves are green (K6-13)\n'
-    printf 'SKIP  X02 cross: cross-backend send/receive surface gap (no SpaPool::send/receive) — the same-backend incremental halves are green (K6-13)\n'
-    printf 'SKIP  X03 cross: cross-backend send/receive surface gap (no SpaPool::send/receive) — the same-backend raw send/receive is green (K6-12)\n'
-    printf 'SKIP  X04 cross: cross-backend send/receive surface gap (no SpaPool::send/receive) — the same-backend resume (send -t + receive -s) is green (K6-7/K6-8)\n'
+    # The legs run under the HAZARD discipline (xcross_lib.sh — 16.01 §2.4,
+    # never relax): single-top throwaway pools, every C op under `timeout
+    # 30`, dmesg-guarded (panic/oops/VERIFY/BUG/Call Trace aborts the pass),
+    # ONE pass per direction (no retry loops), teardown on the success path
+    # only (a failure leaves the streams + cells for forensics).
+    if command -v zpool >/dev/null 2>&1 && command -v zfs >/dev/null 2>&1; then
+        run_x interop X01 x01_cross.sh
+        run_x interop X02 x02_cross.sh
+        run_x interop X03 x03_cross.sh
+        run_x interop X04 x04_cross.sh
+    else
+        printf 'SKIP  X01–X04 cross (no live C: zpool/zfs missing — run on the supervised host)\n'
+        record interop X01 SKIP
+        record interop X02 SKIP
+        record interop X03 SKIP
+        record interop X04 SKIP
+    fi
+    # X05: the replicate (compound-stream) half is a DIFFERENT gate — the
+    # engine's `ofs send --replicate` refuses honestly (K6-13, an
+    # unimplemented compound-stream send); it stays SKIP regardless.
     printf 'SKIP  X05 cross: replicate (compound-stream) send unimplemented (K6-13) — a different gate; the engine refuses honestly\n'
-    record cross X01 SKIP
-    record cross X02 SKIP
-    record cross X03 SKIP
-    record cross X04 SKIP
-    record cross X05 SKIP
+    record interop X05 SKIP
 }
 
 # ── go ───────────────────────────────────────────────────────────────────

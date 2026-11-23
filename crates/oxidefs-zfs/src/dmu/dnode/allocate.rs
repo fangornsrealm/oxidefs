@@ -51,6 +51,19 @@ impl Dnode {
     /// MVP: only while the object has **no** data blocks (the C constraint,
     /// minus its dirty-first-block tolerance).
     ///
+    /// Cancels a pending deferred free (`free_txg`): the receive-reclaim
+    /// path ([`crate::dmu::objset::Objset::reclaim_object`] — C
+    /// `dmu_object_reclaim_dnsize`) frees the object's data with
+    /// [`Self::free_all`] (C `dnode_free` — the deferred object free) and
+    /// re-allocates immediately. C's own reclaim (`dnode_free_range` +
+    /// `dnode_reallocate`) never arms the gate — only `dnode_free` does —
+    /// so a reallocated dnode's postcondition is `dn_free_txg == 0` (C
+    /// `dnode_allocate` sets it explicitly, `module/zfs/dnode.c`). Left
+    /// armed, the next [`Self::dnode_sync`] free gate (`free_txg <= txg` →
+    /// `dnode_sync_free`) would destroy the just-reallocated dnode (the
+    /// W5.4 X01 obj-34 SA-bonus kill: a freed-shaped record persisted into
+    /// the COW'd home, the object dropped on C import).
+    ///
     /// # Errors
     ///
     /// - [`Error::NotFound`] — the dnode is not allocated;
@@ -78,6 +91,7 @@ impl Dnode {
         inner.phys.dn_bonustype = bonustype;
         inner.phys.set_bonuslen(bonuslen);
         inner.allocated_txg = txg;
+        inner.free_txg = Txg::INITIAL; // a reallocated dnode is alive (C `dn_free_txg == 0`)
         inner.dirty = true;
         Ok(())
     }
@@ -103,12 +117,17 @@ impl Dnode {
         if bonuslen as usize > DN_OLD_MAX_BONUSLEN {
             return Err(Error::InvalidArgument);
         }
-        // The C `dnode_allocate` ASSERT: the bonus type/length pairing.
-        // (`SA` with zero length is the attribute-layout case; every other
-        // bonus type carries a non-zero bonus.)
-        let bonus_ok = bonustype == ot::NONE
-            || (bonustype == ot::SA && bonuslen == 0)
-            || (bonustype != ot::NONE && bonustype != ot::SA && bonuslen != 0);
+        // The C `dnode_allocate` / `dnode_reallocate` ASSERT
+        // (`module/zfs/dnode.c`): the bonus type/length pairing. `NONE`,
+        // `SA`, and `UINT64_METADATA` may carry a zero-length bonus; every
+        // other (non-`NONE`) bonus type carries a non-zero one. A C ZPL znode
+        // is the latter case — `DMU_OT_SA` with its non-empty SA attribute
+        // region — which a receive must accept.
+        let bonus_ok = if bonuslen == 0 {
+            matches!(bonustype, ot::NONE | ot::SA | ot::UINT64_METADATA)
+        } else {
+            bonustype != ot::NONE
+        };
         if !bonus_ok {
             return Err(Error::InvalidArgument);
         }

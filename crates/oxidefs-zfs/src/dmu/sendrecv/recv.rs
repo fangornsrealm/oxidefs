@@ -210,6 +210,12 @@ impl<'a, E: ZioExecutor> RecvCookie<'a, E> {
     /// `dmu_object_reclaim_dnsize`, see [`Self::reconcile_object`]), and
     /// store the checksum / compression it names.
     fn recv_object(&mut self, o: &DrrObject, bonus: &[u8]) -> OxideResult<()> {
+        crate::recv_dbg!(
+            "recv_object obj={} type={} bonustype={} bonuslen={} blksz={} cksum={} compress={} flags={} rawbonuslen={} raw_nblkptr={} raw_indblkshift={} raw_nlevels={} bonus_actual_len={} raw={}",
+            o.drr_object, o.drr_type, o.drr_bonustype, o.drr_bonuslen, o.drr_blksz,
+            o.drr_checksumtype, o.drr_compress, o.drr_flags, o.drr_raw_bonuslen,
+            o.drr_nblkptr, o.drr_indblkshift, o.drr_nlevels, bonus.len(), self.raw
+        );
         // Structural validation (C `receive_object`, the shared branch).
         // C bounds the block size with `P2PHASE(drro->drr_blksz,
         // SPA_MINBLOCKSIZE)` — a 512-byte *alignment* requirement, not a
@@ -224,11 +230,21 @@ impl<'a, E: ZioExecutor> RecvCookie<'a, E> {
             || o.drr_checksumtype >= COMPRESS_FIELD_BOUND
             || o.drr_compress >= COMPRESS_FIELD_BOUND
         {
+            crate::recv_dbg!(
+                "recv_object REJECT[blksz/cksum/compress] blksz={} cksum={} compress={}",
+                dblksz,
+                o.drr_checksumtype,
+                o.drr_compress
+            );
             return Err(Error::InvalidArgument);
         }
         // A bonus payload requires a bonus type (`create_object` enforces the
         // pairing on the write path).
         if o.drr_bonuslen != 0 && o.drr_bonustype == 0 {
+            crate::recv_dbg!(
+                "recv_object REJECT[bonus-pairing] bonuslen={} bonustype=0",
+                o.drr_bonuslen
+            );
             return Err(Error::InvalidArgument);
         }
         // Bonus payload size (C `DRR_OBJECT_PAYLOAD_SIZE`):
@@ -239,6 +255,11 @@ impl<'a, E: ZioExecutor> RecvCookie<'a, E> {
             ((o.drr_bonuslen as usize) + 7) & !7
         };
         if bonus.len() != expected_payload {
+            crate::recv_dbg!(
+                "recv_object REJECT[payload-size] bonus_actual={} expected={}",
+                bonus.len(),
+                expected_payload
+            );
             return Err(Error::InvalidArgument);
         }
 
@@ -276,6 +297,7 @@ impl<'a, E: ZioExecutor> RecvCookie<'a, E> {
             // / `drr_nblkptr` / `drr_indblkshift` / `drr_nlevels` must be
             // zero), and only the spill flag may be set in `drr_flags`.
             if (o.drr_flags & !DRR_OBJECT_SPILL_MASK) != 0 {
+                crate::recv_dbg!("recv_object REJECT[non-raw-flags] flags={:?}", o.drr_flags);
                 return Err(Error::InvalidArgument);
             }
             if o.drr_raw_bonuslen != 0
@@ -283,11 +305,16 @@ impl<'a, E: ZioExecutor> RecvCookie<'a, E> {
                 || o.drr_indblkshift != 0
                 || o.drr_nlevels != 0
             {
+                crate::recv_dbg!("recv_object REJECT[non-raw-rawfields] rawbonuslen={} nblkptr={} indblkshift={} nlevels={}", o.drr_raw_bonuslen, o.drr_nblkptr, o.drr_indblkshift, o.drr_nlevels);
                 return Err(Error::InvalidArgument);
             }
             // A spill flag requires the stream to have opted in (C:
             // `rwa->spill && DRR_OBJECT_HAS_SPILL`).
             if o.drr_flags & DRR_OBJECT_SPILL_MASK != 0 && !self.spill {
+                crate::recv_dbg!(
+                    "recv_object REJECT[spill-not-opted] flags={:?}",
+                    o.drr_flags
+                );
                 return Err(Error::InvalidArgument);
             }
         }
@@ -297,8 +324,10 @@ impl<'a, E: ZioExecutor> RecvCookie<'a, E> {
         }
 
         if self.os.contains_object(o.drr_object) {
+            crate::recv_dbg!("recv_object obj={} EXISTING -> reconcile", o.drr_object);
             self.reconcile_object(o, bonus, dblksz)?;
         } else {
+            crate::recv_dbg!("recv_object obj={} FRESH -> create_object", o.drr_object);
             // A fresh object: allocate it with the received attributes
             // (C `dmu_object_claim_dnsize`).
             self.os.create_object(
@@ -309,7 +338,14 @@ impl<'a, E: ZioExecutor> RecvCookie<'a, E> {
                 bonus,
                 self.txg,
                 self.executor,
-            )?;
+            )
+            .map_err(|e| {
+                crate::recv_dbg!(
+                    "recv_object REJECT[create_object] obj={} type={} bonustype={} bonuslen={} blksz={} err={:?}",
+                    o.drr_object, o.drr_type, o.drr_bonustype, o.drr_bonuslen, dblksz, e
+                );
+                e
+            })?;
             // The object's checksum / compression algorithms (C
             // `dmu_object_set_checksum` / `_compress`).
             if let Some(dn) = self.os.dnode(o.drr_object) {
@@ -343,6 +379,11 @@ impl<'a, E: ZioExecutor> RecvCookie<'a, E> {
             && phys.dblksz() == dblksz
             && phys.dn_bonustype == o.drr_bonustype as u8
             && u64::from(phys.dn_bonuslen) == u64::from(o.drr_bonuslen);
+        crate::recv_dbg!(
+            "reconcile_object obj={} props_match={} (dn type={} dblksz={} bonustype={} bonuslen={}) vs ({} {} {} {})",
+            o.drr_object, props_match, phys.dn_type, phys.dblksz(), phys.dn_bonustype, phys.dn_bonuslen,
+            o.drr_type, dblksz, o.drr_bonustype, o.drr_bonuslen
+        );
         if !props_match {
             // Free the object's data and re-allocate the dnode's attributes
             // with the received ones (C `dmu_object_reclaim_dnsize`).
@@ -376,7 +417,17 @@ impl<'a, E: ZioExecutor> RecvCookie<'a, E> {
     /// size, while a raw stream carries the verbatim on-disk bytes (the
     /// uncompressed, unencrypted case — see the module docs).
     fn recv_write(&mut self, w: &DrrWrite, payload: &[u8]) -> OxideResult<()> {
+        crate::recv_dbg!(
+            "recv_write obj={} offset={} lsize={} comp_type={} comp_size={} cksum={} flags={} payload_len={} raw={}",
+            w.drr_object, w.drr_offset, w.drr_logical_size, w.drr_compressiontype, w.drr_compressed_size,
+            w.drr_checksumtype, w.drr_flags, payload.len(), self.raw
+        );
         if w.drr_offset + w.drr_logical_size < w.drr_offset {
+            crate::recv_dbg!(
+                "recv_write REJECT[offset-overflow] offset={} lsize={}",
+                w.drr_offset,
+                w.drr_logical_size
+            );
             return Err(Error::InvalidArgument);
         }
         if self.raw {
@@ -401,8 +452,24 @@ impl<'a, E: ZioExecutor> RecvCookie<'a, E> {
         let dblksz = self
             .os
             .object_blocksize(w.drr_object)
-            .ok_or(Error::NotFound)?;
+            .ok_or(Error::NotFound)
+            .map_err(|e| {
+                crate::recv_dbg!(
+                    "recv_write REJECT[no-object] obj={} (object_blocksize -> {:?})",
+                    w.drr_object,
+                    e
+                );
+                e
+            })?;
         if w.drr_offset % dblksz != 0 || w.drr_logical_size == 0 || payload.is_empty() {
+            crate::recv_dbg!(
+                "recv_write REJECT[align/size] obj={} offset={} lsize={} dblksz={} payload_len={}",
+                w.drr_object,
+                w.drr_offset,
+                w.drr_logical_size,
+                dblksz,
+                payload.len()
+            );
             return Err(Error::InvalidArgument);
         }
         if w.drr_object > self.max_object {
@@ -417,6 +484,9 @@ impl<'a, E: ZioExecutor> RecvCookie<'a, E> {
             self.arc,
             self.executor,
         );
+        if let Err(e) = &result {
+            crate::recv_dbg!("recv_write REJECT[os.write] obj={} offset={} blkid={} lsize={} dblksz={} payload_len={} err={:?}", w.drr_object, w.drr_offset, blkid, w.drr_logical_size, dblksz, payload.len(), e);
+        }
         // C `save_resume_state(rwa, drrw->drr_object, drrw->drr_offset, tx)`.
         if result.is_ok() {
             if let Some(state) = &mut self.resume_state {
@@ -476,8 +546,16 @@ impl<'a, E: ZioExecutor> RecvCookie<'a, E> {
         }
         let first = fo.drr_firstobj.max(1);
         let last = fo.drr_firstobj.saturating_add(fo.drr_numobjs);
+        crate::recv_dbg!(
+            "recv_freeobjects firstobj={} numobjs={} -> range [{}..{})",
+            fo.drr_firstobj,
+            fo.drr_numobjs,
+            first,
+            last
+        );
         for obj in first..last.min(DMU_MAX_OBJECT) {
             if self.os.contains_object(obj) {
+                crate::recv_dbg!("recv_freeobjects FREE obj={}", obj);
                 self.os
                     .free_object(obj, self.txg, self.arc, self.executor)?;
             }
@@ -890,6 +968,11 @@ fn dispatch<'a, E: ZioExecutor>(
     // `drc_bytes_read` as the record is read (before it is applied); the
     // resume state's `bytes` hint is that cumulative count.
     cookie.bytes_read += payload.len() as u64;
+    crate::recv_dbg!(
+        "dispatch type={} payloadlen={}",
+        header.drr_type,
+        payload.len()
+    );
     match header.drr_type {
         DRR_OBJECT => cookie.recv_object(&header.as_drr_object(), &payload),
         DRR_OBJECT_RANGE => cookie.recv_object_range(&header.as_drr_object_range()),
@@ -1037,6 +1120,37 @@ mod tests {
             rebytes, bytes,
             "re-send of the received target is identical"
         );
+    }
+
+    /// C-parity regression (W5.4 X01 `zfs→oxide`): a C ZPL dataset's znode
+    /// objects carry a `DMU_OT_SA` bonus type with a **non-empty** SA
+    /// attribute region. C's `dnode_allocate` / `dnode_reallocate` ASSERTs
+    /// accept that pairing; the receive must too. The old strict check (`SA`
+    /// → empty bonus only) rejected the first znode `DRR_OBJECT` of a C
+    /// `zfs send` stream with `EINVAL` — the exact X01 direction-B defect.
+    #[test]
+    fn receive_accepts_a_c_zpl_sa_bonus_znode() {
+        let a = arc();
+        let d = dev();
+        // A ZPL znode: object type `ZNODE`, bonus type `SA`, a 168-byte SA
+        // attribute region (the C `zzz4` root-znode `dn_bonuslen`), plus a
+        // data block so the stream carries a payload record.
+        let sa_region: Vec<u8> = (0..168u16).map(|i| (i % 251) as u8).collect();
+        let mut src = Objset::create(VDEV, DBLKSZ).expect("create");
+        src.create_object(42, DBLKSZ, ot::ZNODE, ot::SA, &sa_region, TXG, &d)
+            .expect("create the SA-bonus znode (the C pairing)");
+        src.write(42, 0, vec![0xA0u8; DBLKSZ as usize], TXG, &a, &d)
+            .expect("write a block");
+
+        let bytes = capture_send(src, &a, &d, &SendBegin::default());
+        let target = receive_into(bytes, &a, &d).expect("receive the C SA-bonus znode stream");
+
+        // The received object kept its `SA` bonus type and the full 168-byte
+        // region (byte-exact round-trip).
+        let dn = target.dnode(42).expect("the znode object");
+        assert_eq!(dn.phys().dn_bonustype, ot::SA);
+        assert_eq!(dn.phys().dn_bonuslen as usize, 168);
+        assert_eq!(&dn.phys().bonus()[..168], &sa_region[..]);
     }
 
     /// A fresh (non-resume) send received with the resumable intent (`zfs

@@ -643,6 +643,66 @@ fn zero_phys_for_free_zeroes_the_record() {
 }
 
 #[test]
+fn reallocate_cancels_a_pending_free_gate() {
+    // W5.4 X01 obj-34 kill (the receive-reclaim path): `Objset::reclaim_object`
+    // (C `dmu_object_reclaim_dnsize`) frees the object's data with
+    // `free_all` (C `dnode_free` — arms the deferred free gate) and
+    // re-allocates immediately with `reallocate` (C `dnode_reallocate`).
+    // C's own reclaim (`dnode_free_range` + `dnode_reallocate`) never arms
+    // the gate, and C `dnode_allocate` clears `dn_free_txg` — so a
+    // reallocated dnode's postcondition is `dn_free_txg == 0`. Left armed,
+    // the very next `dnode_sync` (the no-op past-EOF `DRR_FREEOBJECTS`
+    // record in the real trace) hits the free gate (`free_txg <= txg` →
+    // `dnode_sync_free`) and destroys the just-reallocated record: a
+    // freed-shaped record persisted into the COW'd home, the object dropped
+    // on C import (`FREEOBJECTS 34,1` on re-send).
+    //
+    // Obj 34's shape (the ZPL root dnode, C stream: type 20, `SA` bonus
+    // 168 → 176):
+    let dn = Dnode::new(OS, OBJ, 4096);
+    dn.allocate(TXG, ot::DIRECTORY_CONTENTS, DBLKSZ, ot::SA, 168)
+        .unwrap();
+    let (mut sb, arc, rec) = pool();
+    write_n_blocks(&dn, 1, &mut sb, &arc, &rec).unwrap();
+
+    // The reclaim: free the data (arm the gate), release it, re-allocate.
+    let freed = dn.free_all(TXG);
+    assert!(dn.is_freeing(), "free_all arms the deferred free gate");
+    assert_eq!(freed.len(), 1);
+    for (vdev, off, size) in &freed {
+        sb.free_block(*vdev, *off, *size).unwrap();
+    }
+    dn.reallocate(TXG, ot::DIRECTORY_CONTENTS, DBLKSZ, ot::SA, 176)
+        .unwrap();
+    assert!(
+        !dn.is_freeing(),
+        "a reallocated dnode is alive (C `dn_free_txg == 0`)"
+    );
+    assert_eq!(dn.phys().dn_type, ot::DIRECTORY_CONTENTS);
+    assert_eq!(dn.phys().dn_bonustype, ot::SA);
+    assert_eq!(dn.phys().dn_bonuslen, 176);
+
+    // The next `dnode_sync` (a no-op record) must serialize the live
+    // record — not zero it.
+    let dirty: BTreeSet<(u64, u64)> = BTreeSet::new();
+    dn.dnode_sync(&dirty, &mut sb, &arc, TXG, &rec).unwrap();
+    assert_eq!(
+        dn.phys().dn_type,
+        ot::DIRECTORY_CONTENTS,
+        "the type survives the post-reclaim sync"
+    );
+    assert_eq!(dn.phys().dn_bonustype, ot::SA, "the bonus type survives");
+    assert_eq!(dn.phys().dn_bonuslen, 176, "the new bonus length survives");
+    assert_eq!(dn.phys().dn_nlevels, 1, "a live dnode stays at level 1");
+    assert_eq!(
+        dn.phys().dn_nblkptr,
+        1,
+        "a bonus-holding dnode keeps its one slot"
+    );
+    assert!(dn.phys().blkptr(0).is_hole(), "the freed block is gone");
+}
+
+#[test]
 fn free_range_holes_the_middle_block() {
     let dn = Dnode::new(OS, OBJ, 4096);
     dn.allocate(TXG, ot::PLAIN_FILE_CONTENTS, DBLKSZ, ot::NONE, 0)
