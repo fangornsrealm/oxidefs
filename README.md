@@ -18,7 +18,7 @@ Also we neither had the funding nor the will to pay hundreds of people and force
 
 ## Documentation
 
-To get a full picture what is already implemented and what is planned for the near future read the `PLAN` files. They are sorted in implementation order.
+To get a full picture what is already implemented read the `PLAN` files. They are sorted in implementation order.
 
 ### TLDR
 
@@ -81,4 +81,4 @@ We are working on making the kernel module and the code overall usable on differ
 
 ## License
 
-The Original code is licecnsed under CDDL. We are not lawyers. We don't see obvious ways to change the license. So thi
+The Original code is licensed [CDDL](file:///LICENSE). We are not lawyers. We don't see obvious ways to change the license. So this codebase also is licensed CDDL.
