@@ -1592,6 +1592,40 @@ impl Objset {
         self.dnodes.get(&objid).cloned()
     }
 
+    /// The logical birth txg of the C dnode-array block containing
+    /// `[firstobj, firstobj + numobjs)` — the C `zfs send -i` inclusion gate
+    /// (`BP_GET_LOGICAL_BIRTH(bp) <= from_txg`, `traverse_visitbp` in
+    /// `dmu_traverse.c`). In a C-shape pool every allocated slot of the
+    /// block carries a [`DmuSuperblock::c_views`] entry naming the block's
+    /// blkptr (kept current by the sync re-pack), so one entry inside the
+    /// range names the shared block. `None` = no allocated C-view dnode in
+    /// the range (a raw-model pool, or a fully-free block).
+    #[must_use]
+    pub fn c_view_block_birth(&self, firstobj: u64, numobjs: u64) -> Option<u64> {
+        if numobjs == 0 {
+            return None;
+        }
+        let hi = firstobj.saturating_add(numobjs.saturating_sub(1));
+        self.sb
+            .c_views
+            .range((self.id, firstobj)..=(self.id, hi))
+            .next()
+            .map(|(_, (bp, _))| bp.birth_word[1])
+    }
+
+    /// Whether this objset's dnode records live inside C dnode-array blocks
+    /// (a C-shape pool — `c_views` carries entries for this objset), as
+    /// opposed to a raw-model pool where each dnode is an in-place 512-byte
+    /// region with no array block and no `c_views` entry.
+    #[must_use]
+    pub fn has_c_views(&self) -> bool {
+        self.sb
+            .c_views
+            .range((self.id, 0)..)
+            .next()
+            .is_some_and(|((oid, _), _)| *oid == self.id)
+    }
+
     // -- internals -------------------------------------------------------
 
     /// The durable record for this objset (panics if absent — an invariant).

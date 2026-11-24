@@ -332,9 +332,16 @@ impl Pool {
     ///   `from`-snapshot;
     /// - [`Error::Other`] — the `from` anchor is not an earlier snapshot of
     ///   the same filesystem (C `not an earlier snapshot from the same fs`);
-    /// - [`Error::NotSupported`] — not a filesystem, or unformatted (no data
+    /// - [`Error::NotSupported`] — a volume, or unformatted (no data
     ///   plane to send);
     /// - the mapped send error (a backend failure, an unreadable object).
+    ///
+    /// X02-A: a **snapshot** is a legitimate send source (C `zfs send
+    /// <head>@<tag>`): its descriptor opens the holder with the COW birth
+    /// gate + data map (K5 I2, `zpl_mount`), and the `DRR_BEGIN` carries the
+    /// snapshot's own guid / name / creation time (the receiver stamps the
+    /// target snapshot from it — the anchor a subsequent delta receive
+    /// checks).
     pub fn send<Io: FdIo>(
         &mut self,
         name: &str,
@@ -350,22 +357,28 @@ impl Pool {
             .pool
             .dataset_by_name(&full)
             .ok_or(Error::DatasetNotFound)?;
-        if ds.prop_type() != "filesystem" {
-            return Err(Error::NotSupported);
+        match ds.prop_type() {
+            // X02-A: a snapshot sends (see above); a volume does not.
+            "filesystem" | "snapshot" => {}
+            _ => return Err(Error::NotSupported),
         }
         let root = self.vdev.parent().unwrap_or_else(|| Path::new("."));
         if !zpl_vdev_path(root, &full).is_file() {
-            // A create-only (unformatted) dataset has no data plane to send.
+            // A create-only (unformatted) dataset has no data plane to send
+            // (a registry-only snapshot — no descriptor — the same).
             return Err(Error::NotSupported);
         }
 
         // Incremental (`-i from`): resolve the anchor to the ancestor guid +
         // the sender-internal birth gate (C `zfs_send_one_cb_impl` →
         // `snapshot_is_before`; `dsc_fromtxg = ancestor_zb.zbm_creation_txg`).
-        // `from` must name an earlier snapshot of THIS head; a different head
-        // is cross-fs, a missing snapshot is `DatasetNotFound` (existence is
-        // checked before the same-head test, mirroring C's `zfs_open` then
-        // `snapshot_is_before`).
+        // `from` must name an earlier snapshot of this head (the source
+        // name up to the first `@`); a different head is cross-fs, a
+        // missing snapshot is `DatasetNotFound` (existence is checked
+        // before the same-head test, mirroring C's `zfs_open` then
+        // `snapshot_is_before`); when the source is itself a snapshot, the
+        // anchor must be strictly earlier in that head's chain.
+        let source_head = full.split_once('@').map_or(full.as_str(), |(head, _)| head);
         let (fromguid, from_txg) = match from {
             None => (0, 0),
             Some(from_name) => {
@@ -373,16 +386,19 @@ impl Pool {
                 let (from_head, _tag) = from_full.rsplit_once('@').ok_or_else(|| {
                     Error::Other("not an earlier snapshot from the same fs".to_string())
                 })?;
-                let snap = self
+                let from_snap = self
                     .pool
                     .dataset_by_name(&from_full)
                     .ok_or(Error::DatasetNotFound)?;
-                if from_head != full {
+                if from_head != source_head
+                    || (ds.prop_type() == "snapshot"
+                        && from_snap.ds.ds_creation_txg >= ds.ds.ds_creation_txg)
+                {
                     return Err(Error::Other(
                         "not an earlier snapshot from the same fs".to_string(),
                     ));
                 }
-                (snap.ds.ds_guid, snap.ds.ds_creation_txg)
+                (from_snap.ds.ds_guid, from_snap.ds.ds_creation_txg)
             }
         };
 
@@ -413,7 +429,9 @@ impl Pool {
             from_txg,
             creation_time: ds.ds.ds_creation_time,
             toname: full,
-            is_snapshot: false,
+            // X02-A: C `create_begin_record` appends `@--head--` iff this
+            // is not a snapshot — a snapshot base carries its own name.
+            is_snapshot: ds.prop_type() == "snapshot",
             flags: 0,
             // A fresh / incremental send resumes from the start (C: the
             // RESUMING flag is set only by `zfs send -t`, driven by

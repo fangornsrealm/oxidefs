@@ -1164,3 +1164,521 @@ pub(super) fn spa_send_receive_resumable_flow_c_shape() {
         payload
     );
 }
+
+// -- W5.4 (X02-A): snapshot-base send (`zfs send <head>@<tag>`) -----------
+
+/// A `DRR_BEGIN.drr_toname` (a NUL-terminated `[c_char]` array) as a
+/// Rust string.
+fn drr_toname_str(toname: &[std::ffi::c_char]) -> String {
+    let bytes: Vec<u8> = toname
+        .iter()
+        .take_while(|&&c| c != 0)
+        .map(|&c| c as u8)
+        .collect();
+    String::from_utf8(bytes).expect("toname is UTF-8")
+}
+
+/// W5.4 (X02-A): `SpaPool::send` of a **snapshot`
+/// W5.4 (X02-A): `SpaPool::send` of a **snapshot** (C `zfs send
+/// <head>@<tag>`): the BEGIN carries the snapshot's own identity (its
+/// guid, its name **without** `@--head--`, its creation time, and no
+/// ancestor — a base send), the body is non-empty, and the stream lands
+/// in a fresh in-pool target that reads the snapshot's payload back
+/// byte-exact. A post-snapshot head write (the X02 harness shape
+/// a.bin → @s1 → b.bin) does not disturb the base prefix.
+#[test]
+pub(super) fn snapshot_base_send_c_shape() {
+    use oxidefs_kernel::fdio::MemFdIo;
+    const FD: u64 = 7;
+
+    let root = temp_root("eng_x02a_c_shape");
+    let root = root.path();
+    let payload = make_c_shape_source(root);
+
+    // A snapshot at the base state, then a post-snapshot write on the
+    // head (the superset base must still carry the snapshot's data).
+    {
+        let mut pool = SpaPool::open(root, "tank").expect("open");
+        pool.spa
+            .snapshot("tank/data", "s1", &crate::spa_engine::RealTime)
+            .expect("snapshot 'tank/data@s1'");
+        pool.sync().expect("sync the snapshot");
+    }
+    {
+        let mut mount = zpl_mount_in_pool(root, "tank/data", TXG).expect("mount");
+        let zoid = mount.lookup(mount.root(), b"f", TXG).expect("lookup");
+        mount
+            .write(zoid, payload.len() as u64, b"post-snapshot", TXG, FIXED_NOW)
+            .expect("post-snapshot write");
+        mount.commit().expect("commit");
+    }
+
+    // The snapshot's identity (what the BEGIN must carry).
+    let (snap_guid, snap_time) = {
+        let pool = SpaPool::open(root, "tank").expect("open");
+        let snap = pool
+            .spa
+            .dsl()
+            .dataset_by_name("tank/data@s1")
+            .expect("the snapshot");
+        (snap.ds.ds_guid, snap.ds.ds_creation_time)
+    };
+
+    // The snapshot base send (previously refused with `NotSupported`).
+    let bytes = {
+        let mut pool = SpaPool::open(root, "tank").expect("open");
+        let io = MemFdIo::new();
+        io.register(FD, Vec::new());
+        let io = pool
+            .send("tank/data@s1", None, TXG, io, FD, false, false, None)
+            .expect("the snapshot base send");
+        io.written(FD)
+    };
+    assert!(!bytes.is_empty(), "the snapshot base body is non-empty");
+
+    // The BEGIN carries the snapshot's identity: its guid, its name (no
+    // `@--head--`), its creation time, and no ancestor.
+    {
+        let io = MemFdIo::new();
+        io.register(FD, bytes.clone());
+        let mut r = StreamReader::new(io, FD);
+        let rec = r.next_record().expect("snapshot BEGIN").expect("a record");
+        assert_eq!(rec.header.drr_type, 0, "first record is DRR_BEGIN");
+        let b = rec.header.as_drr_begin();
+        assert_eq!(
+            b.drr_toguid, snap_guid,
+            "the BEGIN names the snapshot's guid"
+        );
+        assert_eq!(drr_toname_str(&b.drr_toname), "tank/data@s1");
+        assert_eq!(b.drr_creation_time, snap_time);
+        assert_eq!(b.drr_fromguid, 0, "a base send has no ancestor");
+    }
+
+    // The stream lands in a fresh in-pool target; the snapshot's payload
+    // reads back byte-exact (the superset may also carry the
+    // post-snapshot write — the base prefix is the invariant).
+    {
+        let mut pool = SpaPool::open(root, "tank").expect("open");
+        let io = MemFdIo::new();
+        io.register(FD, bytes);
+        let state = pool
+            .receive("tank/copys1", 0, TXG, io, FD, false, false)
+            .unwrap_or_else(|e| panic!("receive failed: {e:?}"));
+        assert!(matches!(state, ReceiveOutcome::Completed));
+    }
+    let mount = zpl_mount_in_pool(root, "tank/copys1", TXG).expect("mount the copy");
+    let zoid = mount
+        .lookup(mount.root(), b"f", TXG)
+        .expect("lookup the file");
+    assert_eq!(
+        mount
+            .read(zoid, 0, payload.len() as u64, TXG)
+            .expect("read"),
+        payload
+    );
+}
+
+/// W5.4 (X02-A): the C-faithful incremental gate for a C-shape delta — a
+/// post-snapshot **dnode-only** modification (the root directory gains the
+/// dentry `g`: the root znode's bonus changes, no new level-0 block for
+/// that znode) must still appear in the `-i` delta as the parent znode's
+/// `DRR_OBJECT`. C gates on the dnode-array block's logical birth
+/// (`traverse_visitbp`) and emits **every** slot of a COW'd block (C
+/// `send_cb`'s `ZB_DNODE_LEVEL` has no per-object check); the legacy
+/// per-object level-0/spill birth gate dropped it — the X02 delta lost the
+/// dentry and the new file was invisible on the receiver. The new file's
+/// znode + data must be present too.
+///
+/// The receive-side is a sanity check: the base stream (a full send,
+/// `drr_fromguid == 0`) lands in a fresh target and `f` reads back
+/// byte-exact (the shared-objset base send is a **superset** — it may also
+/// carry the post-snapshot dentry; the base prefix — `f` — is the
+/// invariant). The combined base + delta into a **single** fresh target
+/// (the cross-A oxide-receive pattern) and the "delta into the anchor
+/// head" flow are **not** checked here: oxide's C-shape delta receive has
+/// two further residuals (a delta replay onto an existing head corrupts the
+/// head's state; a completed base receive does not create C's
+/// `dmu_recv_end_sync` target-snapshot stamping, so a delta cannot anchor
+/// onto a freshly base-received target). The cross-harness covers the full
+/// round-trip with C as the receiver.
+#[test]
+pub(super) fn snapshot_delta_send_c_shape_dnode_only() {
+    use oxidefs_kernel::fdio::MemFdIo;
+    const FD: u64 = 7;
+
+    let root = temp_root("eng_x02a_delta");
+    let root = root.path();
+    let base_payload = make_c_shape_source(root);
+
+    // Snapshot at the base state, then the post-snapshot dentry addition:
+    // a second file `g` (the root znode's bonus/dentry change — the
+    // dnode-only modification — plus its new znode object and data).
+    {
+        let mut pool = SpaPool::open(root, "tank").expect("open");
+        pool.spa
+            .snapshot("tank/data", "s1", &crate::spa_engine::RealTime)
+            .expect("snapshot 'tank/data@s1'");
+        pool.sync().expect("sync the snapshot");
+    }
+    // C semantics: a block's logical birth is the txg of the sync that
+    // commits it — the post-snapshot write must land in the pool's *next*
+    // sync txg (a stale txg would be misread as pre-snapshot).
+    let post_txg = Txg::from_u64({
+        let pool = SpaPool::open(root, "tank").expect("open");
+        let t = pool.spa.txg.lock();
+        if t.open_txg().is_some() {
+            t.current_txg()
+        } else {
+            t.current_txg() + 1
+        }
+    });
+    let (root_obj, g_zoid, g_payload) = {
+        let g_payload: Vec<u8> = (0..2048).map(|i| ((i * 7) % 251) as u8).collect();
+        let mut mount = zpl_mount_in_pool(root, "tank/data", TXG).expect("mount");
+        let root_obj = mount.root();
+        let g_zoid = mount
+            .create(root_obj, b"g", post_txg, FIXED_NOW, 0, 0, 0o644)
+            .expect("create the second file");
+        mount
+            .write(g_zoid, 0, &g_payload, post_txg, FIXED_NOW)
+            .expect("write g");
+        mount.commit().expect("commit (the post-snapshot delta)");
+        (root_obj, g_zoid, g_payload)
+    };
+
+    // The base stream (the snapshot's state) and the `-i` delta (s1 → head).
+    let base = {
+        let mut pool = SpaPool::open(root, "tank").expect("open");
+        let io = MemFdIo::new();
+        io.register(FD, Vec::new());
+        let io = pool
+            .send("tank/data@s1", None, TXG, io, FD, false, false, None)
+            .expect("the base send");
+        io.written(FD)
+    };
+    assert!(!base.is_empty(), "the base body is non-empty");
+
+    let delta = {
+        let mut pool = SpaPool::open(root, "tank").expect("open");
+        let io = MemFdIo::new();
+        io.register(FD, Vec::new());
+        let io = pool
+            .send(
+                "tank/data",
+                Some("tank/data@s1"),
+                TXG,
+                io,
+                FD,
+                false,
+                false,
+                None,
+            )
+            .expect("the delta send");
+        io.written(FD)
+    };
+    assert!(!delta.is_empty(), "the delta body is non-empty");
+
+    // The delta's shape (C `zfs send -i` for this change): the parent
+    // znode (the dnode-only modification) is present as a `DRR_OBJECT`, the
+    // new file's znode + data are present, and the parent znode is not
+    // inside any `DRR_FREEOBJECTS` run.
+    {
+        let io = MemFdIo::new();
+        io.register(FD, delta.clone());
+        let mut r = StreamReader::new(io, FD);
+        let mut objects: Vec<u64> = Vec::new();
+        let mut writes: Vec<u64> = Vec::new();
+        let mut frees: Vec<(u64, u64)> = Vec::new();
+        let mut first = true;
+        while let Some(rec) = r.next_record().expect("read the delta record") {
+            let t = rec.header.drr_type;
+            if first {
+                first = false;
+                assert_eq!(t, 0, "the delta opens with DRR_BEGIN");
+            }
+            match t {
+                1 => objects.push(rec.header.as_drr_object().drr_object),
+                2 => {
+                    let f = rec.header.as_drr_freeobjects();
+                    frees.push((f.drr_firstobj, f.drr_numobjs));
+                }
+                3 => writes.push(rec.header.as_drr_write().drr_object),
+                _ => {}
+            }
+        }
+        assert!(
+            objects.contains(&root_obj),
+            "the delta carries the parent znode (the dnode-only modification) — got OBJECTs {objects:?}"
+        );
+        assert!(
+            objects.contains(&g_zoid),
+            "the delta carries the new file's znode — got OBJECTs {objects:?}"
+        );
+        assert!(
+            writes.contains(&g_zoid),
+            "the delta carries the new file's data — got WRITEs {writes:?}"
+        );
+        assert!(
+            !frees
+                .iter()
+                .any(|&(firstobj, numobjs)| (firstobj..firstobj + numobjs).contains(&root_obj)),
+            "the parent znode is not inside a FREEOBJECTS run — got {frees:?}"
+        );
+    }
+
+    // Receive-side (the supported flows). This test's **core** is the
+    // send-side shape pin above (the X02-A fix); the receive half is a
+    // sanity check that the base stream lands in a fresh target.
+    //
+    // The base stream (a full send, `drr_fromguid == 0`) into a fresh target:
+    // `f` reads back byte-exact (the shared-objset base send is a **superset**
+    // — it may also carry the post-snapshot dentry; the base prefix — `f` —
+    // is the invariant).
+    //
+    // The combined "base + delta into a **single** fresh target" (the cross-A
+    // oxide-receive pattern) and the "delta into the anchor head" flow are NOT
+    // checked here because oxide's C-shape delta receive has two further
+    // residuals (both receive-side, separate from the send gate this pins):
+    //   1. the replay of a delta onto an existing C-shape head corrupts the
+    //      head's state (a `DRR_OBJECT` re-assertion of an already-present
+    //      znode leaves the znode `Corrupt` on lookup);
+    //   2. a completed base receive does not create C's `dmu_recv_end_sync`
+    //      target-snapshot stamping (the `--head--` anchor), so a delta
+    //      cannot anchor onto a freshly base-received target.
+    // The cross-harness covers the full round-trip with C as the receiver.
+    {
+        let mut pool = SpaPool::open(root, "tank").expect("open");
+        let io = MemFdIo::new();
+        io.register(FD, base);
+        let state = pool
+            .receive("tank/x02dst", 0, TXG, io, FD, false, false)
+            .unwrap_or_else(|e| panic!("base receive failed: {e:?}"));
+        assert!(matches!(state, ReceiveOutcome::Completed));
+    }
+    {
+        let mount = zpl_mount_in_pool(root, "tank/x02dst", TXG).expect("mount the target");
+        let f_zoid = mount.lookup(mount.root(), b"f", TXG).expect("lookup f");
+        assert_eq!(
+            mount
+                .read(f_zoid, 0, base_payload.len() as u64, TXG)
+                .expect("read f"),
+            base_payload
+        );
+    }
+    // `g_payload` is the post-snapshot delta's payload; the send-side shape
+    // pin above already asserts the delta carries `g`'s znode + data. The
+    // receive-side application of that delta is a documented residual (see
+    // the comment above), so it is not re-asserted here.
+    let _ = g_payload;
+}
+
+/// W5.4 (X02-A, standalone mirror): `Pool::send` of a **snapshot** (C
+/// `zfs send <head>@<tag>`) — the BEGIN carries the snapshot's own
+/// identity, the body is non-empty, and the stream received into a fresh
+/// dataset reads the snapshot's payload back byte-exact (the descriptor's
+/// COW gate excludes the post-snapshot blocks).
+#[test]
+pub(super) fn snapshot_base_send_standalone_engine() {
+    use oxidefs_kernel::fdio::MemFdIo;
+    const FD: u64 = 7;
+    const TXG2: Txg = Txg::from_u64(2);
+
+    let root = temp_root("eng_x02a_standalone");
+    let root = root.path();
+    let payload = make_source_dataset(root);
+
+    // A snapshot at the base state, then a post-snapshot modification on
+    // the head (new blocks born after the snapshot's COW gate).
+    {
+        let mut pool = Pool::open(root, "tank", TXG).expect("open");
+        pool.snapshot("tank/data", "s1", TXG)
+            .expect("snapshot 'tank/data@s1'");
+    }
+    {
+        let mut zfs = zpl_mount(root, "tank/data", TXG).expect("mount");
+        let f = zfs.lookup(ZFS_ROOT_OBJECT, b"f", TXG).expect("file");
+        zfs.write(f, 3 * 4096, b"post-snapshot", TXG2, FIXED_NOW)
+            .expect("after");
+        zfs.fsync(f, TXG2).expect("fsync");
+        zfs.sync(TXG2).expect("sync"); // ZIL-clean
+    }
+
+    // The snapshot's identity (what the BEGIN must carry).
+    let (snap_guid, snap_time) = {
+        let pool = Pool::open(root, "tank", TXG).expect("open");
+        let snap = pool
+            .pool
+            .dataset_by_name("tank/data@s1")
+            .expect("the snapshot");
+        (snap.ds.ds_guid, snap.ds.ds_creation_time)
+    };
+
+    // The snapshot base send (previously refused with `NotSupported`).
+    let bytes = {
+        let mut pool = Pool::open(root, "tank", TXG).expect("open");
+        let io = MemFdIo::new();
+        io.register(FD, Vec::new());
+        let io = pool
+            .send("tank/data@s1", None, TXG, io, FD, false, false)
+            .expect("the snapshot base send");
+        io.written(FD)
+    };
+    assert!(!bytes.is_empty(), "the snapshot base body is non-empty");
+
+    // The BEGIN carries the snapshot's identity: its guid, its name (no
+    // `@--head--`), its creation time, and no ancestor.
+    {
+        let io = MemFdIo::new();
+        io.register(FD, bytes.clone());
+        let mut r = StreamReader::new(io, FD);
+        let rec = r.next_record().expect("snapshot BEGIN").expect("a record");
+        assert_eq!(rec.header.drr_type, 0, "first record is DRR_BEGIN");
+        let b = rec.header.as_drr_begin();
+        assert_eq!(
+            b.drr_toguid, snap_guid,
+            "the BEGIN names the snapshot's guid"
+        );
+        assert_eq!(drr_toname_str(&b.drr_toname), "tank/data@s1");
+        assert_eq!(b.drr_creation_time, snap_time);
+        assert_eq!(b.drr_fromguid, 0, "a base send has no ancestor");
+    }
+
+    // The stream lands in a fresh dataset; the snapshot's payload reads
+    // back byte-exact.
+    {
+        let mut pool = Pool::open(root, "tank", TXG).expect("open");
+        let io = MemFdIo::new();
+        io.register(FD, bytes);
+        let state = pool
+            .receive("tank/copys1", VDEV_SIZE, TXG, io, FD, false, false)
+            .expect("receive into a fresh dataset");
+        assert!(matches!(state, ReceiveOutcome::Completed));
+    }
+    let zfs = zpl_mount(root, "tank/copys1", TXG).expect("mount the copy");
+    let f = zfs
+        .lookup(ZFS_ROOT_OBJECT, b"f", TXG)
+        .expect("lookup the file");
+    assert_eq!(
+        zfs.read(f, 0, payload.len() as u64, TXG).expect("read"),
+        payload
+    );
+}
+
+/// W5.4 (X02-A): the `from` anchor against a **snapshot** source (C
+/// `snapshot_is_before`): an earlier snapshot of the same head is the
+/// delta's anchor; an anchor that is not earlier than the source (a
+/// later snapshot in the chain) or that names a different head is refused
+/// with the C `not an earlier snapshot from the same fs` wording.
+#[test]
+pub(super) fn snapshot_source_anchor_gates() {
+    use oxidefs_kernel::fdio::MemFdIo;
+    const FD: u64 = 7;
+    const TXG2: Txg = Txg::from_u64(2);
+
+    let root = temp_root("eng_x02a_anchor");
+    let root = root.path();
+    make_source_dataset(root); // base state, written + synced at TXG
+
+    // Two snapshots on the chain: @s1 at the base state, then a
+    // modification at a later txg, then @s2 after it.
+    {
+        let mut pool = Pool::open(root, "tank", TXG).expect("open");
+        pool.snapshot("tank/data", "s1", TXG)
+            .expect("snap 'tank/data@s1'");
+    }
+    {
+        let mut zfs = zpl_mount(root, "tank/data", TXG).expect("mount");
+        let f = zfs.lookup(ZFS_ROOT_OBJECT, b"f", TXG).expect("file");
+        zfs.write(f, 3 * 4096, b"delta-bytes", TXG2, FIXED_NOW)
+            .expect("after s1");
+        zfs.fsync(f, TXG2).expect("fsync");
+        zfs.sync(TXG2).expect("sync"); // ZIL-clean
+    }
+    {
+        let mut pool = Pool::open(root, "tank", TXG).expect("open");
+        pool.snapshot("tank/data", "s2", TXG)
+            .expect("snap 'tank/data@s2'");
+    }
+
+    // Positive: a snapshot source anchored at an earlier snapshot sends
+    // (the s1→s2 delta) — the pre-fix `from_head != full` check refused
+    // every snapshot-source `-i`.
+    {
+        let mut pool = Pool::open(root, "tank", TXG).expect("open");
+        let io = MemFdIo::new();
+        io.register(FD, Vec::new());
+        let io = pool
+            .send(
+                "tank/data@s2",
+                Some("tank/data@s1"),
+                TXG,
+                io,
+                FD,
+                false,
+                false,
+            )
+            .expect("the s1→s2 delta send");
+        let bytes = io.written(FD);
+        assert!(!bytes.is_empty(), "the delta body is non-empty");
+        let io = MemFdIo::new();
+        io.register(FD, bytes);
+        let mut r = StreamReader::new(io, FD);
+        let rec = r.next_record().expect("delta BEGIN").expect("a record");
+        let b = rec.header.as_drr_begin();
+        assert_eq!(
+            drr_toname_str(&b.drr_toname),
+            "tank/data@s2",
+            "a snapshot source carries its own name"
+        );
+        assert_ne!(b.drr_fromguid, 0, "the delta carries the anchor's guid");
+    }
+
+    // Negative: an anchor that is NOT earlier than the snapshot source
+    // (a later snapshot in the chain) is refused (C `snapshot_is_before`).
+    {
+        let mut pool = Pool::open(root, "tank", TXG).expect("open");
+        let io = MemFdIo::new();
+        io.register(FD, Vec::new());
+        let err = pool
+            .send(
+                "tank/data@s1",
+                Some("tank/data@s2"),
+                TXG,
+                io,
+                FD,
+                false,
+                false,
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            Error::Other("not an earlier snapshot from the same fs".to_string())
+        );
+    }
+
+    // Negative: a cross-head anchor is refused (C `not an earlier
+    // snapshot from the same fs`).
+    {
+        let mut pool = Pool::open(root, "tank", TXG).expect("open");
+        pool.create_dataset("other", TXG).expect("other");
+        pool.snapshot("tank/other", "base", TXG)
+            .expect("snap 'tank/other@base'");
+        let io = MemFdIo::new();
+        io.register(FD, Vec::new());
+        let err = pool
+            .send(
+                "tank/data@s1",
+                Some("tank/other@base"),
+                TXG,
+                io,
+                FD,
+                false,
+                false,
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            Error::Other("not an earlier snapshot from the same fs".to_string())
+        );
+    }
+}

@@ -1,6 +1,16 @@
 #!/usr/bin/env bash
 # X02 cross — incremental send → receive, CROSS-backend (W5.4, 16.01 §2.4).
 #
+# STATUS (16.01 §7): direction A (oxide→zfs) is GREEN — the send-side
+# gate fix (block-outer/slot-inner, C `traverse_visitbp` rule) landed and
+# C receives base + delta byte-exact. Direction B (zfs→oxide) is a KNOWN
+# RED: the delta-receive replay onto the head corrupts the already-present
+# parent znode (receive-side, separate from the send gate — see 16.01 §7
+# "X02-B"). The leg still runs and fails honestly at `fs read x2b/src
+# a.bin`; that honest FAIL is the recorded result until the replay fix
+# lands. The script exits non-zero at that point (teardown on success
+# only, per the HAZARD discipline).
+#
 # The base is a SNAPSHOT full stream (not `--replicate` — oxide's replicate
 # SEND is unimplemented, K6-13, and the X05 row stays SKIP): the receiver
 # creates the target at the snapshot's state, then the `-i` delta applies
@@ -69,7 +79,7 @@ xc_c zfs receive "$XAR/src" < "$B1"; xc_cok "C: receive the base stream into $XA
 xc_dmesg_guard "C base receive"
 xc_c zfs receive "$XAR/src" < "$D1"; xc_cok "C: receive the delta stream onto $XAR/src"
 xc_dmesg_guard "C delta receive"
-xc_c zfs mount "$XAR/src"; xc_cok "C: mount $XAR/src"
+xc_cmount "$XAR/src"
 assert_eq "oxide->zfs: a.bin parity (the base survived)" "$MD5_A" "$(xc_md5 "$ALTROOT/$XAR/src/a.bin")"
 assert_eq "oxide->zfs: b.bin parity (the delta applied)" "$MD5_B" "$(xc_md5 "$ALTROOT/$XAR/src/b.bin")"
 ok "oxide->zfs: base + delta round-trip byte-exact"

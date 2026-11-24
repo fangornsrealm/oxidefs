@@ -21,22 +21,33 @@
 //! from-snapshot (whose `drr_fromguid` is carried in `DRR_BEGIN`). C gates the
 //! traversal on logical birth (`traverse_visitbp`, `dmu_traverse.c`):
 //!
-//! * an **allocated object is included** (a `DRR_OBJECT` + past-EOF `DRR_FREE`
-//!   emitted) only if it was *modified* since the from-snapshot — it carries a
-//!   level-0 data block or a spill block whose logical birth is after
-//!   `from_txg`. Unmodified objects are omitted entirely (no `DRR_OBJECT`);
-//! * each **level-0 data block** is emitted as `DRR_WRITE` / `DRR_WRITE_EMBEDDED`
-//!   only if its logical birth is after `from_txg`; holes are always `DRR_FREE`d;
+//! * the **inclusion gate is dnode-array-block granularity**: a block born
+//!   at/before `from_txg` is skipped whole — no `DRR_OBJECT`, no
+//!   `DRR_FREEOBJECTS`; a newer block emits **every** slot (allocated →
+//!   `DRR_OBJECT` + past-EOF `DRR_FREE`, free → `DRR_FREEOBJECTS`), even slots
+//!   whose dnode is unchanged (`send_cb`'s `ZB_DNODE_LEVEL` branch has no
+//!   per-object check). ZFS COW's a dnode's blkptr array on every block
+//!   write, so any object modification COW's its array block — the block
+//!   birth bounds the object set, and a dnode-only modification (a bonus
+//!   change, e.g. a directory gaining a dentry) is included too;
+//! * each **level-0 data block** of an included object is emitted as
+//!   `DRR_WRITE` / `DRR_WRITE_EMBEDDED` only if its logical birth is after
+//!   `from_txg`; holes are always `DRR_FREE`d;
 //! * a **spill block** is emitted with `DRR_SPILL_UNMODIFIED` when its logical
 //!   birth is at/before `from_txg` (C `zfs_send_unmodified_spill_blocks`, on by
 //!   default).
 //!
 //! `from_txg` is sender-internal (0 = full send): C 2.4.4 does **not** put it
-//! in the `DRR_BEGIN` wire record, only the ancestor `drr_fromguid`. Known
-//! divergence: an object whose *only* change is a dnode-only modification with
-//! no changed level-0/spill block (e.g. inline-ZAP growth) is not detectable
-//! from the oxide blkptr birth model, so it is omitted — C would emit its dnode.
-//! This matches C for every new/modified *data-block* scenario (the X02 case).
+//! in the `DRR_BEGIN` wire record, only the ancestor `drr_fromguid`.
+//!
+//! On a C-shape pool the block birth is read from the objset's `c_views`
+//! (the live dnode-array block blkptr, refreshed to the COW'd block by every
+//! sync re-pack), so the gate matches C exactly. A raw-model pool has no
+//! array blocks (in-place 512-byte dnode records, no birth) — its delta
+//! falls back to the per-object level-0/spill birth check
+//! (`object_is_touched`) with full-range `DRR_FREEOBJECTS`; there a
+//! dnode-only modification (no changed level-0/spill block) is not
+//! detectable and is omitted — the documented raw-model residual.
 //!
 //! ## Walk order (C `dmu_traverse` / `traverse_dnode`)
 //!
@@ -643,16 +654,17 @@ fn stream_err_to_error(e: StreamError) -> Error {
     }
 }
 
-/// `dmu_traverse` incremental inclusion (C `traverse_visitbp`, the
-/// `get_birth_time(td, bp) <= td_min_txg >> skip` rule): is this allocated
-/// object *modified* since `from_txg` — does it carry a level-0 data block or a
-/// spill block whose logical birth is after `from_txg`? A `zfs send -i` delta
-/// omits unmodified objects entirely (no `DRR_OBJECT`); only touched objects
-/// are emitted.
+/// RAW-MODEL incremental fallback: is this allocated object *modified* since
+/// `from_txg` — does it carry a level-0 data block or a spill block whose
+/// logical birth is after `from_txg`? A raw pool carries no
+/// dnode-array-block birth (C's `traverse_visitbp` gate, applied in
+/// [`send_full`]), so the per-object check is the only gate there: a
+/// `zfs send -i` delta omits unmodified objects entirely (no `DRR_OBJECT`);
+/// only touched objects are emitted.
 ///
-/// (The oxide blkptr model carries no dnode-level birth, so a dnode-only
-/// modification with no changed level-0/spill block is not detectable here and
-/// is omitted — a documented divergence from C for that class of object.)
+/// (Raw-model residual: a dnode-only modification with no changed level-0/
+/// spill block is not detectable here and is omitted — C would emit its
+/// dnode via the COW'd array block.)
 fn object_is_touched(dn: &Dnode, dnp: &DnodePhys, from_txg: u64) -> bool {
     if (dnp.dn_flags & DNODE_FLAG_SPILL_BLKPTR) != 0 && dnp.spill().birth_word[1] > from_txg {
         return true;
@@ -736,136 +748,182 @@ pub fn send_full<Io: FdIo>(
         1
     };
 
-    for object_id in walk_start..maxobj {
-        if !allocated.contains(&object_id) {
-            cookie.dump_freeobjects(object_id, 1)?;
-            continue;
-        }
-
-        // Load the dnode (C: `dmu_read`/`dn_hold`), then its attributes.
-        let bonus_raw = os.bonus(object_id, arc, txg, executor)?;
-        let dn = os.dnode(object_id).ok_or(Error::NotFound)?;
-        let dnp = dn.phys();
-        let dblksz = if dnp.dblksz() != 0 {
-            dnp.dblksz()
-        } else {
-            os.blocksize()
-        };
-
-        // C `dmu_traverse` (incremental): an object appears in the delta only
-        // if it was modified since the from-snapshot (a level-0 data block or a
-        // spill with logical birth after `from_txg`). Unmodified objects are
-        // omitted entirely (no `DRR_OBJECT` / past-EOF `FREE`).
-        if incremental && !object_is_touched(&dn, &dnp, begin.from_txg) {
-            continue;
-        }
-
-        // Bonus payload, zero-padded to `P2ROUNDUP(dn_bonuslen, 8)` (C
-        // `dump_dnode`; the `DRR_OBJECT` payload size the codec asserts).
-        let bonus_size = ((bonus_raw.len() + 7) & !7) as usize;
-        let mut bonus_pad = vec![0u8; bonus_size];
-        bonus_pad[..bonus_raw.len().min(bonus_size)]
-            .copy_from_slice(&bonus_raw[..bonus_raw.len().min(bonus_size)]);
-
-        cookie.dump_object(object_id, &dnp, &bonus_pad, dblksz)?;
-
-        // The dnode's spill block (C `do_dump`): the OBJECT range dumps
-        // `dump_dnode` (the `DRR_OBJECT` + the pending past-EOF `DRR_FREE`)
-        // and *then* the spill **before** any data block — `dump_spill`
-        // flushes the pending `FREE`. Read through the ARC at the spill
-        // bookmark (`DMU_SPILL_BLKID`); it is not in the level-0 tree.
-        if (dnp.dn_flags & DNODE_FLAG_SPILL_BLKPTR) != 0 {
-            let spill_bp = dnp.spill();
-            let spill_data = arc
-                .read(dn.bookmark(0, DMU_SPILL_BLKID), &spill_bp, txg, executor)
-                .map_err(zio_err)?;
-            let blksz = spill_data.len() as u64;
-            cookie.dump_spill(object_id, blksz, spill_bp.birth_word[1], &spill_data)?;
-        }
-
-        // The object's level-0 blocks, ascending (C `traverse_dnode`).
-        for blkid in 0..=dnp.dn_maxblkid {
-            // `zfs send -t` resume: `resume_object`'s level-0 blocks below
-            // the resume offset are not re-sent (C `do_dump`'s DATA-case
-            // ASSERT `start_blkid == DMU_SPILL_BLKID || offset >=
-            // resume_offset`); only the spill block (handled above) and the
-            // blocks at `offset >= resume_offset` emit.
-            if object_id == begin.resume_object && blkid.wrapping_mul(dblksz) < begin.resume_offset
-            {
+    // C's incremental inclusion gate is **dnode-array-block granularity**
+    // (`traverse_visitbp`, `dmu_traverse.c` — `get_birth_time(td, bp) <=
+    // td_min_txg` skips the whole block): a block born at/before `from_txg`
+    // emits nothing (no `DRR_OBJECT`, no `DRR_FREEOBJECTS`); a newer block
+    // emits **every** slot — allocated → `DRR_OBJECT` (C `send_cb`'s
+    // `ZB_DNODE_LEVEL` branch has no per-object check), free →
+    // `DRR_FREEOBJECTS` (C `dump_dnode` on a free slot) — with each slot's
+    // level-0/spill blocks still individually birth-gated below (C
+    // `traverse_dnode` → `traverse_visitbp`). This is why a dnode-only
+    // modification (a bonus change, no new level-0 block) appears in C's
+    // delta: its array block was COW'd, so the block's birth is newer. (C
+    // re-writes a dnode's blkptr array on every block write, so any data
+    // change COW's the array block — the block birth bounds it all.)
+    //
+    // A raw-model pool has no dnode-array blocks (in-place 512-byte records
+    // with no birth) — the gate falls back to the per-object level-0/spill
+    // birth check (`object_is_touched`) and full-range `DRR_FREEOBJECTS`,
+    // the oxide-internal shape the pinned send tests assert.
+    let raw_model = !os.has_c_views();
+    for block_first in (0..maxobj).step_by(DNODES_PER_BLOCK as usize) {
+        let base = block_first as u64;
+        let block_birth = os.c_view_block_birth(base, DNODES_PER_BLOCK);
+        if incremental && !raw_model {
+            // `Some(birth) <= from_txg`: C skips the block (born at/before
+            // the anchor). `None`: the block carries no allocated C-view
+            // dnode (fully free) — C skips it unless it was COW'd and every
+            // dnode in it was then freed (a corner the gate cannot see,
+            // the documented residual).
+            if block_birth.map_or(true, |birth| birth <= begin.from_txg) {
                 continue;
             }
-            match dn.block(0, blkid) {
-                // An unallocated (never-written) slot: C does not visit it —
-                // no record — **unless** the dnode's raw tail carries an
-                // **embedded** block there (C `traverse_visitbp` reads the
-                // tail slot directly; a `dn_used == 0` dnode's block map is
-                // never seeded by `load_blocks`, so the map hides the inline
-                // slot that the record carries).
-                None => {
-                    if dnp.dn_nlevels == 1
-                        && blkid < dnp.dn_nblkptr as u64
-                        && BlkPtr::from_raw(dnp.blkptr_raw(blkid as usize)).is_embedded()
-                    {
-                        let raw = dnp.blkptr_raw(blkid as usize);
-                        let bp = BlkPtr::from_raw(raw);
-                        // The incremental inclusion rule matches the
-                        // allocated-block arm above (C `traverse_visitbp`
-                        // skips blocks born at/before `from_txg`).
-                        if !incremental || bp.birth_word[1] > begin.from_txg {
-                            if send_do_embed(&bp, begin.featureflags) {
-                                cookie.dump_write_embedded(
-                                    object_id,
-                                    blkid.wrapping_mul(dblksz),
-                                    dblksz,
-                                    &bp,
-                                )?;
-                            } else {
-                                // Decode the inline payload (LZ4 when
-                                // compressed) into a plain `DRR_WRITE` (C
-                                // `dmu_dump_write` on a non-embedded send).
-                                let data = Objset::decode_embedded_blkptr(raw)?;
-                                cookie.dump_write(
-                                    dnp.dn_type as u32,
-                                    object_id,
-                                    blkid.wrapping_mul(dblksz),
-                                    dblksz,
-                                    &bp,
-                                    &data,
-                                )?;
+        }
+        for slot in 0..DNODES_PER_BLOCK {
+            let object_id = base + slot;
+
+            // `zfs send -t` resume: objects below `resume_object` emit no
+            // records (C `dump_dnode`'s `object < resume_object` return —
+            // the resume block itself is still visited, `send_cb`'s
+            // "at most one block's worth" ASSERT).
+            if object_id < walk_start {
+                continue;
+            }
+
+            if !allocated.contains(&object_id) {
+                cookie.dump_freeobjects(object_id, 1)?;
+                continue;
+            }
+
+            // Load the dnode (C: `dmu_read`/`dn_hold`), then its attributes.
+            let bonus_raw = os.bonus(object_id, arc, txg, executor)?;
+            let dn = os.dnode(object_id).ok_or(Error::NotFound)?;
+            let dnp = dn.phys();
+            let dblksz = if dnp.dblksz() != 0 {
+                dnp.dblksz()
+            } else {
+                os.blocksize()
+            };
+
+            // RAW-MODEL FALLBACK ONLY: a raw pool carries no
+            // dnode-array-block birth, so an object appears in the delta
+            // only if it was modified since the from-snapshot (a level-0
+            // data block or a spill with logical birth after `from_txg`);
+            // an unmodified object is omitted entirely (no `DRR_OBJECT` /
+            // past-EOF `FREE`).
+            if incremental && raw_model && !object_is_touched(&dn, &dnp, begin.from_txg) {
+                continue;
+            }
+
+            // Bonus payload, zero-padded to `P2ROUNDUP(dn_bonuslen, 8)` (C
+            // `dump_dnode`; the `DRR_OBJECT` payload size the codec asserts).
+            let bonus_size = ((bonus_raw.len() + 7) & !7) as usize;
+            let mut bonus_pad = vec![0u8; bonus_size];
+            bonus_pad[..bonus_raw.len().min(bonus_size)]
+                .copy_from_slice(&bonus_raw[..bonus_raw.len().min(bonus_size)]);
+
+            cookie.dump_object(object_id, &dnp, &bonus_pad, dblksz)?;
+
+            // The dnode's spill block (C `do_dump`): the OBJECT range dumps
+            // `dump_dnode` (the `DRR_OBJECT` + the pending past-EOF `DRR_FREE`)
+            // and *then* the spill **before** any data block — `dump_spill`
+            // flushes the pending `FREE`. Read through the ARC at the spill
+            // bookmark (`DMU_SPILL_BLKID`); it is not in the level-0 tree.
+            if (dnp.dn_flags & DNODE_FLAG_SPILL_BLKPTR) != 0 {
+                let spill_bp = dnp.spill();
+                let spill_data = arc
+                    .read(dn.bookmark(0, DMU_SPILL_BLKID), &spill_bp, txg, executor)
+                    .map_err(zio_err)?;
+                let blksz = spill_data.len() as u64;
+                cookie.dump_spill(object_id, blksz, spill_bp.birth_word[1], &spill_data)?;
+            }
+
+            // The object's level-0 blocks, ascending (C `traverse_dnode`).
+            for blkid in 0..=dnp.dn_maxblkid {
+                // `zfs send -t` resume: `resume_object`'s level-0 blocks below
+                // the resume offset are not re-sent (C `do_dump`'s DATA-case
+                // ASSERT `start_blkid == DMU_SPILL_BLKID || offset >=
+                // resume_offset`); only the spill block (handled above) and the
+                // blocks at `offset >= resume_offset` emit.
+                if object_id == begin.resume_object
+                    && blkid.wrapping_mul(dblksz) < begin.resume_offset
+                {
+                    continue;
+                }
+                match dn.block(0, blkid) {
+                    // An unallocated (never-written) slot: C does not visit it —
+                    // no record — **unless** the dnode's raw tail carries an
+                    // **embedded** block there (C `traverse_visitbp` reads the
+                    // tail slot directly; a `dn_used == 0` dnode's block map is
+                    // never seeded by `load_blocks`, so the map hides the inline
+                    // slot that the record carries).
+                    None => {
+                        if dnp.dn_nlevels == 1
+                            && blkid < dnp.dn_nblkptr as u64
+                            && BlkPtr::from_raw(dnp.blkptr_raw(blkid as usize)).is_embedded()
+                        {
+                            let raw = dnp.blkptr_raw(blkid as usize);
+                            let bp = BlkPtr::from_raw(raw);
+                            // The incremental inclusion rule matches the
+                            // allocated-block arm above (C `traverse_visitbp`
+                            // skips blocks born at/before `from_txg`).
+                            if !incremental || bp.birth_word[1] > begin.from_txg {
+                                if send_do_embed(&bp, begin.featureflags) {
+                                    cookie.dump_write_embedded(
+                                        object_id,
+                                        blkid.wrapping_mul(dblksz),
+                                        dblksz,
+                                        &bp,
+                                    )?;
+                                } else {
+                                    // Decode the inline payload (LZ4 when
+                                    // compressed) into a plain `DRR_WRITE` (C
+                                    // `dmu_dump_write` on a non-embedded send).
+                                    let data = Objset::decode_embedded_blkptr(raw)?;
+                                    cookie.dump_write(
+                                        dnp.dn_type as u32,
+                                        object_id,
+                                        blkid.wrapping_mul(dblksz),
+                                        dblksz,
+                                        &bp,
+                                        &data,
+                                    )?;
+                                }
                             }
                         }
                     }
-                }
-                // A freed block (a retained hole blkptr): DRR_FREE (always).
-                Some(bp) if bp.is_hole() => {
-                    cookie.dump_free(object_id, blkid.wrapping_mul(dblksz), dblksz)?
-                }
-                // A block born after `from_txg` (or a full send): WRITE / EMBEDDED.
-                Some(bp) if !incremental || bp.birth_word[1] > begin.from_txg => {
-                    // An embedded block the flags allow to send inline.
-                    if send_do_embed(&bp, begin.featureflags) {
-                        cookie.dump_write_embedded(
-                            object_id,
-                            blkid.wrapping_mul(dblksz),
-                            dblksz,
-                            &bp,
-                        )?;
-                    } else {
-                        // A real data block: DRR_WRITE (payload read through the ARC).
-                        let data = os.read(object_id, blkid, txg, arc, executor)?;
-                        cookie.dump_write(
-                            dnp.dn_type as u32,
-                            object_id,
-                            blkid.wrapping_mul(dblksz),
-                            dblksz,
-                            &bp,
-                            &data,
-                        )?;
+                    // A freed block (a retained hole blkptr): DRR_FREE (always).
+                    Some(bp) if bp.is_hole() => {
+                        cookie.dump_free(object_id, blkid.wrapping_mul(dblksz), dblksz)?
                     }
+                    // A block born after `from_txg` (or a full send): WRITE / EMBEDDED.
+                    Some(bp) if !incremental || bp.birth_word[1] > begin.from_txg => {
+                        // An embedded block the flags allow to send inline.
+                        if send_do_embed(&bp, begin.featureflags) {
+                            cookie.dump_write_embedded(
+                                object_id,
+                                blkid.wrapping_mul(dblksz),
+                                dblksz,
+                                &bp,
+                            )?;
+                        } else {
+                            // A real data block: DRR_WRITE (payload read through the ARC).
+                            let data = os.read(object_id, blkid, txg, arc, executor)?;
+                            cookie.dump_write(
+                                dnp.dn_type as u32,
+                                object_id,
+                                blkid.wrapping_mul(dblksz),
+                                dblksz,
+                                &bp,
+                                &data,
+                            )?;
+                        }
+                    }
+                    // A block born at/before `from_txg`: C omits it
+                    // (`traverse_visitbp`, its data is already in the base stream).
+                    Some(_) => {}
                 }
-                // A block born at/before `from_txg`: C omits it
-                // (`traverse_visitbp`, its data is already in the base stream).
-                Some(_) => {}
             }
         }
     }

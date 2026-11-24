@@ -2484,7 +2484,47 @@ impl DslPool {
         //    A fresh root additionally records its new offset.
         offs.root = Some(root_off);
         self.data_offs.insert(dsobj, offs);
+        // The sharing siblings' old root identity — captured before the
+        // head's re-wire below replaces the head's own `ds_bp`.
+        let old_root_dva = self
+            .datasets
+            .get(&dsobj)
+            .ok_or(Error::Corrupt)?
+            .ds
+            .ds_bp
+            .blk_dva[0];
         self.wire_dataset_bp(dsobj, txg, root_bp)?;
+        // 4b) Sibling datasets sharing this data objset — the head's
+        //     snapshots (C copies the origin's `ds_bp` at creation,
+        //     dsl_dataset.c:1226 — and keeps the old chain alive for them
+        //     by COW, never re-wiring them). This re-pack re-wrote the
+        //     chain's blocks **in place** (the K4 in-place intent), so a
+        //     sharing `ds_bp` now names an overwritten block: opening the
+        //     snapshot's objset verifies its root against the stale
+        //     checksum and fails `Corrupt` (X02-A). Re-point every sharing
+        //     dataset (a non-HOLE `ds_bp` on the same identity DVA) to the
+        //     new root — oxide's superset-base semantics: the snapshot's
+        //     send walks the current chain, carrying the snapshot's BEGIN
+        //     identity — and drop its in-memory records, which still name
+        //     the old (now-overwritten) blocks (the next open rebuilds
+        //     them from the new root).
+        let sharing: alloc::vec::Vec<u64> = self
+            .datasets
+            .iter()
+            .filter(|(id, rec)| {
+                **id != dsobj
+                    && !rec.ds.ds_bp.blk_dva[0].is_empty()
+                    && rec.ds.ds_bp.blk_dva[0] == old_root_dva
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for other in sharing {
+            self.wire_dataset_bp(other, txg, root_bp)?;
+            self.sb.objsets.remove(&other);
+            self.sb.c_views.retain(|(os_id, _), _| *os_id != other);
+            self.sb.cow_homes.retain(|(os_id, _)| *os_id != other);
+            self.data_offs.remove(&other);
+        }
         self.mos_dirty = true;
         if root_fresh {
             self.data_root_offs.insert(dsobj, root_off);

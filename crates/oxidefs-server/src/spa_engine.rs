@@ -1298,11 +1298,24 @@ impl SpaPool {
     ///   `from`-snapshot;
     /// - [`Error::Other`] — the `from` anchor is not an earlier snapshot of
     ///   the same filesystem (C `not an earlier snapshot from the same fs`);
-    /// - [`Error::NotSupported`] — not a filesystem, or unformed (no data
-    ///   plane to send);
+    /// - [`Error::NotSupported`] — a volume, or unformed (no data plane to
+    ///   send);
     /// - [`Error::InvalidArgument`] / [`Error::Corrupt`] — an encrypted
     ///   dataset with no root key, or a bad one (the key registration);
     /// - the mapped send error (a backend failure, an unreadable object).
+    ///
+    /// X02-A: a **snapshot** is a legitimate send source (C `zfs send
+    /// <head>@<tag>`): it shares the head's data objset (its `ds_bp` is the
+    /// head's objset root), and the `DRR_BEGIN` carries the snapshot's own
+    /// guid / name / creation time (C `create_begin_record` — `drr_toguid`
+    /// = the snapshot's guid, `drr_toname` without `@--head--`). The receiver
+    /// stamps the target snapshot from that identity, which is the anchor a
+    /// subsequent delta receive checks (`drr_fromguid`). The body is the
+    /// current objset state with the snapshot's identity (a superset of the
+    /// as-of state — oxide's COW keeps every pre-snapshot block, and a true
+    /// as-of body is not reconstructible without txg-versioned dnode reads;
+    /// C's receiver applies the records verbatim, so the extra post-snapshot
+    /// records are harmless: the delta re-applies them).
     pub fn send<Io: FdIo>(
         &mut self,
         name: &str,
@@ -1316,28 +1329,33 @@ impl SpaPool {
     ) -> OxideResult<Io> {
         let dsl = self.spa.dsl();
         let full = dsl.resolve_name(name)?;
-        let dsobj = dsl
-            .dataset_by_name(&full)
-            .map(|d| d.dsobj)
-            .ok_or(Error::DatasetNotFound)?;
-        let (ds_guid, creation_time) = {
-            let ds = dsl.dataset_by_name(&full).expect("resolved above");
-            if ds.prop_type() != "filesystem" {
-                return Err(Error::NotSupported);
-            }
-            // A create-only (unsynced) dataset has a HOLE data-objset root
-            // — no data plane to send (the data objset is wired at
-            // `Spa::sync`).
-            if BlkPtr::from_raw(ds.ds.ds_bp).is_hole() {
-                return Err(Error::NotSupported);
-            }
-            (ds.ds.ds_guid, ds.ds.ds_creation_time)
-        };
+        let ds = dsl.dataset_by_name(&full).ok_or(Error::DatasetNotFound)?;
+        match ds.prop_type() {
+            // X02-A: a snapshot sends (see above); a volume does not.
+            "filesystem" | "snapshot" => {}
+            _ => return Err(Error::NotSupported),
+        }
+        // The source identity (C `create_begin_record`: the snapshot's own
+        // guid / creation time when the source is a snapshot) + the chain
+        // position, captured before the mount's mutable borrow.
+        let (toguid, creation_time) = (ds.ds.ds_guid, ds.ds.ds_creation_time);
+        let is_snapshot = ds.prop_type() == "snapshot";
+        let source_creation_txg = ds.ds.ds_creation_txg;
+        let dsobj = ds.dsobj;
+        // A create-only (unsynced) dataset has a HOLE data-objset root
+        // — no data plane to send (the data objset is wired at
+        // `Spa::sync`).
+        if BlkPtr::from_raw(ds.ds.ds_bp).is_hole() {
+            return Err(Error::NotSupported);
+        }
 
         // Incremental (`-i from`): resolve the anchor to the ancestor guid +
         // the sender-internal birth gate (C `zfs_send_one_cb_impl` →
         // `snapshot_is_before`; `dsc_fromtxg = ancestor_zb.zbm_creation_txg`).
-        // `from` must name an earlier snapshot of THIS head.
+        // `from` must name an earlier snapshot of this head (the source
+        // name up to the first `@`); when the source is itself a snapshot,
+        // the anchor must be strictly earlier in that head's chain.
+        let source_head = full.split_once('@').map_or(full.as_str(), |(head, _)| head);
         let (fromguid, from_txg) = match from {
             None => (0, 0),
             Some(from_name) => {
@@ -1345,15 +1363,17 @@ impl SpaPool {
                 let (from_head, _tag) = from_full.rsplit_once('@').ok_or_else(|| {
                     Error::Other("not an earlier snapshot from the same fs".to_string())
                 })?;
-                let snap = dsl
+                let from_snap = dsl
                     .dataset_by_name(&from_full)
                     .ok_or(Error::DatasetNotFound)?;
-                if from_head != full {
+                if from_head != source_head
+                    || (is_snapshot && from_snap.ds.ds_creation_txg >= source_creation_txg)
+                {
                     return Err(Error::Other(
                         "not an earlier snapshot from the same fs".to_string(),
                     ));
                 }
-                (snap.ds.ds_guid, snap.ds.ds_creation_txg)
+                (from_snap.ds.ds_guid, from_snap.ds.ds_creation_txg)
             }
         };
 
@@ -1361,7 +1381,9 @@ impl SpaPool {
         // own reads decrypt against this registration.
         super::engine::zpl_register_in_pool_key(self, &full, dsobj, txg, root_key)?;
 
-        // Mount (ZIL-clean) the data objset, then drive the send over `io`.
+        // Mount (ZIL-clean) the data objset — for a snapshot source, its
+        // own dsobj (whose `ds_bp` is the shared head objset root — C
+        // `dsl_dataset.c:1226`) — then drive the send over `io`.
         let zfs = self.spa.dsl_mut().zpl_mount_c(dsobj, txg)?;
         let begin = SendBegin {
             drr_type: DMU_OST_ZFS,
@@ -1383,12 +1405,14 @@ impl SpaPool {
                 }
                 flags
             },
-            toguid: ds_guid,
+            toguid,
             fromguid,
             from_txg,
             creation_time,
             toname: full,
-            is_snapshot: false,
+            // X02-A: C `create_begin_record` appends `@--head--` iff this
+            // is not a snapshot — a snapshot base carries its own name.
+            is_snapshot,
             flags: 0,
             // A fresh / incremental send resumes from the start (C: the
             // RESUMING flag is set only by `zfs send -t`, driven by
@@ -1834,14 +1858,28 @@ impl SpaPool {
                         "cannot receive incremental stream: destination '{full}' does not exist"
                     ))
                 })?;
-                // Its most-recent snapshot (the chain is newest-first: the
-                // head's `ds_next_snap_obj`) must be the delta's anchor —
-                // the stream carries `drr_fromguid`, and only a head whose
-                // newest snapshot matches it can apply the delta.
-                let anchored = (head.ds.ds_next_snap_obj != 0)
-                    && dsl
-                        .dataset(head.ds.ds_next_snap_obj)
-                        .is_some_and(|snap| snap.ds.ds_guid == begin.fromguid);
+                // Its most-recent snapshot (the C-faithful chain is
+                // newest-first via `ds_prev_snap_obj`: the head's
+                // `ds_prev_snap_obj` is its newest snapshot, and a snapshot's
+                // `ds_prev_snap_obj` is the next-older one — the head's
+                // `ds_next_snap_obj` is **0**; a snapshot's
+                // `ds_next_snap_obj` points back at its head) must carry the
+                // delta's anchor — the stream carries `drr_fromguid`, and C
+                // (`recv_begin_check_existing_impl`) walks the chain from the
+                // head's newest snapshot until it finds the one whose
+                // `ds_guid` matches it.
+                let mut obj = head.ds.ds_prev_snap_obj;
+                let mut anchored = false;
+                while obj != 0 {
+                    match dsl.dataset(obj) {
+                        Some(snap) if snap.ds.ds_guid == begin.fromguid => {
+                            anchored = true;
+                            break;
+                        }
+                        Some(snap) => obj = snap.ds.ds_prev_snap_obj,
+                        None => break,
+                    }
+                }
                 (head.dsobj, anchored)
             };
             if !anchored {
