@@ -730,7 +730,9 @@ fn lifecycle_single() {
     let pool = "lcrust_single";
     let fx = common_lifecycle("single", pool, t, &root, &legs);
 
-    // attach_second_leg (single only): the pool becomes a mirror.
+    // attach_second_leg (single only): the pool becomes a mirror. C
+    // `zpool attach` runs a RESILVER — until it settles, `status` names the
+    // `replacing` top with both legs; `opool wait` settles it (K7-D8).
     let opool = opool_bin();
     let new = attach.unwrap();
     ok(
@@ -748,6 +750,27 @@ fn lifecycle_single() {
     );
     let st = run(&opool, &root, &["status", pool]);
     ok(&st, "status after attach");
+    let st = String::from_utf8_lossy(&st.stdout).into_owned();
+    assert!(
+        st.contains("replacing"),
+        "topology: a replacing top mid-RESILVER:\n{st}"
+    );
+    assert!(
+        st.contains(legs[0].to_str().unwrap()),
+        "original leg present (mid-RESILVER):\n{st}"
+    );
+    assert!(
+        st.contains(new.to_str().unwrap()),
+        "attached leg present (mid-RESILVER):\n{st}"
+    );
+
+    ok(
+        &run(&opool, &root, &["wait", pool]),
+        "opool wait (settle RESILVER)",
+    );
+
+    let st = run(&opool, &root, &["status", pool]);
+    ok(&st, "status after wait");
     let st = String::from_utf8_lossy(&st.stdout).into_owned();
     let mirrors = st
         .lines()

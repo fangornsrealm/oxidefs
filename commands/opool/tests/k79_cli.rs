@@ -312,6 +312,34 @@ fn attach_single_to_mirror_persists_for_status() {
         String::from_utf8_lossy(&status.stderr)
     );
     let out = String::from_utf8_lossy(&status.stdout);
+    // C `zpool attach` runs a RESILVER: until it settles, the pool's top is
+    // a `replacing` vdev carrying both legs (K7, `Spa::resume_resilver`) —
+    // a *subsequent* `status` invocation must name the new leg (the
+    // cross-invocation persistence `spa_register_device` provides).
+    assert!(
+        out.to_lowercase().contains("replacing"),
+        "expected a replacing vdev in `status` (mid-RESILVER), got:\n{out}"
+    );
+    assert!(
+        out.contains("vdev_b"),
+        "expected the new leg to appear in `status`, got:\n{out}"
+    );
+
+    // `opool wait` settles the RESILVER (K7-D8, C `zpool wait`): the
+    // `replacing` topology collapses to a two-leg mirror.
+    let wait = opool(Some(root.path()), &["wait", "tank"]);
+    assert!(
+        wait.status.success(),
+        "wait failed: stderr={}",
+        String::from_utf8_lossy(&wait.stderr)
+    );
+    let status = opool(Some(root.path()), &["status", "tank"]);
+    assert!(
+        status.status.success(),
+        "status (settled) failed: stderr={}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    let out = String::from_utf8_lossy(&status.stdout);
     assert!(
         out.to_lowercase().contains("mirror"),
         "expected a mirror vdev in `status`, got:\n{out}"

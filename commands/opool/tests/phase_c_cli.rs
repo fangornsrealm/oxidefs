@@ -117,10 +117,12 @@ fn labelclear_wipes_all_four_labels() {
 }
 
 /// `opool detach` (C `zpool detach`): attach a second leg to a single-disk
-/// pool, then detach it — the pool collapses back to a single disk (`status`
-/// names only the survivor), the detached leg's labels are cleared (the
-/// device is freed), and a *subsequent* `opool status` still re-imports the
-/// pool (the registry no longer lists the freed leg).
+/// pool, settle the attach RESILVER (C `zpool attach` runs one; K7-D8's
+/// `opool wait` drives it to completion), then detach the leg — the pool
+/// collapses back to a single disk (`status` names only the survivor), the
+/// detached leg's labels are cleared (the device is freed), and a
+/// *subsequent* `opool status` still re-imports the pool (the registry no
+/// longer lists the freed leg).
 #[test]
 fn detach_collapses_mirror_to_single() {
     let dir = tempfile::tempdir().unwrap();
@@ -129,12 +131,14 @@ fn detach_collapses_mirror_to_single() {
     let s0 = img0.to_str().unwrap();
     let s1 = img1.to_str().unwrap();
 
-    // A single-disk pool, then a second leg attached (a two-leg mirror).
+    // A single-disk pool, then a second leg attached — a two-leg mirror once
+    // the attach RESILVER settles.
     assert_ok(&opool(Some(dir.path()), &["create", "tank", s0]), "create");
     assert_ok(
         &opool(Some(dir.path()), &["attach", "tank", s0, s1]),
         "attach",
     );
+    assert_ok(&opool(Some(dir.path()), &["wait", "tank"]), "wait");
 
     // The pool is a two-leg mirror: both legs named in the tree.
     let mirror = opool(Some(dir.path()), &["status", "tank"]);
@@ -195,10 +199,13 @@ fn detach_unknown_leg_is_error() {
 }
 
 /// `opool replace` (C `zpool replace`): replace a single-disk pool's disk
-/// with a new one — `status` names the new disk (not the old one), the old
-/// disk's labels are cleared (the device is freed), and a *subsequent*
-/// `opool status` still re-imports the pool (the registry now lists the new
-/// disk, not the freed one).
+/// with a new one. C runs a RESILVER: until it settles, `status` names BOTH
+/// disks under a `replacing` top (the new leg is still unreplicated). After
+/// the RESILVER settles (`opool wait`, K7-D8) the pool is a single disk
+/// again — `status` names the new disk (not the old one), the old disk's
+/// labels are cleared (the device is freed), and a *subsequent* `opool
+/// status` still re-imports the pool (the registry now lists the new disk,
+/// not the freed one).
 #[test]
 fn replace_single_disk_swaps_the_top() {
     let dir = tempfile::tempdir().unwrap();
@@ -209,11 +216,28 @@ fn replace_single_disk_swaps_the_top() {
 
     assert_ok(&opool(Some(dir.path()), &["create", "tank", s0]), "create");
 
-    // Replace the pool's single disk with a new one.
+    // Replace the pool's single disk with a new one (starts a RESILVER).
     assert_ok(
         &opool(Some(dir.path()), &["replace", "tank", s0, s1]),
         "replace",
     );
+
+    // Mid-RESILVER, C `zpool status` names both disks under the `replacing`
+    // top.
+    let replacing = opool(Some(dir.path()), &["status", "tank"]);
+    assert_ok(&replacing, "status (replacing)");
+    let replacing_text = String::from_utf8_lossy(&replacing.stdout);
+    assert!(
+        replacing_text.contains(s0),
+        "original disk present: {replacing_text}"
+    );
+    assert!(
+        replacing_text.contains(s1),
+        "fresh disk present: {replacing_text}"
+    );
+
+    // Settle the RESILVER (K7-D8, C `zpool wait`).
+    assert_ok(&opool(Some(dir.path()), &["wait", "tank"]), "wait");
 
     // A *subsequent* invocation re-imports the pool fine (the registry now
     // lists the new disk) and shows only the new disk.
@@ -373,7 +397,8 @@ fn labelclear_missing_device_is_error() {
 /// its identity); the second leg becomes a fresh pool `tank2` over the same
 /// data. A *subsequent* `opool status` of either pool re-imports it over
 /// exactly its own device, and the split leg's labels carry the new pool's
-/// identity.
+/// identity. (C `zpool attach` runs a RESILVER, so the attach is settled
+/// with `opool wait` — K7-D8 — before the split.)
 #[test]
 fn split_creates_two_pools() {
     let dir = tempfile::tempdir().unwrap();
@@ -382,12 +407,14 @@ fn split_creates_two_pools() {
     let s0 = img0.to_str().unwrap();
     let s1 = img1.to_str().unwrap();
 
-    // A single-disk pool, then a second leg attached (a two-leg mirror).
+    // A single-disk pool, then a second leg attached — a two-leg mirror once
+    // the attach RESILVER settles.
     assert_ok(&opool(Some(dir.path()), &["create", "tank", s0]), "create");
     assert_ok(
         &opool(Some(dir.path()), &["attach", "tank", s0, s1]),
         "attach",
     );
+    assert_ok(&opool(Some(dir.path()), &["wait", "tank"]), "wait");
 
     // The pool is a two-leg mirror: both legs named in the tree.
     let mirror = opool(Some(dir.path()), &["status", "tank"]);

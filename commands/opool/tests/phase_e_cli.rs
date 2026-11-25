@@ -1,4 +1,4 @@
-//! Phase-E `zpool` parity tests for the `wait` thin command (C `zpool wait`).
+//! Phase-E `zpool` parity tests for the `wait` verb (C `zpool wait`).
 //!
 //! For the verb the tests cover:
 //!
@@ -6,13 +6,13 @@
 //!   per-command "no such pool" message + exit code match the sibling thin
 //!   verbs (`trim` / `checkpoint` / `reguid`).
 //! * **Happy path** — engine mode: a real pool is created over a file-image
-//!   vdev, then `wait` emits its `CommandDescriptor` (the exact `IocCmd` +
-//!   numeric `cmd_num`), pinning the wire contract the engine will consume.
-//! * **Flags** — `-t activities`, `-p`, `-H`, `-n` are carried in the payload.
-//!
-//! The engine deliberately reports `PoolWait` as `NotSupported` today (see the
-//! `unsupported_commands` contract tests in `oxidefs-fuse`); these tests pin
-//! the *CLI surface*.
+//!   vdev, then `wait` on the idle pool is a **silent success** (exit 0,
+//!   no output) — the C `zpool wait` contract (K7-D8: `wait_engine()` →
+//!   `SpaPool::wait_op()`; an idle pool waits for nothing). The verb is the
+//!   settle path for the RESILVERs left by `opool attach` / `opool replace`
+//!   (K7-2) and the wait half of `opool scrub -w`.
+//! * **Flags** — `-t activities`, `-p`, `-H`, `-n` are accepted (the C
+//!   `zpool wait` flag surface).
 
 use std::fs::File;
 use std::io::{Seek, SeekFrom};
@@ -76,7 +76,7 @@ fn wait_bogus_pool_reports_no_such_pool() {
 }
 
 #[test]
-fn wait_emits_the_pool_wait_descriptor() {
+fn wait_on_idle_pool_is_silent_success() {
     let (dir, _img) = make_pool();
     let got = opool(Some(dir.path()), &["wait", "tank"]);
     assert!(
@@ -84,29 +84,17 @@ fn wait_emits_the_pool_wait_descriptor() {
         "wait failed: {}",
         String::from_utf8_lossy(&got.stderr)
     );
-    let out = String::from_utf8_lossy(&got.stdout);
-    assert!(out.contains("PoolWait"), "expected PoolWait: {out}");
-    assert!(out.contains("0x005a53"), "expected cmd_num 0x005a53: {out}");
-}
-
-#[test]
-fn wait_json_descriptor_is_well_formed() {
-    let (dir, _img) = make_pool();
-    let got = opool(Some(dir.path()), &["--json", "wait", "tank"]);
+    // C `zpool wait` on an idle pool: nothing to wait for — silent success
+    // (no output; K7-D8).
     assert!(
-        got.status.success(),
-        "wait --json failed: {}",
-        String::from_utf8_lossy(&got.stderr)
+        got.stdout.is_empty(),
+        "wait on an idle pool should print nothing: {}",
+        String::from_utf8_lossy(&got.stdout)
     );
-    let parsed: serde_json::Value =
-        serde_json::from_slice(&got.stdout).expect("wait --json must be valid JSON");
-    assert_eq!(parsed["command"], "PoolWait");
-    assert_eq!(parsed["cmd_num"].as_u64(), Some(0x5a53));
-    assert_eq!(parsed["payload"]["pool"], "tank");
 }
 
 #[test]
-fn wait_activities_and_flags_are_in_the_payload() {
+fn wait_accepts_the_c_flag_set() {
     let (dir, _img) = make_pool();
     let got = opool(
         Some(dir.path()),
@@ -123,15 +111,14 @@ fn wait_activities_and_flags_are_in_the_payload() {
     );
     assert!(
         got.status.success(),
-        "wait (flags) --json failed: {}",
+        "wait (flags) failed: {}",
         String::from_utf8_lossy(&got.stderr)
     );
-    let parsed: serde_json::Value =
-        serde_json::from_slice(&got.stdout).expect("wait (flags) --json must be valid JSON");
-    assert_eq!(parsed["command"], "PoolWait");
-    assert_eq!(parsed["payload"]["pool"], "tank");
-    assert_eq!(parsed["payload"]["activities"], "scrub,resilver,trim");
-    assert_eq!(parsed["payload"]["exact"], true);
-    assert_eq!(parsed["payload"]["scripted"], true);
-    assert_eq!(parsed["payload"]["headers_once"], true);
+    // The C flag surface (`-t`/`-p`/`-H`/`-n`, plus `--json`) is accepted;
+    // on an idle pool the wait is still a silent success (K7-D8).
+    assert!(
+        got.stdout.is_empty(),
+        "wait (flags) on an idle pool should print nothing: {}",
+        String::from_utf8_lossy(&got.stdout)
+    );
 }
