@@ -1,207 +1,249 @@
 #!/usr/bin/env python3
-"""MOS payload dumper — K2 gate-3 comparison (b).
+"""Parse the C-visible MOS of an oracle zfs-2.4.4 file-vdev image and print
+the dnode array + ZAP name tables (pool dir obj 1, root dsl_dir child map).
+Layouts from the in-project oracle (zfs-2.4.4 include/sys/{dnode.h,spa.h,
+zap_impl.h,zap_leaf.h,dsl_dir.h}).
 
-Follows a pool's ``ub_rootbp`` (from the best uberblock) into the data region
-(4 MiB in, ``VDEV_LABEL_START_SIZE``) and reports whether a real on-disk MOS
-meta structure is present at that location.
-
-The decisive gate-3 fact it surfaces:
-  * a C-created pool has a **NON-HOLE** ``ub_rootbp`` pointing at real on-disk
-    MOS bytes — the MOS ``objset_phys_t`` / DMU meta dnode (obj 0), which
-    ``dmu_objset_open_impl()`` reads straight into ``os->os_phys`` and then
-    opens via ``dnode_special_open(..., DMU_META_DNODE_OBJECT)``
-    (``module/zfs/dmu_objset.c``);
-  * a K2-created pool writes ``ub_rootbp`` = all zero (a **hole**), because K2
-    keeps its MOS purely in-memory (``dmu/space.rs`` + ``dsl/pool.rs``) and
-    never persists a ZFS MOS. C dereferencing that zero rootbp does
-    ``zio_buf_alloc(0)`` -> ``VERIFY`` -> ``spl_panic`` (the import wedge).
-
-What is decoded here is limited to what is reliable for this fork:
-
-  * ``ub_rootbp`` as a standard 128-B ``blkptr_t`` (``include/sys/spa.h``):
-    the primary DVA (vdev / offset / asize), the secondary DVAs, the
-    ``blk_prop`` word (level / type), logical birth and fill. These field
-    positions match the C macros verbatim.
-  * The presence / size / non-zero byte count of the target block, and whether
-    the secondary DVAs hold identical content (the MOS meta dnode is stored as
-    a replicated gang block under ``com.delphix:embedded_data``).
-
-The *internal* layout of the meta-dnode / ``objset_phys_t`` block is **not**
-hand-decoded here: its dnode uses the new-format (large) dnode layout and the
-special-open path, and hand-rolling those bit fields does not match this fork's
-bytes. For the authoritative decode of the MOS, use ``zdb -dd <pool>`` (obj 0 =
-level-2 DMU dnode; the MOS is a ~46-object objset). This dumper intentionally
-cross-references that rather than mis-decoding it.
-
-Usage:  mos_dump.py IMAGE [IMAGE2 ...]
-Exit:   0 always (diagnostic); each image prints a HOLE or NON-HOLE verdict.
+Usage: mos_dump.py <image> [root_offset_hex]
 """
-
-from __future__ import annotations
-
 import struct
 import sys
 
-# ── label geometry (vdev_impl.h / vdev_label.c, this fork) ─────────────────
-LABEL_SIZE = 256 * 1024
-LABELS = 4
-PAD = 8 * 1024        # vl_pad1
-BOOTENV = 8 * 1024    # vl_be
-PHYS = 112 * 1024     # vp_nvlist
-RING = 128 * 1024     # vl_uberblock ring
-RING_BASE = PAD + BOOTENV + PHYS
-UB_SIZE = 216
-SLOT = 1024           # 1 KiB slots for ashift 9
-UB_MAGIC = 0x00BAB10C
-DATA_START = 4 * 1024 * 1024   # VDEV_LABEL_START_SIZE
-
-
-def label_offsets(psize: int) -> list[int]:
-    return [i * LABEL_SIZE if i < 2 else psize - (LABELS - i) * LABEL_SIZE
-            for i in range(LABELS)]
-
-
-def parse_blkptr(bp: bytes) -> dict:
-    """Decode a 128-byte ``blkptr_t`` per ``include/sys/spa.h`` (this fork).
-
-    Layout:
-      offset  0  blk_dva[3]        (3 x 16 B)   -> words  0..5
-      offset 48  blk_prop          (8 B)        -> word   6
-      offset 56  blk_prop2         (8 B)        -> word   7
-      offset 64  blk_pad           (8 B)        -> word   8
-      offset 72  blk_birth_word[0] (8 B, phys)  -> word   9
-      offset 80  blk_birth_word[1] (8 B, logic) -> word  10
-      offset 88  blk_fill          (8 B)        -> word  11
-      offset 96  blk_cksum         (32 B)       -> words 12..15
-
-    DVA word0:  asize = bits 0..23 (512 B units), vdev = bits 32..55
-    DVA word1:  offset = bits 0..62 (512 B units), gang = bit 63
-    blk_prop :  level bits 56..60, type bits 48..55, compress bits 32..38,
-                embedded bit 39, checksum bits 40..47, crypt bit 61.
-    """
-    w = struct.unpack_from("<16Q", bp, 0)
-
-    def dva(i: int) -> dict:
+# ── primitives ────────────────────────────────────────────────────────────
+def parse_bp(b, off=0):
+    w = struct.unpack_from("<8Q", b, off)  # 3 dva (6 u64) + prop, prop2, pad
+    dva = []
+    for i in range(3):
         w0, w1 = w[2 * i], w[2 * i + 1]
-        return {
-            "asize": (w0 & 0xFFFFFF) << 9,
-            "vdev": (w0 >> 32) & 0xFFFFFF,
-            "offset": (w1 & 0x7FFFFFFFFFFFFFFF) << 9,
-            "gang": (w1 >> 63) & 1,
-        }
-
-    dvas = [dva(i) for i in range(3)]
+        # spa.h: asize/offset are << SPA_MINBLOCKSHIFT(9); vdev = word0 bits 32-55
+        asize = (w0 & 0x00FFFFFF) << 9
+        vdev = (w0 >> 32) & 0xFFFFFF
+        offset = (w1 & 0x7FFFFFFFFFFFFFFF) << 9
+        dva.append((asize, vdev, offset))
     prop = w[6]
-    return {
-        "dvas": dvas,
-        "num_dvas": sum(1 for d in dvas if d["asize"]),
-        "blk_prop": prop,
-        "level": (prop >> 56) & 0x1F,
-        "type": (prop >> 48) & 0xFF,
-        "compress": (prop >> 32) & 0x7F,
-        "embedded": (prop >> 39) & 1,
-        "logical_birth": w[10],
-        "physical_birth": w[9],
-        "fill": w[11],
-        "cksum": bp[96:128].hex(),
+    lsize = ((prop & 0xFFFF) + 1) << 9
+    return dva, lsize
+
+
+def is_hole(b, off=0):
+    return all(x == 0 for x in struct.unpack_from("<6Q", b, off))
+
+
+def parse_dnode(b):
+    # dnode.h dnode_phys_t core: 8B + datablkszsec/bonuslen(2H) + extra_slots+pad2(4B) + maxblkid/used(2Q)
+    hdr = struct.unpack_from("<8B2H4B2Q", b, 0)
+    d = {
+        "type": hdr[0], "indblkshift": hdr[1], "nlevels": hdr[2],
+        "nblkptr": hdr[3], "bonustype": hdr[4], "datablkszsec": hdr[8],
+        "bonuslen": hdr[9], "extra_slots": hdr[10],
+        "maxblkid": hdr[12], "used": hdr[13],
     }
+    bonuslen = d["bonuslen"]
+    d["bonus"] = b[192:192 + min(bonuslen, 320)]
+    d["blkptrs"] = []
+    for i in range(min(d["nblkptr"], 3)):
+        off = 64 + i * 128
+        d["blkptrs"].append(None if is_hole(b, off) else parse_bp(b, off))
+    return d
 
 
-def is_hole(bp: bytes) -> bool:
-    # spa.h: "Holes are represented by zeroed blk_dva."
-    return bp[:16] == b"\x00" * 16
+# ── ZAP (fat, chunked leaves — zap_leaf.h) ────────────────────────────────
+ZBT_HEADER = (1 << 63) + 1
+ZBT_LEAF = (1 << 63)
+ZBT_MICRO = (1 << 63) + 3
+ZAP_LEAF_MAGIC = 0x2AB1EAF
+CHAIN_END = 0xFFFF
 
 
-def find_best_ub(data: bytes) -> dict | None:
-    best = None
-    for lo in label_offsets(len(data)):
-        base = lo + RING_BASE
-        off = 0
-        while off + UB_SIZE <= RING:
-            ub = data[base + off : base + off + UB_SIZE]
-            if struct.unpack_from("<Q", ub, 0)[0] == UB_MAGIC:
-                version, txg, gs, ts = struct.unpack_from("<4Q", ub, 8)
-                if best is None or txg > best["txg"]:
-                    best = {"label": lo, "slot": off, "txg": txg,
-                            "version": version, "rootbp": ub[40:168]}
-            off += SLOT
-    return best
+def read_array(leaf, chunk_off, first, nbytes):
+    out = bytearray()
+    cur = first
+    while cur != CHAIN_END and len(out) < nbytes:
+        o = chunk_off + cur * 24
+        if leaf[o] != 251:  # ZAP_CHUNK_ARRAY
+            break
+        out.extend(leaf[o + 1:o + 22])
+        cur = struct.unpack_from("<H", leaf, o + 22)[0]
+    return bytes(out[:nbytes])
 
 
-def dump_mos(path: str) -> None:
-    data = open(path, "rb").read()
-    ub = find_best_ub(data)
-    if ub is None:
-        print("  (no valid uberblock)")
-        return
-    print(f"  best uberblock: label@0x{ub['label']:x} slot={ub['slot']//SLOT} "
-          f"txg={ub['txg']} ver={ub['version']}")
-    rootbp = ub["rootbp"]
-    bp = parse_blkptr(rootbp)
-    print("  ub_rootblk (blkptr_t decode):")
-
-    if is_hole(rootbp):
-        print("    *** HOLE — all-zero DVA: no MOS block persisted ***")
-        print("    K2 keeps the MOS in memory only (dmu/space.rs + dsl/pool.rs);")
-        print("    it never writes ub_rootbp / objset_phys / a ZFS objset.")
-        print("    C dereferences this zero rootbp -> zio_buf_alloc(0) panic.")
-        return
-
-    # Primary DVA (reliable: confirmed against the on-disk non-zero block).
-    d0 = bp["dvas"][0]
-    print(f"    dva0: vdev={d0['vdev']} rel_offset=0x{d0['offset']:x} "
-          f"asize=0x{d0['asize']:x} ({d0['asize']} B)")
-
-    # Secondary DVAs — the MOS meta dnode is stored as a replicated gang block
-    # (com.delphix:embedded_data); report whether they are identical copies.
-    primary = data[DATA_START + d0["offset"]:
-                   DATA_START + d0["offset"] + d0["asize"]]
-    for i, dv in enumerate(bp["dvas"][1:], 1):
-        if not dv["asize"]:
+def zap_leaf_entries(leaf, bs):
+    lbt = struct.unpack_from("<Q", leaf, 0)[0]
+    magic = struct.unpack_from("<I", leaf, 24)[0]
+    if lbt != ZBT_LEAF or magic != ZAP_LEAF_MAGIC:
+        return []
+    numentries_hash = 1 << (bs - 5)
+    chunk_off = 48 + 2 * numentries_hash
+    nchunks = ((1 << bs) - 2 * numentries_hash) // 24
+    ents = []
+    for i in range(nchunks):
+        o = chunk_off + i * 24
+        if leaf[o] != 252:  # ZAP_CHUNK_ENTRY
             continue
-        f = DATA_START + dv["offset"]
-        same = data[f : f + dv["asize"]] == primary
-        print(f"    dva{i}: vdev={dv['vdev']} offset=0x{dv['offset']:x} "
-              f"asize=0x{dv['asize']:x} "
-              f"[{'identical to dva0 (replicated)' if same else 'distinct piece'}]")
-
-    print(f"    blk_prop=0x{bp['blk_prop']:016x} "
-          f"(level={bp['level']} type={bp['type']} "
-          f"compress={bp['compress']} embedded={bp['embedded']})")
-    print(f"    logical_birth={bp['logical_birth']} "
-          f"(txg-scale) fill=0x{bp['fill']:x}")
-    print(f"    blk_cksum={bp['cksum']}")
-
-    file_off = DATA_START + d0["offset"]
-    asize = d0["asize"]
-    blk = data[file_off : file_off + asize]
-    nzb = sum(1 for b in blk if b)
-    print(f"  target block @ file 0x{file_off:x} "
-          f"(asize=0x{asize:x}, {nzb}/{len(blk)} non-zero bytes):")
-    print(f"    raw[0:96] = {blk[:96].hex()}")
-    print("    raw[96:192] = " + blk[96:192].hex() if len(blk) >= 192 else
-          "    (block shorter than 192 B)")
-
-    print("  => MOS meta structure present (objset_phys_t / DMU meta dnode, obj 0):")
-    print("     C open path: dmu_objset_open_impl() reads ub_rootbp straight into")
-    print("       os->os_phys, then dnode_special_open(..., DMU_META_DNODE_OBJECT)")
-    print("       [module/zfs/dmu_objset.c:686].")
-    print("     zdb -dd cross-check: MOS = ~46-object objset; obj 0 = level-2")
-    print("       DMU dnode (dnsize 512) — the on-disk root of pool metadata.")
-    print("  => NON-HOLE ub_rootbp: a real on-disk MOS payload is present.")
+        vintlen = leaf[o + 1]
+        name_chunk = struct.unpack_from("<H", leaf, o + 4)[0]
+        name_numints = struct.unpack_from("<H", leaf, o + 6)[0]
+        val_chunk = struct.unpack_from("<H", leaf, o + 8)[0]
+        val_numints = struct.unpack_from("<H", leaf, o + 10)[0]
+        cd = struct.unpack_from("<I", leaf, o + 12)[0]
+        h = struct.unpack_from("<Q", leaf, o + 16)[0]
+        name = read_array(leaf, chunk_off, name_chunk, name_numints)
+        val = read_array(leaf, chunk_off, val_chunk, val_numints * vintlen)
+        ents.append((name.decode("utf8", "replace"), val, h, cd))
+    return ents
 
 
-def main(argv: list[str]) -> int:
-    if not argv:
-        print(__doc__.strip().splitlines()[0])
-        print("usage: mos_dump.py IMAGE [IMAGE2 ...]", file=sys.stderr)
-        return 2
-    for p in argv:
-        print(f"=== {p} ===")
-        dump_mos(p)
-        print()
-    return 0
+def zap_micro_entries(b0):
+    n = (len(b0) - 32) // 64
+    ents = []
+    for i in range(n):
+        e = b0[32 + 64 * i:32 + 64 * (i + 1)]
+        if not any(e):
+            continue
+        value = struct.unpack_from("<Q", e, 0)[0]
+        name = e[16:64].split(b"\x00", 1)[0].decode("utf8", "replace")
+        ents.append((name, value.to_bytes(8, "little"), 0, 0))
+    return ents
+
+
+# ── main walk ─────────────────────────────────────────────────────────────
+LABEL_SHIFT = 0x400000  # file-vdev label region: file_off = vdev_off + shift
+
+
+def main(path, root_off=None):
+    img = open(path, "rb").read()
+
+    def read_off(off, size):
+        off += LABEL_SHIFT
+        return img[off:off + size]
+
+    if root_off is None:
+        best = None
+        for s in range(128):
+            off = 131072 + s * 1024
+            if struct.unpack_from("<Q", img, off)[0] == 0x00BAB10C:
+                ver = struct.unpack_from("<Q", img, off + 8)[0]
+                txg = struct.unpack_from("<Q", img, off + 16)[0]
+                if best is None or txg > best[2]:
+                    best = (off, ver, txg)
+        uboff, ver, txg = best
+        root_bp = img[uboff + 0x28:uboff + 0x108]
+        root_off = parse_bp(root_bp)[0][0][2]
+        print(f"best ub: txg={txg} version={ver} root dva0 offset={root_off:#x}")
+
+    os_phys = read_off(root_off, 4096)
+    meta = parse_dnode(os_phys)
+    print(f"meta dnode: nlevels={meta['nlevels']} indblkshift={meta['indblkshift']} "
+          f"maxblkid={meta['maxblkid']} bs={meta['datablkszsec']*512} "
+          f"blkptrs={[(b[0][2] if b else None) for b in meta['blkptrs']]}")
+
+    # collect level-0 (dnode-array) blocks
+    absize = meta["datablkszsec"] * 512
+    ibsize = 1 << meta["indblkshift"]
+    array_blocks = []
+    if meta["nlevels"] == 1:
+        bp = meta["blkptrs"][0]
+        if bp:
+            array_blocks.append(bp[0][2])
+    else:
+        level = meta["nlevels"]
+        bp = meta["blkptrs"][0]
+        while level > 1 and bp is not None:
+            blk = read_off(bp[0][2], ibsize)
+            bp = None if is_hole(blk, 0) else parse_bp(blk, 0)
+            level -= 1
+        blk = read_off(bp[0][2], ibsize)
+        for i in range(ibsize // 128):
+            if not is_hole(blk, i * 128):
+                array_blocks.append(parse_bp(blk, i * 128)[0][0][2])
+
+    # dnode array: sequential objects, 512B slots, indexed by absolute obj id
+    dnodes = {}
+    slots_per_block = absize // 512
+    for bi, ab_off in enumerate(array_blocks[: meta["maxblkid"] + 1]):
+        ab = read_off(ab_off, absize)
+        for i in range(slots_per_block):
+            rec = ab[i * 512:(i + 1) * 512]
+            if not any(rec):
+                continue
+            dnodes[bi * slots_per_block + i] = parse_dnode(rec)
+
+    print(f"\ndnode array: {len(dnodes)} live objects")
+
+    # block reader for a ZAP object via its dnode blkptrs
+    def obj_block(obj, blkid):
+        dn = dnodes[obj]
+        if blkid >= len(dn["blkptrs"]) or dn["blkptrs"][blkid] is None:
+            return None
+        bsize = dn["datablkszsec"] * 512
+        return read_off(dn["blkptrs"][blkid][0][2], bsize)
+
+    def zap_table(obj, show=True):
+        b0 = obj_block(obj, 0)
+        if b0 is None:
+            print(f"  obj {obj}: no block 0")
+            return {}
+        zbt = struct.unpack_from("<Q", b0, 0)[0]
+        dn = dnodes[obj]
+        bs = (dn["datablkszsec"] * 512).bit_length() - 1
+        if zbt == ZBT_MICRO:
+            ents = zap_micro_entries(b0)
+        elif zbt == ZBT_HEADER:
+            h = struct.unpack_from("<13Q", b0, 0)
+            (zt_blk, zt_numblks, zt_shift) = h[2], h[3], h[4]
+            num_leafs = h[8]
+            salt, normflags, flags = h[10], h[11], h[12]
+            if show:
+                print(f"  obj {obj}: fat ZAP num_leafs={num_leafs} "
+                      f"num_entries={h[9]} salt={salt:#x} flags={flags:#x}")
+            pt = []
+            if zt_shift < 6:
+                base = 1 << (bs - 4)
+                pt = [struct.unpack_from("<Q", b0, 8 * (base + i))[0]
+                      for i in range(num_leafs)]
+            else:
+                for i in range(zt_numblks):
+                    blk = obj_block(obj, zt_blk + i)
+                    if blk is None:
+                        break
+                    pt.extend(struct.unpack_from(f"<{len(blk)//8}Q", blk, 0))
+            ents = []
+            for leafblk in pt[:num_leafs]:
+                leaf = obj_block(obj, leafblk)
+                if leaf is not None:
+                    ents.extend(zap_leaf_entries(leaf, bs))
+        else:
+            print(f"  obj {obj}: unknown zap type {zbt:#x}")
+            return {}
+        if show:
+            for name, val, h, cd in ents:
+                extra = ""
+                if len(val) >= 8 and all(v == 0 for v in val[8:]):
+                    extra = f" -> {int.from_bytes(val[:8],'little')}"
+                print(f"    {name!r}{extra}  (cd={cd})")
+        return {name: val for name, val, *_ in ents}
+
+    print("\npool dir (obj 1) ZAP:")
+    pool_dir = zap_table(1)
+
+    root_ddobj = None
+    for k, v in pool_dir.items():
+        if k == "root_dataset" and len(v) >= 8:
+            root_ddobj = int.from_bytes(v[:8], "little")
+    print(f"root_dataset -> ddobj {root_ddobj}")
+    if root_ddobj is not None and root_ddobj in dnodes:
+        bonus = dnodes[root_ddobj]["bonus"]
+        if len(bonus) >= 40:
+            (ct, head, parent, origin, childmap) = struct.unpack_from("<5Q", bonus, 0)
+            print(f"root dsl_dir: head={head} parent={parent} origin={origin} "
+                  f"childmap={childmap}")
+            if childmap:
+                print(f"child map ZAP (obj {childmap}):")
+                zap_table(childmap)
+
+    return dnodes
 
 
 if __name__ == "__main__":
-    raise SystemExit(main(sys.argv[1:]))
+    root = int(sys.argv[2], 16) if len(sys.argv) > 2 else None
+    main(sys.argv[1], root)

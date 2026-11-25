@@ -134,8 +134,11 @@ TOKEN="$OUT"
 ok "oxide: the resume token (saved by oxide's receiver) = $TOKEN"
 
 # C: re-import the source pool and resume the send with oxide's token.
+# (import auto-mounts $XB/src — C refuses `zfs send` on a mounted
+# dataset ("dataset is busy"), so unmount first, as before the export.)
 xc_c zpool import -d "$DDB" -o altroot="$ALTROOT" "$XB"; xc_cok "C: re-import $XB (for the resume send)"
 xc_dmesg_guard "C re-import $XB"
+xc_c zfs unmount "$XB/src"; xc_cok "C: unmount $XB/src (for the resume send)"
 xc_csend "$RS2" zfs send -t "$TOKEN"
 RC=$?; ERR="$(cat "$WORK/xc-err.txt" 2>/dev/null)"
 if [ "$RC" -ne 0 ]; then fail "C: resume send -t <oxide's token>: rc=$RC (stderr: ${ERR:-})"; fi

@@ -40,12 +40,15 @@ xc_cok() {
 # xc_csend <outfile> <zfs send args...> — a C-side `zfs send` with stdout
 # streaming STRAIGHT to <outfile>. Must not go through xc_c: its command
 # substitution would capture the stream into a variable (dropping NUL
-# bytes) and leave the file empty. Sets RC/ERR like xc_c.
+# bytes) and leave the file empty. Sets RC/ERR like xc_c, and RETURNS
+# RC (callers do `RC=$?` after the call — the trailing ERR read would
+# otherwise mask a real rc≠0 as 0).
 xc_csend() {
     local out="$1"; shift
     timeout 30 ${S[@]} "$@" > "$out" 2>"$WORK/xc-err.txt"
     RC=$?
     ERR="$(cat "$WORK/xc-err.txt" 2>/dev/null)"
+    return "$RC"
 }
 
 # xc_ox <OFS_ROOT> <ofs|opool> <args...> — an oxide CLI op (sets RC/OUT/ERR).
