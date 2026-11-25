@@ -672,7 +672,7 @@ fn reallocate_cancels_a_pending_free_gate() {
     for (vdev, off, size) in &freed {
         sb.free_block(*vdev, *off, *size).unwrap();
     }
-    dn.reallocate(TXG, ot::DIRECTORY_CONTENTS, DBLKSZ, ot::SA, 176)
+    dn.reallocate(TXG, ot::DIRECTORY_CONTENTS, DBLKSZ, ot::SA, 176, false)
         .unwrap();
     assert!(
         !dn.is_freeing(),

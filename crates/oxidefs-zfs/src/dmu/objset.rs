@@ -1044,6 +1044,12 @@ impl Objset {
     /// The object keeps its id and registry entry (only its data and
     /// attributes are replaced).
     ///
+    /// `keep_spill` (C `dnode_reallocate`'s last behavior flag): a reclaim
+    /// that does not keep the spill frees the spill block's pool space and
+    /// clears `DNODE_FLAG_SPILL_BLKPTR` (C `dnode_sync.c:818-821`'s kill
+    /// path — `free_blocks` + flag clear); a keeping reclaim leaves the spill
+    /// untouched.
+    ///
     /// # Errors
     ///
     /// - [`Error::NotFound`] — the object is not allocated;
@@ -1057,17 +1063,19 @@ impl Objset {
         dblksz: u64,
         bonustype: u8,
         bonus: &[u8],
+        keep_spill: bool,
         arc: &ArcCache,
         txg: Txg,
         executor: &impl ZioExecutor,
     ) -> OxideResult<()> {
         crate::recv_dbg!(
-            "TRC reclaim_object obj={} ot={} dblksz={} bonustype={} bonuslen={} os={}",
+            "TRC reclaim_object obj={} ot={} dblksz={} bonustype={} bonuslen={} keep_spill={} os={}",
             objid,
             ot,
             dblksz,
             bonustype,
             bonus.len(),
+            keep_spill,
             self.id
         );
         if !self.dnodes.contains_key(&objid) {
@@ -1084,6 +1092,12 @@ impl Objset {
             .get(&objid)
             .expect("object present in the registry")
             .clone();
+        // C `dnode_sync`'s kill path (dnode_sync.c:818-821): a reclaim that
+        // does not keep the spill releases the spill block's pool space
+        // (`free_blocks(dn, DN_SPILL_BLKPTR, 1, tx)`). Captured before
+        // `reallocate` clears the flag; `None` when the dnode carries no
+        // spill (no space movement).
+        let spill = if keep_spill { None } else { dn.spill() };
         // Free the object's data blocks (emptying the bptree — the
         // `reallocate` precondition; C `do_free_range`'s `DMU_OBJECT_END` free).
         let freed = dn.free_all(txg);
@@ -1091,8 +1105,12 @@ impl Objset {
         for (vdev, offset, size) in freed {
             self.sb.free_block(vdev, offset, size)?;
         }
+        if let Some(bp) = spill {
+            self.sb
+                .free_block(bp.blk_dva[0].vdev, bp.blk_dva[0].offset, bp.psize)?;
+        }
         // Re-allocate the dnode's attributes (C `dnode_reallocate`).
-        dn.reallocate(txg, ot, dblksz, bonustype, bonus.len() as u16)?;
+        dn.reallocate(txg, ot, dblksz, bonustype, bonus.len() as u16, keep_spill)?;
         if !bonus.is_empty() {
             dn.set_bonus(bonus);
         }
@@ -1110,7 +1128,11 @@ impl Objset {
     }
 
     /// Remove object `objid`'s spill block (C `dmu_object_rm_spill`) and make
-    /// the dnode record durable. A no-op if the object carries no spill block.
+    /// the dnode record durable. When the object carries a spill (the
+    /// `DNODE_FLAG_SPILL_BLKPTR` flag is set), the spill block's pool space
+    /// is released (C `dnode_sync`'s kill path: `free_blocks` + flag clear,
+    /// `dnode_sync.c:818-821`); a dnode without the flag is a true no-op —
+    /// no space movement, the slot bytes (bonus / padding) left untouched.
     ///
     /// # Errors
     ///
@@ -1137,7 +1159,16 @@ impl Objset {
             .get(&objid)
             .expect("object present in the registry")
             .clone();
+        // C `dnode_sync`'s kill path (dnode_sync.c:818-821): the kill frees
+        // the spill block's pool space (`free_blocks(dn, DN_SPILL_BLKPTR, 1,
+        // tx)`) — captured before the flag clear; `None` when the dnode
+        // carries no spill (no space movement, byte-identical record).
+        let spill = dn.spill();
         dn.rm_spill();
+        if let Some(bp) = spill {
+            self.sb
+                .free_block(bp.blk_dva[0].vdev, bp.blk_dva[0].offset, bp.psize)?;
+        }
         crate::recv_dbg!(
             "TRC rm_spill phys obj={} type={} blksz={} bonuslen={} nlvl={} nblk={} maxblkid={} used={} space={} top={} maxblk0={} bp0(lvl={}/off={}/lsize={}/hole={}) bp(0,0)(off={}/lsize={}/hole={})",
             objid, dn.phys().dn_type, dn.phys().dblksz(), dn.phys().dn_bonuslen,
@@ -2416,6 +2447,139 @@ mod tests {
             before,
             "the durable record is byte-identical"
         );
+    }
+
+    #[test]
+    fn rm_spill_releases_the_spill_block_space() {
+        // C `dmu_object_rm_spill` → `dnode_sync`'s kill path (dnode_sync.c:794-821):
+        // a flagged spill is killed — `free_blocks` releases the block's pool
+        // space and `DNODE_FLAG_SPILL_BLKPTR` is cleared. A dnode without the
+        // flag is a true no-op — no space movement, byte-identical record
+        // (the X02-B invariant), and the slot bytes (bonus / padding) left
+        // untouched.
+        let a = arc();
+        let dev = dev();
+        let mut os = Objset::create(VDEV, DBLKSZ).expect("create");
+        os.create_object(
+            305,
+            DBLKSZ,
+            ot::SA_MASTER_NODE,
+            ot::SA,
+            &[0xCDu8; 256],
+            TXG,
+            &dev,
+        )
+        .expect("create_object");
+        let free_base = os.free_space();
+
+        // Install a spill (C `dmu_recv_spill`): the flag is set, and the pool
+        // charges exactly the block's reservation.
+        os.write_spill(305, DBLKSZ, &[0x7Eu8; DBLKSZ as usize], TXG, &a, &dev)
+            .expect("write_spill");
+        let dn = os.dnodes.get(&305).expect("object");
+        assert!(dn.spill().is_some(), "the spill is installed");
+        assert_eq!(
+            dn.phys().dn_flags & crate::dmu::dnode::dnode_flags::SPILL_BLKPTR,
+            crate::dmu::dnode::dnode_flags::SPILL_BLKPTR
+        );
+        assert_eq!(
+            os.free_space(),
+            free_base - DBLKSZ,
+            "the spill block is charged"
+        );
+
+        // Kill the spill (C `dmu_object_rm_spill`): the flag is cleared, and
+        // the block's space is released.
+        os.rm_spill(305, &a, TXG, &dev).expect("rm_spill");
+        let dn = os.dnodes.get(&305).expect("object");
+        assert_eq!(dn.spill(), None, "the flag is cleared");
+        assert_eq!(os.free_space(), free_base, "the spill space is released");
+
+        // A second kill is a true no-op (C gates on the flag): no space
+        // movement, byte-identical record.
+        let before = dn.phys().to_bytes();
+        os.rm_spill(305, &a, TXG, &dev).expect("rm_spill (no-op)");
+        let dn = os.dnodes.get(&305).expect("object");
+        assert_eq!(dn.phys().to_bytes(), before, "the record is byte-identical");
+        assert_eq!(os.free_space(), free_base, "no space moved");
+
+        // Durable: the flag stays cleared across close → reopen, and the
+        // bonus bytes (which the old zero-slot implementation would have
+        // clobbered) survive intact.
+        let id = os.id();
+        let sb = os.close();
+        let a2 = arc();
+        let os2 = Objset::open(sb, &a2, id, TXG, &dev).expect("open");
+        let dn2 = os2.dnodes.get(&305).expect("object durable");
+        assert_eq!(dn2.spill(), None, "the flag stays cleared");
+        assert_eq!(dn2.phys().dn_bonuslen as usize, 256, "the bonus survives");
+    }
+
+    #[test]
+    fn reclaim_object_respects_keep_spill() {
+        // C `dmu_recv.c:2075-2076`: the reclaim keeps the spill only when
+        // the stream is a spill stream and the record declares it —
+        // otherwise the object's existing spill is killed by the reclaim
+        // itself (`dnode_reallocate`'s kill branch, dnode.c:864): the
+        // block's space is released, the flag cleared. A keeping reclaim
+        // leaves the spill untouched.
+        let a = arc();
+        let dev = dev();
+        let mut os = Objset::create(VDEV, DBLKSZ).expect("create");
+        os.create_object(
+            306,
+            DBLKSZ,
+            ot::PLAIN_FILE_CONTENTS,
+            ot::NONE,
+            &[],
+            TXG,
+            &dev,
+        )
+        .expect("create_object");
+        let free_base = os.free_space();
+        os.write_spill(306, DBLKSZ, &[0x1Fu8; DBLKSZ as usize], TXG, &a, &dev)
+            .expect("write_spill");
+        assert_eq!(os.free_space(), free_base - DBLKSZ, "the spill is charged");
+
+        // keep_spill=false: the spill is killed — flag cleared, space
+        // released (C `free_blocks(dn, DN_SPILL_BLKPTR, 1, tx)`).
+        os.reclaim_object(
+            306,
+            ot::PLAIN_FILE_CONTENTS,
+            DBLKSZ,
+            ot::NONE,
+            &[],
+            false,
+            &a,
+            TXG,
+            &dev,
+        )
+        .expect("reclaim (kill)");
+        let dn = os.dnodes.get(&306).expect("object");
+        assert_eq!(dn.spill(), None, "the flag is cleared");
+        assert_eq!(os.free_space(), free_base, "the spill space is released");
+
+        // keep_spill=true: the spill survives the reclaim — the same
+        // blkptr, the flag still set (C's keep branch).
+        os.write_spill(306, DBLKSZ, &[0x2Fu8; DBLKSZ as usize], TXG, &a, &dev)
+            .expect("write_spill");
+        let bp = os.dnodes.get(&306).expect("object").spill().expect("spill");
+        let free_with_spill = os.free_space();
+        os.reclaim_object(
+            306,
+            ot::PLAIN_FILE_CONTENTS,
+            DBLKSZ,
+            ot::NONE,
+            &[],
+            true,
+            &a,
+            TXG,
+            &dev,
+        )
+        .expect("reclaim (keep)");
+        let dn = os.dnodes.get(&306).expect("object");
+        assert_eq!(dn.spill(), Some(bp), "the spill survives");
+        assert_eq!(os.free_space(), free_with_spill, "no space moved");
     }
 
     #[test]

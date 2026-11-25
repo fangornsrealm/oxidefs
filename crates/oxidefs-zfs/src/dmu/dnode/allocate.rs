@@ -76,6 +76,7 @@ impl Dnode {
         dblksz: u64,
         bonustype: u8,
         bonuslen: u16,
+        keep_spill: bool,
     ) -> OxideResult<()> {
         let mut inner = self.inner.lock();
         if inner.phys.dn_type == ot::NONE {
@@ -85,6 +86,14 @@ impl Dnode {
             return Err(Error::NotSupported);
         }
         Self::validate_attributes(ot, dblksz, bonustype, bonuslen)?;
+        // C `dnode_reallocate` (dnode.c:864): a reallocation that does not
+        // keep the spill kills it — clear `DNODE_FLAG_SPILL_BLKPTR` (C's
+        // `dnode_rm_spill` arming; the block's pool space is freed by the
+        // caller, C `dnode_sync`'s kill path). A `keep_spill` reallocation
+        // leaves the spill untouched.
+        if !keep_spill {
+            inner.phys.rm_spill();
+        }
         inner.phys.dn_type = ot;
         inner.phys.set_dblksz(dblksz);
         inner.phys.dn_nblkptr = Self::nblkptr_for_bonus(bonuslen as usize) as u8;

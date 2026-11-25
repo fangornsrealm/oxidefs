@@ -126,6 +126,21 @@ impl Dnode {
         inner.dirty = true;
     }
 
+    /// The spill block's blkptr — [`None`] when the dnode carries no spill.
+    ///
+    /// C reads `DN_SPILL_BLKPTR(dn->dn_phys)` only under the
+    /// `DNODE_FLAG_SPILL_BLKPTR` gate (`dnode_sync.c`'s kill path, `free_blocks`
+    /// at `dnode_sync.c:818`); without the flag the slot bytes are bonus /
+    /// padding, not a blkptr, and must never be interpreted (or freed) as one.
+    #[must_use]
+    pub fn spill(&self) -> Option<BlkPtr> {
+        let inner = self.inner.lock();
+        if inner.phys.dn_flags & dnode_flags::SPILL_BLKPTR == 0 {
+            return None;
+        }
+        Some(inner.phys.spill())
+    }
+
     /// Install the spill slot (C `dnode_set_spill`): store `bp` in the
     /// dnode's `dn_spill` slot and set `DNODE_FLAG_SPILL_BLKPTR`.
     pub fn set_spill(&self, bp: BlkPtr) {

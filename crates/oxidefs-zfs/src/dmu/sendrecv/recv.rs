@@ -385,6 +385,11 @@ impl<'a, E: ZioExecutor> RecvCookie<'a, E> {
             o.drr_type, dblksz, o.drr_bonustype, o.drr_bonuslen
         );
         if !props_match {
+            // C `dmu_recv.c:2075-2076`: the reclaim keeps the spill only
+            // when the stream is a spill stream **and** the record declares
+            // it; otherwise the object's existing spill is killed (space
+            // released, flag cleared) by the reclaim itself.
+            let keep_spill = self.spill && o.drr_flags & DRR_OBJECT_SPILL_MASK != 0;
             // Free the object's data and re-allocate the dnode's attributes
             // with the received ones (C `dmu_object_reclaim_dnsize`).
             self.os.reclaim_object(
@@ -393,6 +398,7 @@ impl<'a, E: ZioExecutor> RecvCookie<'a, E> {
                 dblksz,
                 o.drr_bonustype as u8,
                 bonus,
+                keep_spill,
                 self.arc,
                 self.txg,
                 self.executor,

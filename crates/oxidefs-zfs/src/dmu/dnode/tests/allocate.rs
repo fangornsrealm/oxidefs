@@ -164,15 +164,16 @@ fn setdblksz_gated_on_maxblkid_zero() {
 fn reallocate_requires_allocated_and_empty() {
     let dn = Dnode::new(OS, OBJ, 4096);
     assert_eq!(
-        dn.reallocate(TXG, ot::ZVOL, 8192, ot::NONE, 0),
+        dn.reallocate(TXG, ot::ZVOL, 8192, ot::NONE, 0, false),
         Err(Error::NotFound)
     );
     dn.allocate(TXG, ot::ZVOL, DBLKSZ, ot::NONE, 0).unwrap();
-    dn.reallocate(TXG, ot::ZVOL, 8192, ot::NONE, 0).unwrap();
+    dn.reallocate(TXG, ot::ZVOL, 8192, ot::NONE, 0, false)
+        .unwrap();
     assert_eq!(dn.phys().dblksz(), 8192);
     dn.alloc_block(0, 0).unwrap();
     assert_eq!(
-        dn.reallocate(TXG, ot::ZVOL, 512, ot::NONE, 0),
+        dn.reallocate(TXG, ot::ZVOL, 512, ot::NONE, 0, false),
         Err(Error::NotSupported)
     );
 
@@ -184,9 +185,46 @@ fn reallocate_requires_allocated_and_empty() {
     // (the W5.4 X01 obj-34 kill — see `tests/commit.rs`).
     let _freed = dn.free_all(TXG);
     assert!(dn.is_freeing());
-    dn.reallocate(TXG, ot::ZVOL, 8192, ot::NONE, 0).unwrap();
+    dn.reallocate(TXG, ot::ZVOL, 8192, ot::NONE, 0, false)
+        .unwrap();
     assert!(
         !dn.is_freeing(),
         "a reallocated dnode is alive (C `dn_free_txg == 0`)"
     );
+}
+
+#[test]
+fn reallocate_respects_keep_spill() {
+    let dn = Dnode::new(OS, OBJ, 4096);
+    dn.allocate(TXG, ot::ZVOL, DBLKSZ, ot::NONE, 0).unwrap();
+    let mut bp = BlkPtr::ZERO;
+    bp.blk_dva[0] = Dva {
+        asize: 512,
+        vdev: 0,
+        offset: 0x200,
+        gang: false,
+    };
+    bp.lsize = 512; // a real spill block: lsize == psize == blksz
+    bp.psize = 512;
+    dn.set_spill(bp);
+    assert_eq!(dn.spill(), Some(bp));
+
+    // keep_spill=false — C `dnode_reallocate` (dnode.c:812-866) kills the
+    // spill: clears `DNODE_FLAG_SPILL_BLKPTR` (C `dnode_sync`'s kill path,
+    // dnode_sync.c:818-821; the block's pool space is freed by the caller).
+    dn.reallocate(TXG, ot::ZVOL, 8192, ot::NONE, 0, false)
+        .unwrap();
+    assert_eq!(dn.spill(), None);
+    assert_eq!(dn.phys().dn_flags & dnode_flags::SPILL_BLKPTR, 0);
+
+    // keep_spill=true — C's keep branch: the flag and the blkptr survive
+    // the reallocation untouched.
+    dn.set_spill(bp);
+    dn.reallocate(TXG, ot::ZVOL, 4096, ot::NONE, 0, true)
+        .unwrap();
+    assert_eq!(
+        dn.phys().dn_flags & dnode_flags::SPILL_BLKPTR,
+        dnode_flags::SPILL_BLKPTR
+    );
+    assert_eq!(dn.spill(), Some(bp));
 }
