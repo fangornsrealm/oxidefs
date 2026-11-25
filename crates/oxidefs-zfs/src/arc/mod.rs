@@ -721,6 +721,43 @@ impl ArcCache {
         Ok(())
     }
 
+    /// Evict **every** buffer in `objset`'s key space (the C
+    /// `arc_buf_free` sweep at free time): the dataset's blocks are freed
+    /// on disk and its object id is re-handable (the MOS allocator reuses
+    /// a freed max id), so any surviving buffer under the old id is stale
+    /// — a cache hit would hand the fresh dataset dead bytes (or a miss
+    /// would verify a reused offset against the old checksum and fail
+    /// `BadChecksum`). Buffers with outstanding references are skipped
+    /// (C would `PANIC`; the MVP keeps them — a later write under the key
+    /// refreshes the entry).
+    ///
+    /// Returns the number of buffers evicted.
+    #[must_use]
+    pub fn buf_free_objset(&self, objset: u64) -> u64 {
+        let lo = Zbookmark::from_parts(objset, 0, 0, 0);
+        let hi = Zbookmark::from_parts(objset, u64::MAX, u64::MAX, u64::MAX);
+        let mut inner = self.inner.lock();
+        let keys: Vec<Zbookmark> = inner.hash.range(lo..=hi).map(|(zb, _)| *zb).collect();
+        let mut freed = 0u64;
+        for zb in keys {
+            if let Some(hdr) = inner.hash.get(&zb) {
+                if hdr.hold_count != 0 {
+                    log::warn!(
+                        "arc: freeing objset {objset}: buffer {zb} has {} outstanding reference(s); kept",
+                        hdr.hold_count
+                    );
+                    continue;
+                }
+            }
+            if let Some(hdr) = inner.hash.remove(&zb) {
+                inner.lru.remove(&(hdr.lru_seq, zb));
+                inner.size = inner.size.saturating_sub(hdr.lsize);
+                freed += 1;
+            }
+        }
+        freed
+    }
+
     /// Freeze the buffer for `zb` (C `arc_buf_freeze`): protect it from
     /// eviction for the duration of a write.
     ///
@@ -1680,6 +1717,117 @@ mod tests {
         arc.write(key, &fletcher4_bp(0, 512, &data2), &data2, TXG, &exec)
             .unwrap();
         assert_eq!(arc.buf_hold(key).data(), Some(data2));
+    }
+
+    #[test]
+    fn buf_free_objset_evicts_the_whole_keyspace() {
+        // The destroy-time sweep (C `arc_buf_free` at free time): every
+        // buffer in the objset's key space goes — the reader's meta-chain
+        // keys (`(os, 0, lvl, 0)` / `(os, 0, 0, bi)`) and the writer's keys
+        // (`(os, obj, 0, 0)`) alike — while a different objset survives.
+        let exec = MockExecutor::new(16 * 1024);
+        let arc = ArcCache::new(1 << 20);
+        let a = zb(100, 0, 5, 0); // the reader's meta-chain key space
+        let b = zb(100, 0, 0, 1);
+        let c = zb(100, 7, 0, 0); // the writer's key space
+        let other = zb(200, 0, 5, 0); // a different objset
+        let data = vec![0x11; 512];
+        for (i, k) in [a, b, c, other].iter().enumerate() {
+            let off = (i * 512) as u64;
+            arc.write(*k, &fletcher4_bp(off, 512, &data), &data, TXG, &exec)
+                .unwrap();
+        }
+        assert_eq!(arc.stats().size, 512 * 4);
+
+        let freed = arc.buf_free_objset(100);
+        assert_eq!(
+            freed, 3,
+            "every objset-100 buffer goes; the other objset survives"
+        );
+        assert!(!arc.has_data(a));
+        assert!(!arc.has_data(b));
+        assert!(!arc.has_data(c));
+        assert!(
+            arc.has_data(other),
+            "a different objset's buffer must survive"
+        );
+        assert_eq!(arc.stats().size, 512, "the size accounting must stay exact");
+
+        // A no-op on an already-swept objset.
+        assert_eq!(arc.buf_free_objset(100), 0);
+    }
+
+    #[test]
+    fn buf_free_objset_keeps_held_buffers() {
+        // Hold-safe sweep (C would `PANIC`; the MVP keeps the held buffer —
+        // a later write under the key refreshes the entry).
+        let exec = MockExecutor::new(16 * 1024);
+        let arc = ArcCache::new(1 << 20);
+        let a = zb(100, 0, 3, 0);
+        let b = zb(100, 0, 2, 0);
+        let data = vec![0x22; 512];
+        arc.write(a, &fletcher4_bp(0, 512, &data), &data, TXG, &exec)
+            .unwrap();
+        arc.write(b, &fletcher4_bp(512, 512, &data), &data, TXG, &exec)
+            .unwrap();
+
+        let held = arc.buf_hold(a);
+        let freed = arc.buf_free_objset(100);
+        assert_eq!(freed, 1, "the held buffer is skipped; the other goes");
+        assert!(!arc.has_data(b));
+        assert!(
+            arc.has_data(a),
+            "a held buffer is kept (MVP divergence from C's panic)"
+        );
+        drop(held);
+
+        // Still there after the hold is released — a later write under the
+        // key refreshes it.
+        assert!(arc.has_data(a));
+        let data2 = vec![0x33; 512];
+        arc.write(a, &fletcher4_bp(0, 512, &data2), &data2, TXG, &exec)
+            .unwrap();
+        assert_eq!(arc.buf_hold(a).data(), Some(data2));
+    }
+
+    #[test]
+    fn buf_free_objset_pins_the_id_reuse_regression() {
+        // The K6 `receive -f` corruption (the stale-ARC + MOS-id-reuse bug):
+        // destroy a dataset, the MOS allocator reuses its id for the
+        // recreate AND hands the freed offset to the fresh block — a
+        // reader-cached buffer under the old id would hand the fresh
+        // dataset dead bytes (or fail the verify over the reused offset,
+        // surfaced as `Error::Corrupt`). The destroy's ARC sweep makes the
+        // fresh read a miss that lands the new block.
+        let exec = MockExecutor::new(16 * 1024);
+        let arc = ArcCache::new(1 << 20);
+        const OS: u64 = 192; // the reused dsobj
+        let key = zb(OS, 0, 3, 0); // a meta-chain interior key
+        let old: Vec<u8> = vec![0xA5; 512];
+        let fresh: Vec<u8> = vec![0x5A; 512];
+
+        // The old dataset: the reader caches its chain buffer at offset 0.
+        arc.write(key, &fletcher4_bp(0, 512, &old), &old, TXG, &exec)
+            .unwrap();
+        assert_eq!(
+            arc.read(key, &fletcher4_bp(0, 512, &old), TXG, &exec),
+            Ok(old.clone())
+        );
+
+        // The destroy: the block goes back to the allocator; the ARC sweep
+        // is the fix.
+        assert_eq!(arc.buf_free_objset(OS), 1);
+
+        // The recreate reuses the id and the offset (allocator reuse): the
+        // fresh block overwrites the same offset.
+        prime_device(&exec, 0, &fresh);
+
+        // The fresh dataset's read must miss the (swept) cache and land the
+        // new block.
+        let got = arc
+            .read(key, &fletcher4_bp(0, 512, &fresh), TXG, &exec)
+            .unwrap();
+        assert_eq!(got, fresh);
     }
 
     #[test]

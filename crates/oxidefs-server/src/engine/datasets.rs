@@ -783,7 +783,7 @@ impl Pool {
                 let (first_snap, is_clone) = {
                     let d = self.pool.dataset_by_name(&full).expect("checked above");
                     let first = d.snapnames.keys().next().map(|t| format!("{full}@{t}"));
-                    (first, d.dd.dd_origin_obj != 0)
+                    (first, self.pool.is_clone_dataset(d.dsobj))
                 };
                 if let Some(snap) = first_snap {
                     return Err(Error::Other(format!(

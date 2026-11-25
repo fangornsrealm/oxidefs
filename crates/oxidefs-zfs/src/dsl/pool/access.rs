@@ -115,6 +115,34 @@ impl DslPool {
         self.datasets.get(&snap_obj)
     }
 
+    /// Whether `dsobj` is a **clone** (C `dsl_dir_is_clone`, dsl_dir.c:994):
+    /// its `dd_origin_obj` names an origin that is NOT the pool's `$ORIGIN`
+    /// origin snap.
+    ///
+    /// The D5 bookkeeping link is **not** a clone origin: every OX-created
+    /// head carries `dd_origin_obj =` the pool's `$ORIGIN` snap (C
+    /// `dsl_dataset.c:774`), yet such a head owns its own fresh data objset
+    /// and C `zfs_receive_one` may overwrite it (`zfs receive -F` refuses
+    /// only a genuine clone). This is the exact predicate the `origin`
+    /// property display applies (a `$ORIGIN`-originated head renders
+    /// `origin = -`, [`Self::open_impl`]) — a fresh head must never be
+    /// reported as a clone.
+    #[must_use]
+    pub fn is_clone_dataset(&self, dsobj: u64) -> bool {
+        let Some(d) = self.datasets.get(&dsobj) else {
+            return false;
+        };
+        // The pool's `$ORIGIN` origin snap (C `dp_origin_snap`) is named by
+        // the root dataset's `dd_origin_obj` (C `dsl_dir_phys_t`).
+        let origin_snap = self
+            .datasets
+            .get(&self.root_dsobj)
+            .map(|root| root.dd.dd_origin_obj)
+            .unwrap_or(0);
+        let origin = d.dd.dd_origin_obj;
+        origin != 0 && origin != origin_snap
+    }
+
     // -- crate-internal accessors (the zvol layer's open→use→close) ------
 
     /// The pool superblock (crate-internal: the Layer 9 volume read/write

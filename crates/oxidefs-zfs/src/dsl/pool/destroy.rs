@@ -769,6 +769,14 @@ impl DslPool {
         self.data_dirty.remove(&dsobj);
         self.sb.objsets.remove(&dsobj);
         self.sb.c_views.retain(|(os_id, _), _| *os_id != dsobj);
+        // 8) The ARC sweep (C `arc_buf_free` at free time): the dataset's
+        //    blocks are gone and its object id is re-handable (the MOS
+        //    allocator reuses a freed max id) — a surviving buffer under
+        //    the old id would hand the fresh dataset dead bytes (or fail
+        //    the verify over a reused offset). The key space covers the
+        //    data-objset chain (`(dsobj, 0, …)`), the object bodies, and
+        //    the ZIL alike.
+        let _ = self.arc.buf_free_objset(dsobj);
         self.mos_dirty = true;
         Ok(())
     }

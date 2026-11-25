@@ -651,6 +651,11 @@ impl DslPool {
             self.sb = mos.close();
         }
         self.datasets.remove(&dsobj);
+        // The ARC sweep (C `arc_buf_free` at free time): the snapshot's
+        // object id is re-handable (the MOS allocator reuses a freed max
+        // id) — a surviving buffer under the old id would hand the fresh
+        // dataset dead bytes (or fail the verify over a reused offset).
+        let _ = self.arc.buf_free_objset(dsobj);
         // The dataset graph changed: refresh the C-visible MOS at the next
         // sync (K4).
         self.mos_dirty = true;

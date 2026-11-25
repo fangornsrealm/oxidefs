@@ -1759,7 +1759,7 @@ impl SpaPool {
                     Some(d) => (
                         true,
                         d.snapnames.keys().next().map(|t| format!("{full}@{t}")),
-                        d.dd.dd_origin_obj != 0,
+                        dsl.is_clone_dataset(d.dsobj),
                     ),
                 }
             };
