@@ -219,7 +219,7 @@ impl DslPool {
         // its fields, and the shared-dir `dd` must stay byte-identical) +
         // the head's old-prev chain links (the C prev-swap) before any
         // `&mut self` I/O (NLL: don't hold the `datasets` borrow).
-        let (head_old_deadlist, head_flags, head_dd, prev_next, prev_nextcl) = {
+        let (head_old_deadlist, head_flags, head_dd, head_bp, prev_next, prev_nextcl) = {
             let head = self
                 .datasets
                 .get(&head_dsobj)
@@ -233,6 +233,7 @@ impl DslPool {
                 head.ds.ds_deadlist_obj,
                 head.ds.ds_flags,
                 head.dd,
+                head.ds.ds_bp, // C-parity: the snapshot copies the head's `ds_bp`
                 prev_next,
                 prev_nextcl,
             )
@@ -303,6 +304,7 @@ impl DslPool {
                     fsid,
                     guid,
                     head_flags, // ds_flags — the head's (copied before its |= below)
+                    head_bp,    // ds_bp — the head's (C-parity, dsl_dataset.c:1226)
                 ),
                 txg,
                 &self.exec,
@@ -379,6 +381,7 @@ impl DslPool {
             ds_fsid_guid: fsid, // O4 D3
             ds_guid: guid,
             ds_flags: head_flags,
+            ds_bp: head_bp, // C-parity: the snapshot shares the head's data objset
             ..DslDatasetPhys::zeroed()
         };
         snap.dd = head_dd;
@@ -624,6 +627,24 @@ impl DslPool {
             false
         };
 
+        // The userref entry dnodes (C `dsl_destroy` also frees the entries
+        // of `ds_userrefs_obj`): collect the ids first (a `with_zap`
+        // reassigns `self.sb`; don't straddle it with the open `mos`
+        // below).
+        let userref_entries = if ds_userrefs != 0 {
+            let mut entries = Vec::new();
+            self.with_zap(txg, ds_userrefs, |zap, io| {
+                let mut cursor = zap.cursor_init(io)?;
+                while let Some(attr) = cursor.next() {
+                    entries.push(attr.value);
+                }
+                Ok(())
+            })?;
+            entries
+        } else {
+            Vec::new()
+        };
+
         // Free the remaining objects (child before parent, C order). G4:
         // the dir / child map / dir-props / `ds_snapnames_zapobj` go **only
         // when the snapshot owns its dir** (OX-shape); a C-shape snapshot's
@@ -644,6 +665,9 @@ impl DslPool {
                 mos.free_object(ds_props, txg, &self.arc, &self.exec)?;
             }
             if ds_userrefs != 0 {
+                for userref in &userref_entries {
+                    mos.free_object(*userref, txg, &self.arc, &self.exec)?;
+                }
                 mos.free_object(ds_userrefs, txg, &self.arc, &self.exec)?;
             }
             // The dataset record (C `dmu_object_free_zapified`, dsl_destroy.c:567).

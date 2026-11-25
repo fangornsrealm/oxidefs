@@ -40,7 +40,17 @@ lc_ops_for() { # <vdev> → ordered op list on stdout
                 snapshot_s2 \
                 destroy_clone \
                 destroy_snapshot_s2 \
+                hold_release \
+                recursive_snapshot \
+                defer_destroy \
+                promote \
+                send_recv_full \
+                send_recv_incremental \
+                send_recv_raw \
+                send_recv_resume \
+                send_recv_force \
                 attach_second_leg \
+                scrub_after_attach \
                 fingerprint \
                 umount \
                 export_pool
@@ -63,6 +73,15 @@ lc_ops_for() { # <vdev> → ordered op list on stdout
                 snapshot_s2 \
                 destroy_clone \
                 destroy_snapshot_s2 \
+                hold_release \
+                recursive_snapshot \
+                defer_destroy \
+                promote \
+                send_recv_full \
+                send_recv_incremental \
+                send_recv_raw \
+                send_recv_resume \
+                send_recv_force \
                 umount \
                 export_pool \
                 corrupt_leg \
@@ -378,6 +397,489 @@ lc_op_destroy_snapshot_s2() {
     ok "lifecycle snapshot state: data@snap1 present, data@snap2 + cl1 destroyed"
 }
 
+# ── K5/K6/K7 op additions ─────────────────────────────────────────────────
+# These ops run on BOTH backends (zfs C-side + oxide) so the two codebases'
+# behavior on the same operation is directly comparable. Each op is
+# self-contained: it creates its own scratch datasets on $POOL and destroys
+# them before returning, so the `fingerprint` op sees a clean tree (data +
+# data@snap1 only) — the scratch never leaks into the cross-cell compare.
+#
+#   K5 (snapshots/clones/holds): hold_release, recursive_snapshot,
+#                                defer_destroy, promote
+#   K6 (send/receive):           send_recv_full, send_recv_incremental,
+#                                send_recv_raw, send_recv_resume,
+#                                send_recv_force
+#   K7 (scrub/attach):           scrub_after_attach (single only)
+#
+# Reference protocols (byte-verified C-parity there):
+#   K5 — s04_holds / s06_recursive_snapshot / s07_defer_destroy / s02_clone
+#   K6 — x01_send_recv / x02_incremental / x03_raw / x04_force_resume
+
+# lc_md5 — inline md5 helper (md5of is lib.sh's; not in scope in this file).
+lc_md5() { md5sum "$1" | cut -d' ' -f1; }
+
+# lc_zfs_destroy_retry <desc> <destroy-args...> — the s07/x02 busy-race-safe
+# destroy: quiesce (flush + blocking `zpool sync` so the in-flight txg lands),
+# then destroy; retry up to 3 times on the pinned "is busy" wording only —
+# any other non-zero rc is a real error. (A `zfs destroy` unmounts the dataset
+# first; the kernel refuses that unmount EBUSY when the pool is mid-txg, e.g.
+# finalizing a receive or reaping a deferred snapshot.)
+lc_zfs_destroy_retry() {
+    local desc="$1"; shift
+    local attempt
+    for attempt in 1 2 3; do
+        sync
+        lc_run_c 20 "zpool sync $POOL" zpool sync "$POOL"
+        lc_run_c 20 "zfs destroy $*" zfs destroy "$@"
+        if [ "$RC" -eq 0 ]; then
+            assert_rc 0 "$RC" "$desc"
+            return 0
+        fi
+        case "$ERR" in
+            *"is busy"*) ;;
+            *) fail "$desc: expected rc=0, got rc=$RC (stderr: $ERR)";;
+        esac
+        printf '  destroy refused (busy, attempt %d/3): %s\n' "$attempt" "$ERR"
+        sleep 1
+    done
+    fail "$desc: 3 attempts all refused (busy); last stderr: $ERR"
+}
+
+lc_op_hold_release() {
+    local ds="$POOL/hh" child="$POOL/hh/b"
+    if [ "$BACKEND" = zfs ]; then
+        lc_run_c 20 "zfs create hh" zfs create "$ds"; assert_rc 0 "$RC" "create $ds"
+        lc_run_c 20 "zfs create hh/b" zfs create "$child"; assert_rc 0 "$RC" "create $child"
+        lc_run_c 20 "zfs snapshot hh@s1" zfs snapshot "$ds@s1"; assert_rc 0 "$RC" "snapshot $ds@s1"
+        lc_run_c 20 "zfs snapshot hh/b@s1" zfs snapshot "$child@s1"; assert_rc 0 "$RC" "snapshot $child@s1"
+        lc_run_c 20 "zfs hold a" zfs hold a "$ds@s1"; assert_rc 0 "$RC" "hold tag a on head"
+        lc_run_c 20 "zfs hold bb" zfs hold bb "$child@s1"; assert_rc 0 "$RC" "hold tag bb on child"
+        # Observable: recursive parsable holds — head-first then child, tab-sep
+        # (s04: the epoch column is the wall-clock hold moment, so it is not
+        # compared — only name + tag).
+        lc_run_c 20 "zfs holds -rHp" zfs holds -rHp "$ds@s1"; assert_rc 0 "$RC" "holds -rHp lists both"
+        local norm want
+        norm="$(printf '%s\n' "$OUT" | awk -F'\t' '{print $1"\t"$2}')"
+        want="$ds@s1"$'\t'"a"$'\n'"$child@s1"$'\t'"bb"
+        assert_eq "recursive holds name/tag (head-first, C parity)" "$want" "$norm"
+        # Release both → the recursive list is empty.
+        lc_run_c 20 "zfs release a" zfs release a "$ds@s1"; assert_rc 0 "$RC" "release tag a"
+        lc_run_c 20 "zfs release bb" zfs release bb "$child@s1"; assert_rc 0 "$RC" "release tag bb"
+        lc_run_c 20 "zfs holds -rHp (empty)" zfs holds -rHp "$ds@s1"; assert_rc 0 "$RC" "holds empty after release"
+        [ -z "$OUT" ] || fail "holds -rHp should be empty after release, got: $OUT"
+        ok "holds released (recursive list empty)"
+        lc_zfs_destroy_retry "destroy -r $ds (hold_release)" -r "$ds"
+    else
+        lc_ofs create "$ds"; assert_rc 0 "$RC" "create $ds"
+        lc_ofs create "$child"; assert_rc 0 "$RC" "create $child"
+        lc_ofs snapshot "$ds@s1"; assert_rc 0 "$RC" "snapshot $ds@s1"
+        lc_ofs snapshot "$child@s1"; assert_rc 0 "$RC" "snapshot $child@s1"
+        lc_ofs hold a "$ds@s1"; assert_rc 0 "$RC" "hold tag a on head"
+        lc_ofs hold bb "$child@s1"; assert_rc 0 "$RC" "hold tag bb on child"
+        lc_ofs holds -rHp "$ds@s1"; assert_rc 0 "$RC" "holds -rHp lists both"
+        local norm want
+        norm="$(printf '%s\n' "$OUT" | awk -F'\t' '{print $1"\t"$2}')"
+        want="$ds@s1"$'\t'"a"$'\n'"$child@s1"$'\t'"bb"
+        assert_eq "recursive holds name/tag (head-first, C parity)" "$want" "$norm"
+        lc_ofs release a "$ds@s1"; assert_rc 0 "$RC" "release tag a"
+        lc_ofs release bb "$child@s1"; assert_rc 0 "$RC" "release tag bb"
+        lc_ofs holds -rHp "$ds@s1"; assert_rc 0 "$RC" "holds empty after release"
+        [ -z "$OUT" ] || fail "holds -rHp should be empty after release, got: $OUT"
+        ok "holds released (recursive list empty)"
+        lc_ofs destroy -r "$ds"; assert_rc 0 "$RC" "destroy -r $ds"
+    fi
+    ok "hold_release complete (K5: hold → list → release → teardown)"
+}
+
+lc_op_recursive_snapshot() {
+    local ds="$POOL/rs" child="$POOL/rs/b" gc="$POOL/rs/b/c"
+    if [ "$BACKEND" = zfs ]; then
+        lc_run_c 20 "zfs create rs" zfs create "$ds"; assert_rc 0 "$RC" "create $ds"
+        lc_run_c 20 "zfs create rs/b" zfs create "$child"; assert_rc 0 "$RC" "create $child"
+        lc_run_c 20 "zfs create rs/b/c" zfs create "$gc"; assert_rc 0 "$RC" "create $gc"
+        lc_run_c 20 "zfs snapshot -r rs@s1" zfs snapshot -r "$ds@s1"; assert_rc 0 "$RC" "snapshot -r (all 3 nodes)"
+        # Observable: every node carries the snapshot (each destroy succeeds).
+        lc_run_c 20 "zfs destroy head@rs" zfs destroy "$ds@s1"; assert_rc 0 "$RC" "head @s1 was created"
+        lc_run_c 20 "zfs destroy child@rs" zfs destroy "$child@s1"; assert_rc 0 "$RC" "child @s1 was created"
+        lc_run_c 20 "zfs destroy gc@rs" zfs destroy "$gc@s1"; assert_rc 0 "$RC" "grandchild @s1 was created"
+        lc_zfs_destroy_retry "destroy -r $ds (recursive_snapshot)" -r "$ds"
+    else
+        lc_ofs create "$ds"; assert_rc 0 "$RC" "create $ds"
+        lc_ofs create "$child"; assert_rc 0 "$RC" "create $child"
+        lc_ofs create "$gc"; assert_rc 0 "$RC" "create $gc"
+        lc_ofs snapshot -r "$ds@s1"; assert_rc 0 "$RC" "snapshot -r (all 3 nodes)"
+        lc_ofs destroy "$ds@s1"; assert_rc 0 "$RC" "head @s1 was created"
+        lc_ofs destroy "$child@s1"; assert_rc 0 "$RC" "child @s1 was created"
+        lc_ofs destroy "$gc@s1"; assert_rc 0 "$RC" "grandchild @s1 was created"
+        lc_ofs destroy -r "$ds"; assert_rc 0 "$RC" "destroy -r $ds"
+    fi
+    ok "recursive_snapshot complete (K5: snapshot -r over a 3-deep tree)"
+}
+
+lc_op_defer_destroy() {
+    local ds="$POOL/dt"
+    local HELD_ERR="cannot destroy snapshot $ds@h: it's being held. Run 'zfs holds -r $ds@h' to see holders."
+    if [ "$BACKEND" = zfs ]; then
+        lc_run_c 20 "zfs create dt" zfs create "$ds"; assert_rc 0 "$RC" "create $ds"
+        lc_run_c 20 "zfs snapshot dt@h" zfs snapshot "$ds@h"; assert_rc 0 "$RC" "snapshot $ds@h"
+        lc_run_c 20 "zfs hold t" zfs hold t "$ds@h"; assert_rc 0 "$RC" "hold tag t on $ds@h"
+        # The hold gate: a plain destroy is refused (the pinned C wording).
+        lc_run_c 20 "zfs destroy (held)" zfs destroy "$ds@h"
+        assert_rc 1 "$RC" "held snapshot refused (no -d)"
+        assert_eq "held snapshot wording (C parity)" "$HELD_ERR" "$ERR"
+        # -d bypasses the hold gate silently (the K5 D16 discriminator).
+        lc_run_c 20 "zfs destroy -d" zfs destroy -d "$ds@h"; assert_rc 0 "$RC" "destroy -d bypasses the hold gate"
+        # The deferred snapshot is PARKED (still held) — release the hold, then
+        # reap the head recursively (the now-unheld parked snap is freed).
+        lc_run_c 20 "zfs release t" zfs release t "$ds@h"; assert_rc 0 "$RC" "release tag t (deferred snap still holds it)"
+        lc_zfs_destroy_retry "destroy -r $ds (defer_destroy)" -r "$ds"
+    else
+        lc_ofs create "$ds"; assert_rc 0 "$RC" "create $ds"
+        lc_ofs snapshot "$ds@h"; assert_rc 0 "$RC" "snapshot $ds@h"
+        lc_ofs hold t "$ds@h"; assert_rc 0 "$RC" "hold tag t on $ds@h"
+        lc_ofs destroy "$ds@h"
+        assert_rc 1 "$RC" "held snapshot refused (no -d)"
+        assert_eq "held snapshot wording (C parity)" "$HELD_ERR" "$ERR"
+        lc_ofs destroy -d "$ds@h"; assert_rc 0 "$RC" "destroy -d bypasses the hold gate"
+        lc_ofs release t "$ds@h"; assert_rc 0 "$RC" "release tag t (deferred snap still holds it)"
+        lc_ofs destroy -r "$ds"; assert_rc 0 "$RC" "destroy -r $ds"
+    fi
+    ok "defer_destroy complete (K5: destroy -d bypasses the hold gate; release + recursive reap)"
+}
+
+lc_op_promote() {
+    local origin="$POOL/porigin" snap="$POOL/porigin@s1" clone="$POOL/pclone" snap2="$POOL/pclone@s1"
+    if [ "$BACKEND" = zfs ]; then
+        lc_run_c 20 "zfs create porigin" zfs create "$origin"; assert_rc 0 "$RC" "create $origin"
+        lc_run_c 20 "zfs snapshot porigin@s1" zfs snapshot "$snap"; assert_rc 0 "$RC" "snapshot $snap"
+        lc_run_c 20 "zfs clone" zfs clone "$snap" "$clone"; assert_rc 0 "$RC" "clone $snap → $clone"
+        # The clone's ORIGIN points at the snapshot.
+        lc_run_c 20 "zfs list origin" zfs list -o name,type,origin "$clone"
+        assert_contains "clone ORIGIN = porigin@s1" "$snap" "$OUT"
+        # Promote → the role swap (new head ORIGIN `-`, old head ORIGIN clone@s1).
+        lc_run_c 20 "zfs promote" zfs promote "$clone"; assert_rc 0 "$RC" "promote $clone"
+        # -H: no header row (C `zfs list` prints one by default); sorted:
+        # the row order is pool-order, not argument order — the compare
+        # must not depend on it (oxide's `ofs list` always prints the
+        # header, no -H surface).
+        lc_run_c 20 "zfs list post-promote" zfs list -H -o name,type,origin "$clone" "$origin"
+        local norm want
+        norm="$(printf '%s\n' "$OUT" | sed -e 's/[[:space:]]\{1,\}/ /g' | LC_ALL=C sort)"
+        want="$(printf '%s\n' "$clone filesystem -" "$origin filesystem $snap2" | LC_ALL=C sort)"
+        assert_eq "post-promote role swap (C parity)" "$want" "$norm"
+        # Teardown order: old head → renamed snap → new head.
+        lc_zfs_destroy_retry "destroy old head" "$origin"
+        lc_zfs_destroy_retry "destroy renamed snap" "$snap2"
+        lc_zfs_destroy_retry "destroy new head" "$clone"
+    else
+        lc_ofs create "$origin"; assert_rc 0 "$RC" "create $origin"
+        lc_ofs fs format "$origin" --size 64M; assert_rc 0 "$RC" "format $origin"
+        lc_ofs snapshot "$snap"; assert_rc 0 "$RC" "snapshot $snap"
+        lc_ofs clone "$snap" "$clone"; assert_rc 0 "$RC" "clone $snap → $clone"
+        lc_ofs list -o name,type,origin "$clone"
+        assert_contains "clone ORIGIN = porigin@s1" "$snap" "$OUT"
+        lc_ofs promote "$clone"; assert_rc 0 "$RC" "promote $clone"
+        lc_ofs list -o name,type,origin "$clone" "$origin"
+        # `ofs list` always prints the header row (no -H surface) — drop
+        # the first line; sorted: the row order is pool-order, not argument
+        # order — the compare must not depend on it (C side uses -H).
+        local norm want
+        norm="$(printf '%s\n' "$OUT" | tail -n +2 | sed -e 's/[[:space:]]\{1,\}/ /g' | LC_ALL=C sort)"
+        want="$(printf '%s\n' "$clone filesystem -" "$origin filesystem $snap2" | LC_ALL=C sort)"
+        assert_eq "post-promote role swap (C parity)" "$want" "$norm"
+        lc_ofs destroy "$origin"; assert_rc 0 "$RC" "destroy old head"
+        lc_ofs destroy "$snap2"; assert_rc 0 "$RC" "destroy renamed snap"
+        lc_ofs destroy "$clone"; assert_rc 0 "$RC" "destroy new head"
+    fi
+    ok "promote complete (K5: clone → promote → role swap)"
+}
+
+lc_op_send_recv_full() {
+    local ds="$POOL/sdata" cp="$POOL/scopy" s="$WORK/lc-full.stream"
+    local payload="$WORK/lc-full.bin"
+    lc_pattern "lc-full" 8192 > "$payload"
+    local want; want="$(lc_md5 "$payload")"
+    if [ "$BACKEND" = zfs ]; then
+        lc_run_c 20 "zfs create sdata" zfs create "$ds"; assert_rc 0 "$RC" "create $ds"
+        lc_run sudo cp "$payload" "$ALTROOT/$ds/a.bin"; assert_rc 0 "$RC" "write a.bin"
+        # C `zfs send` on a mounted live fs fails ("target is busy") — unmount.
+        sync
+        lc_run_c 20 "zfs unmount sdata" zfs unmount "$ds"; assert_rc 0 "$RC" "unmount before send"
+        "${SUDO[@]}" zfs send "$ds" > "$s" 2>"$WORK/err.txt"; RC=$?; ERR="$(cat "$WORK/err.txt")"
+        assert_rc 0 "$RC" "send $ds > stream"
+        [ -s "$s" ] || fail "send produced an empty stream"
+        OUT=$("${SUDO[@]}" zfs receive "$cp" < "$s" 2>"$WORK/err.txt"); RC=$?; ERR="$(cat "$WORK/err.txt")"
+        assert_rc 0 "$RC" "receive the stream into a fresh $cp"
+        assert_eq "a.bin content parity after receive" "$want" "$(lc_md5 "$ALTROOT/$cp/a.bin")"
+        lc_zfs_destroy_retry "destroy -r $cp (the @--head-- receive snap)" -r "$cp"
+        lc_zfs_destroy_retry "destroy $ds" "$ds"
+    else
+        lc_ofs create "$ds"; assert_rc 0 "$RC" "create $ds"
+        lc_ofs fs format "$ds" --size 64M; assert_rc 0 "$RC" "format $ds"
+        lc_ofs fs create "$ds" a.bin; assert_rc 0 "$RC" "create a.bin"
+        lc_ofs fs write "$ds" a.bin --file "$payload"; assert_rc 0 "$RC" "write a.bin"
+        lc_ofs send "$ds" -o "$s"; assert_rc 0 "$RC" "send $ds -o stream"
+        [ -s "$s" ] || fail "send produced an empty stream"
+        lc_ofs receive --target "$cp" -i "$s"; assert_rc 0 "$RC" "receive the stream into a fresh $cp"
+        lc_ofs_read_md5 "$cp" a.bin; assert_rc 0 "$RC" "read $cp/a.bin"
+        assert_eq "a.bin content parity after receive" "$want" "$MD5"
+        lc_ofs destroy -r "$cp"; assert_rc 0 "$RC" "destroy -r $cp"
+        lc_ofs destroy "$ds"; assert_rc 0 "$RC" "destroy $ds"
+    fi
+    ok "send_recv_full complete (K6: full send → receive → read-back parity)"
+}
+
+lc_op_send_recv_incremental() {
+    local ds="$POOL/isrc" cp="$POOL/idst" snap="$POOL/isrc@s1"
+    local init="$WORK/lc-inc-init.stream" delta="$WORK/lc-inc-delta.stream"
+    local a="$WORK/lc-inc-a.bin" b="$WORK/lc-inc-b.bin"
+    lc_pattern "lc-inc-a" 8192 > "$a"
+    lc_pattern "lc-inc-b" 4096 > "$b"
+    local want_a; want_a="$(lc_md5 "$a")"
+    local want_b; want_b="$(lc_md5 "$b")"
+    if [ "$BACKEND" = zfs ]; then
+        lc_run_c 20 "zfs create isrc" zfs create "$ds"; assert_rc 0 "$RC" "create $ds"
+        lc_run sudo cp "$a" "$ALTROOT/$ds/a.bin"; assert_rc 0 "$RC" "write a.bin (the base)"
+        lc_run_c 20 "zfs snapshot isrc@s1" zfs snapshot "$snap"; assert_rc 0 "$RC" "snapshot $snap"
+        lc_run sudo cp "$b" "$ALTROOT/$ds/b.bin"; assert_rc 0 "$RC" "write b.bin (the s1→head delta)"
+        sync
+        lc_run_c 20 "zfs unmount isrc" zfs unmount "$ds"; assert_rc 0 "$RC" "unmount before send"
+        # Step 1 — the replicate base stream (carries the from-snapshot, the
+        # GUID anchor the receiver needs for the -i delta).
+        "${SUDO[@]}" zfs send --replicate "$snap" > "$init" 2>"$WORK/err.txt"; RC=$?; ERR="$(cat "$WORK/err.txt")"
+        assert_rc 0 "$RC" "send --replicate $snap > init stream"
+        [ -s "$init" ] || fail "replicate send produced an empty stream"
+        OUT=$("${SUDO[@]}" zfs receive "$cp" < "$init" 2>"$WORK/err.txt"); RC=$?; ERR="$(cat "$WORK/err.txt")"
+        assert_rc 0 "$RC" "receive the init stream into a fresh $cp"
+        # Step 2 — the -i delta (from-snapshot anchored; applies onto dst@s1).
+        "${SUDO[@]}" zfs send -i "$snap" "$ds" > "$delta" 2>"$WORK/err.txt"; RC=$?; ERR="$(cat "$WORK/err.txt")"
+        assert_rc 0 "$RC" "send -i $snap $ds > delta stream"
+        [ -s "$delta" ] || fail "incremental send produced an empty stream"
+        # The delta receive is the historical flaky step (C's
+        # dsl_dataset_modified_since_snap ETXTBSY gate). `-F` (drc_force)
+        # deterministically skips that gate (x02 note (1)); a bounded retry is
+        # the safety net for environment-induced "is busy" races.
+        local attempt ok_rc=0
+        for attempt in 1 2 3; do
+            if "${SUDO[@]}" zfs receive -F "$cp" < "$delta" 2>"$WORK/err.txt"; then
+                ok_rc=1; break
+            fi
+            ERR="$(cat "$WORK/err.txt")"
+            case "$ERR" in
+                *"is busy"*|*"modified since"*)
+                    printf '  delta receive refused (attempt %d/3): %s\n' "$attempt" "$ERR"
+                    sync; sleep 1; continue ;;
+                *) fail "delta receive: unexpected refusal: $ERR" ;;
+            esac
+        done
+        [ "$ok_rc" = 1 ] || fail "delta receive: 3 attempts all refused (busy); last: ${ERR:-unknown}"
+        # State (not just rc): the delta applied AND the base survived (catches
+        # the non-matching-GUID silent no-op: rc 0, 0 bytes received).
+        assert_eq "b.bin parity after the delta" "$want_b" "$(lc_md5 "$ALTROOT/$cp/b.bin")"
+        assert_eq "a.bin still present (the base)" "$want_a" "$(lc_md5 "$ALTROOT/$cp/a.bin")"
+        lc_zfs_destroy_retry "destroy -r $cp (the @--head-- snapshots)" -r "$cp"
+        lc_zfs_destroy_retry "destroy -r $ds (with its $snap)" -r "$ds"
+    else
+        lc_ofs create "$ds"; assert_rc 0 "$RC" "create $ds"
+        lc_ofs fs format "$ds" --size 64M; assert_rc 0 "$RC" "format $ds"
+        lc_ofs fs create "$ds" a.bin; assert_rc 0 "$RC" "create a.bin"
+        lc_ofs fs write "$ds" a.bin --file "$a"; assert_rc 0 "$RC" "write a.bin (the base)"
+        lc_ofs snapshot "$snap"; assert_rc 0 "$RC" "snapshot $snap"
+        lc_ofs fs create "$ds" b.bin; assert_rc 0 "$RC" "create b.bin"
+        lc_ofs fs write "$ds" b.bin --file "$b"; assert_rc 0 "$RC" "write b.bin (the s1→head delta)"
+        # Same-backend delta (x02 oxide branch): the head itself is the receive
+        # target; its most-recent snapshot (@s1) is the delta's anchor.
+        lc_ofs send "$ds" --from "$snap" -o "$delta"; assert_rc 0 "$RC" "send --from $snap -o delta stream"
+        [ -s "$delta" ] || fail "incremental send produced an empty stream"
+        lc_ofs receive --target "$ds" -i "$delta"; assert_rc 0 "$RC" "receive the delta into $ds"
+        lc_ofs_read_md5 "$ds" a.bin; assert_rc 0 "$RC" "read $ds/a.bin"
+        assert_eq "a.bin parity after the delta" "$want_a" "$MD5"
+        lc_ofs_read_md5 "$ds" b.bin; assert_rc 0 "$RC" "read $ds/b.bin"
+        assert_eq "b.bin parity after the delta" "$want_b" "$MD5"
+        lc_ofs destroy -r "$ds"; assert_rc 0 "$RC" "destroy -r $ds (with its $snap)"
+    fi
+    ok "send_recv_incremental complete (K6: replicate base + -i delta → state parity)"
+}
+
+lc_op_send_recv_raw() {
+    local ds="$POOL/rdata" cp="$POOL/rraw" s="$WORK/lc-raw.stream"
+    local payload="$WORK/lc-raw.bin"
+    lc_pattern "lc-raw" 8192 > "$payload"
+    local want; want="$(lc_md5 "$payload")"
+    if [ "$BACKEND" = zfs ]; then
+        lc_run_c 20 "zfs create rdata" zfs create "$ds"; assert_rc 0 "$RC" "create $ds"
+        lc_run sudo cp "$payload" "$ALTROOT/$ds/a.bin"; assert_rc 0 "$RC" "write a.bin"
+        sync
+        lc_run_c 20 "zfs unmount rdata" zfs unmount "$ds"; assert_rc 0 "$RC" "unmount before send"
+        "${SUDO[@]}" zfs send --raw "$ds" > "$s" 2>"$WORK/err.txt"; RC=$?; ERR="$(cat "$WORK/err.txt")"
+        assert_rc 0 "$RC" "send --raw $ds > raw stream"
+        [ -s "$s" ] || fail "raw send produced an empty stream"
+        OUT=$("${SUDO[@]}" zfs receive "$cp" < "$s" 2>"$WORK/err.txt"); RC=$?; ERR="$(cat "$WORK/err.txt")"
+        assert_rc 0 "$RC" "receive the raw stream into a fresh $cp"
+        assert_eq "raw: a.bin parity" "$want" "$(lc_md5 "$ALTROOT/$cp/a.bin")"
+        lc_zfs_destroy_retry "destroy -r $cp (the @--head-- receive snap)" -r "$cp"
+        lc_zfs_destroy_retry "destroy -r $ds" -r "$ds"
+    else
+        lc_ofs create "$ds"; assert_rc 0 "$RC" "create $ds"
+        lc_ofs fs format "$ds" --size 64M; assert_rc 0 "$RC" "format $ds"
+        lc_ofs fs create "$ds" a.bin; assert_rc 0 "$RC" "create a.bin"
+        lc_ofs fs write "$ds" a.bin --file "$payload"; assert_rc 0 "$RC" "write a.bin"
+        # --raw: data-only stream (the unencrypted raw feature set). oxide
+        # SUPPORTS --raw (K6-13 only gates --replicate) — so NO self-skip.
+        lc_ofs send "$ds" --raw -o "$s"; assert_rc 0 "$RC" "send --raw $ds -o raw stream"
+        [ -s "$s" ] || fail "raw send produced an empty stream"
+        lc_ofs receive --target "$cp" -i "$s"; assert_rc 0 "$RC" "receive the raw stream into a fresh $cp"
+        lc_ofs_read_md5 "$cp" a.bin; assert_rc 0 "$RC" "read $cp/a.bin"
+        assert_eq "raw: a.bin parity" "$want" "$MD5"
+        lc_ofs destroy -r "$cp"; assert_rc 0 "$RC" "destroy -r $cp"
+        lc_ofs destroy "$ds"; assert_rc 0 "$RC" "destroy $ds"
+    fi
+    ok "send_recv_raw complete (K6: --raw data-only send → receive → read-back parity)"
+}
+
+lc_op_send_recv_resume() {
+    local ds="$POOL/rsrc" cp="$POOL/rcopy"
+    local full="$WORK/lc-resume-full.stream" part="$WORK/lc-resume-part.stream" resume="$WORK/lc-resume-resume.stream"
+    local payload="$WORK/lc-resume.bin"
+    lc_pattern "lc-resume" 16384 > "$payload"
+    local want; want="$(lc_md5 "$payload")"
+    if [ "$BACKEND" = zfs ]; then
+        lc_run_c 20 "zfs create rsrc" zfs create "$ds"; assert_rc 0 "$RC" "create $ds"
+        lc_run sudo cp "$payload" "$ALTROOT/$ds/f.bin"; assert_rc 0 "$RC" "write f.bin"
+        sync
+        lc_run_c 20 "zfs unmount rsrc" zfs unmount "$ds"; assert_rc 0 "$RC" "unmount before send"
+        "${SUDO[@]}" zfs send "$ds" > "$full" 2>"$WORK/err.txt"; RC=$?; ERR="$(cat "$WORK/err.txt")"
+        assert_rc 0 "$RC" "send $ds > full stream"
+        [ -s "$full" ] || fail "send produced an empty stream"
+        # Truncate half → a partial stream; `receive -s` is refused (rc 1) but
+        # saves the partial state + the resume token.
+        local n; n=$(( $(wc -c < "$full") / 2 ))
+        head -c "$n" "$full" > "$part"
+        OUT=$("${SUDO[@]}" zfs receive -s "$cp" < "$part" 2>"$WORK/err.txt"); RC=$?; ERR="$(cat "$WORK/err.txt")"
+        assert_rc 1 "$RC" "partial receive (-s) refused (rc 1)"
+        assert_contains "partial: the incomplete-stream text" "cannot receive new filesystem stream: checksum mismatch or incomplete stream" "$ERR"
+        assert_contains "partial: the saved-snapshot text" "Partially received snapshot is saved" "$ERR"
+        assert_contains "partial: the resume-hint text" "A resuming stream can be generated on the sending system by running" "$ERR"
+        assert_contains "partial: the resume-command text" "zfs send -t 1-" "$ERR"
+        # The token (-H: no VALUE header — it would poison the token string).
+        lc_run_c 20 "zfs get token" zfs get -H -o value receive_resume_token "$cp"; assert_rc 0 "$RC" "read the receive_resume_token property"
+        local token; token="$OUT"
+        [ -n "$token" ] && [ "$token" != "-" ] || fail "no resume token saved (got: '$token')"
+        # Resume-send form (ZFS 2.4.4): `zfs send -t <token>` — no dataset arg.
+        "${SUDO[@]}" zfs send -t "$token" > "$resume" 2>"$WORK/err.txt"; RC=$?; ERR="$(cat "$WORK/err.txt")"
+        assert_rc 0 "$RC" "resume send -t <token> > resume stream"
+        [ -s "$resume" ] || fail "resume send produced an empty stream"
+        OUT=$("${SUDO[@]}" zfs receive "$cp" < "$resume" 2>"$WORK/err.txt"); RC=$?; ERR="$(cat "$WORK/err.txt")"
+        assert_rc 0 "$RC" "receive the resume stream (plain, no -F)"
+        assert_eq "f.bin content parity after resume" "$want" "$(lc_md5 "$ALTROOT/$cp/f.bin")"
+        lc_run_c 20 "zfs get token (cleared)" zfs get -H -o value receive_resume_token "$cp"; assert_rc 0 "$RC" "re-read the receive_resume_token property"
+        assert_eq "the token clears after a successful resume" "-" "$OUT"
+        lc_zfs_destroy_retry "destroy -r $cp (the @--head-- snapshots)" -r "$cp"
+        lc_zfs_destroy_retry "destroy $ds" "$ds"
+    else
+        lc_ofs create "$ds"; assert_rc 0 "$RC" "create $ds"
+        lc_ofs fs format "$ds" --size 64M; assert_rc 0 "$RC" "format $ds"
+        lc_ofs fs create "$ds" f.bin; assert_rc 0 "$RC" "create f.bin"
+        lc_ofs fs write "$ds" f.bin --file "$payload"; assert_rc 0 "$RC" "write f.bin"
+        lc_ofs send "$ds" -o "$full"; assert_rc 0 "$RC" "send $ds -o full stream"
+        [ -s "$full" ] || fail "send produced an empty stream"
+        local n; n=$(( $(wc -c < "$full") / 2 ))
+        head -c "$n" "$full" > "$part"
+        lc_ofs receive --target "$cp" -s -i "$part"
+        assert_rc 1 "$RC" "partial receive (-s) refused (rc 1)"
+        assert_contains "partial: the incomplete-stream text" "cannot receive new filesystem stream: checksum mismatch or incomplete stream" "$ERR"
+        assert_contains "partial: the saved-snapshot text" "Partially received snapshot is saved" "$ERR"
+        assert_contains "partial: the resume-hint text" "A resuming stream can be generated on the sending system by running" "$ERR"
+        assert_contains "partial: the resume-command text" "zfs send -t 1-" "$ERR"
+        lc_ofs get -H -o value receive_resume_token "$cp"; assert_rc 0 "$RC" "read the receive_resume_token property"
+        local token; token="$OUT"
+        [ -n "$token" ] && [ "$token" != "-" ] || fail "no resume token saved (got: '$token')"
+        lc_ofs send -t "$token" -o "$resume"; assert_rc 0 "$RC" "resume send -t <token> > resume stream"
+        [ -s "$resume" ] || fail "resume send produced an empty stream"
+        lc_ofs receive --target "$cp" -i "$resume"; assert_rc 0 "$RC" "receive the resume stream (plain, no -f)"
+        lc_ofs_read_md5 "$cp" f.bin; assert_rc 0 "$RC" "read $cp/f.bin"
+        assert_eq "f.bin content parity after resume" "$want" "$MD5"
+        lc_ofs get -H -o value receive_resume_token "$cp"; assert_rc 0 "$RC" "re-read the receive_resume_token property"
+        assert_eq "the token clears after a successful resume" "-" "$OUT"
+        lc_ofs destroy -r "$cp"; assert_rc 0 "$RC" "destroy -r $cp"
+        lc_ofs destroy "$ds"; assert_rc 0 "$RC" "destroy $ds"
+    fi
+    ok "send_recv_resume complete (K6: partial receive → resume token → resume send → complete)"
+}
+
+lc_op_send_recv_force() {
+    local src="$POOL/fsrc" tgt="$POOL/fforce"
+    local full="$WORK/lc-force-full.stream"
+    local fbin="$WORK/lc-force-f.bin" gbin="$WORK/lc-force-g.bin"
+    lc_pattern "lc-force-f" 16384 > "$fbin"
+    lc_pattern "lc-force-g" 8192 > "$gbin"
+    local want_f; want_f="$(lc_md5 "$fbin")"
+    if [ "$BACKEND" = zfs ]; then
+        lc_run_c 20 "zfs create fsrc" zfs create "$src"; assert_rc 0 "$RC" "create $src"
+        lc_run sudo cp "$fbin" "$ALTROOT/$src/f.bin"; assert_rc 0 "$RC" "write f.bin (source)"
+        sync
+        lc_run_c 20 "zfs unmount fsrc" zfs unmount "$src"; assert_rc 0 "$RC" "unmount before send"
+        "${SUDO[@]}" zfs send "$src" > "$full" 2>"$WORK/err.txt"; RC=$?; ERR="$(cat "$WORK/err.txt")"
+        assert_rc 0 "$RC" "send $src > full stream"
+        [ -s "$full" ] || fail "send produced an empty stream"
+        # A diverged target.
+        lc_run_c 20 "zfs create fforce" zfs create "$tgt"; assert_rc 0 "$RC" "create $tgt (the diverged target)"
+        lc_run sudo cp "$gbin" "$ALTROOT/$tgt/g.bin"; assert_rc 0 "$RC" "write g.bin (diverged content)"
+        sync
+        lc_run_c 20 "zfs unmount fforce" zfs unmount "$tgt"; assert_rc 0 "$RC" "unmount $tgt"
+        # The full stream onto the existing target is refused (two-line C text).
+        OUT=$("${SUDO[@]}" zfs receive "$tgt" < "$full" 2>"$WORK/err.txt"); RC=$?; ERR="$(cat "$WORK/err.txt")"
+        assert_rc 1 "$RC" "full receive onto the existing target refused"
+        assert_contains "the no--F refusal (shared line)" "must specify -F to overwrite it" "$ERR"
+        # -F force-receives silently.
+        OUT=$("${SUDO[@]}" zfs receive -F "$tgt" < "$full" 2>"$WORK/err.txt"); RC=$?; ERR="$(cat "$WORK/err.txt")"
+        assert_rc 0 "$RC" "receive -F onto the diverged target"
+        # -F leaves the target unmounted — mount before reading.
+        lc_run_c 20 "zfs mount fforce" zfs mount "$tgt"; assert_rc 0 "$RC" "mount $tgt (-F leaves it unmounted)"
+        assert_eq "f.bin content parity after -F" "$want_f" "$(lc_md5 "$ALTROOT/$tgt/f.bin")"
+        lc_zfs_destroy_retry "destroy -r $tgt" -r "$tgt"
+        lc_zfs_destroy_retry "destroy $src" "$src"
+    else
+        lc_ofs create "$src"; assert_rc 0 "$RC" "create $src"
+        lc_ofs fs format "$src" --size 64M; assert_rc 0 "$RC" "format $src"
+        lc_ofs fs create "$src" f.bin; assert_rc 0 "$RC" "create f.bin"
+        lc_ofs fs write "$src" f.bin --file "$fbin"; assert_rc 0 "$RC" "write f.bin (source)"
+        lc_ofs send "$src" -o "$full"; assert_rc 0 "$RC" "send $src -o full stream"
+        [ -s "$full" ] || fail "send produced an empty stream"
+        lc_ofs create "$tgt"; assert_rc 0 "$RC" "create $tgt (the diverged target)"
+        lc_ofs fs format "$tgt" --size 64M; assert_rc 0 "$RC" "format $tgt"
+        lc_ofs fs create "$tgt" g.bin; assert_rc 0 "$RC" "create g.bin"
+        lc_ofs fs write "$tgt" g.bin --file "$gbin"; assert_rc 0 "$RC" "write g.bin (diverged content)"
+        lc_ofs receive --target "$tgt" -i "$full"
+        assert_rc 1 "$RC" "receive onto the existing target refused"
+        assert_contains "the refusal (shared line)" "must specify -F to overwrite it" "$ERR"
+        lc_ofs receive -f --target "$tgt" -i "$full"; assert_rc 0 "$RC" "receive -f onto the diverged target"
+        lc_ofs_read_md5 "$tgt" f.bin; assert_rc 0 "$RC" "read $tgt/f.bin"
+        assert_eq "f.bin content parity after -f" "$want_f" "$MD5"
+        lc_ofs destroy -r "$tgt"; assert_rc 0 "$RC" "destroy -r $tgt"
+        lc_ofs destroy "$src"; assert_rc 0 "$RC" "destroy $src"
+    fi
+    ok "send_recv_force complete (K6: refused without -f → -f force-receive → read-back parity)"
+}
+
+lc_op_scrub_after_attach() {
+    case "$LC_VDEV" in single) : ;; *) fail "scrub_after_attach on a $LC_VDEV pool (single only)" ;; esac
+    if [ "$BACKEND" = zfs ]; then
+        lc_run_c 120 "zpool scrub -w" zpool scrub -w "$POOL"; assert_rc 0 "$RC" "scrub -w the new mirror"
+        lc_run_c 20 "zpool status" zpool status "$POOL"
+        local scan; scan="$(printf '%s\n' "$OUT" | grep -m1 'scan:' || true)"
+        [ -n "$scan" ] || fail "no scan: line after scrub: $OUT"
+        assert_contains "scrub repaired 0B (clean)" "repaired 0B" "$scan"
+    else
+        lc_opool scrub "$POOL" -w; assert_rc 0 "$RC" "opool scrub -w the new mirror"
+        lc_opool status "$POOL"; assert_rc 0 "$RC" "status after scrub"
+        local n; n="$(printf '%s\n' "$OUT" | grep -cE '^[[:space:]]+mirror-[0-9]+[[:space:]]+ONLINE')"
+        [ "$n" = 1 ] || fail "after scrub: expected 1 ONLINE mirror, got $n: $OUT"
+        ok "topology: the new mirror scrubs clean"
+    fi
+    ok "scrub_after_attach complete (K7: the new mirror scrubs clean)"
+}
+
 lc_op_attach_second_leg() {
     # single only: attach a fresh second leg — the pool becomes a mirror.
     [ "$LC_VDEV" = single ] || fail "attach_second_leg on a $LC_VDEV pool (single only)"
@@ -400,8 +902,18 @@ lc_op_attach_second_leg() {
     else
         lc_opool attach "$POOL" "${DEVS[0]}" "$new"
         assert_rc 0 "$RC" "opool attach (single→mirror)"
+        # Mid-RESILVER: the pool names a `replacing` top with BOTH legs until
+        # `opool wait` settles it into a mirror (K7-D8; the Rust mirror's
+        # lifecycle_single asserts this exact shape).
         lc_opool status "$POOL"
-        assert_rc 0 "$RC" "status after attach"
+        assert_rc 0 "$RC" "status after attach (mid-RESILVER)"
+        assert_contains "a replacing top mid-RESILVER" "replacing" "$OUT"
+        assert_contains "original leg present (mid-RESILVER)" "${DEVS[0]}" "$OUT"
+        assert_contains "attached leg present (mid-RESILVER)" "$new" "$OUT"
+        lc_opool wait "$POOL"
+        assert_rc 0 "$RC" "opool wait (settle RESILVER)"
+        lc_opool status "$POOL"
+        assert_rc 0 "$RC" "status after wait"
         local n; n="$(printf '%s\n' "$OUT" | grep -cE '^[[:space:]]+mirror-[0-9]+[[:space:]]+ONLINE')"
         [ "$n" = 1 ] || fail "topology: expected exactly 1 top-level mirror, got [$n]: $OUT"
         ok "topology: single became a mirror"

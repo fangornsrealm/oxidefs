@@ -80,10 +80,21 @@ pub fn run(
                         })
                 });
             if let Err(e) = res {
-                eprintln!(
-                    "{}",
+                // C `zfs_check_snap_cb` (the client-side hold gate, probed
+                // zfs 2.4.4): a HELD SNAPSHOT without `-d` reads the pinned
+                // "it's being held" wording — not the kernel EBUSY
+                // (the engine branch's pass-2 hold gate, same text).
+                let msg = if !defer
+                    && name.contains('@')
+                    && matches!(e, Error::TemporarilyUnavailable)
+                {
+                    format!(
+                        "cannot destroy snapshot {name}: it's being held. Run 'zfs holds -r {name}' to see holders."
+                    )
+                } else {
                     oxidefs_server::engine::error_message("destroy", name, &e)
-                );
+                };
+                eprintln!("{msg}");
                 std::process::exit(1);
             }
             if json {

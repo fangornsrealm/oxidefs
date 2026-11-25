@@ -433,6 +433,50 @@ pub(super) fn load_dataset_props_zap(
     Ok((sb, props))
 }
 
+/// Load a dataset's userref-link ZAP into `tag → hold time (seconds)` (the
+/// C `dsl_dataset_user_get_holds` import: `ds_userrefs_obj` is `tag →`
+/// userref dnode id; the **time** lives in the entry dnode's 128-byte
+/// `dsl_userref_phys_t` bonus — C `dsl_userhold.c` reads it back that way).
+/// A `0` object id is an empty map (C: no userrefs ZAP → no holds).
+pub(super) fn load_dataset_userholds(
+    mut sb: DmuSuperblock,
+    arc: &ArcCache,
+    exec: &DslExecutor,
+    txg: Txg,
+    zapobj: u64,
+) -> OxideResult<(DmuSuperblock, BTreeMap<String, u64>)> {
+    let mut holds = BTreeMap::new();
+    if zapobj == 0 {
+        return Ok((sb, holds));
+    }
+    let io = ZapIo::new(txg, arc, exec);
+    let entries = {
+        let mut zap = Zap::open(sb.clone(), MOS_OBJSET_ID, zapobj, &io)?;
+        let mut cursor = zap.cursor_init(&io)?;
+        let mut entries: Vec<(Vec<u8>, u64)> = Vec::new();
+        while let Some(attr) = cursor.next() {
+            entries.push((attr.name, attr.value));
+        }
+        sb = zap.close();
+        entries
+    };
+    for (tag, userref) in entries {
+        let tag = core::str::from_utf8(&tag).map_err(|_| Error::Corrupt)?;
+        let time = {
+            let mut mos = Objset::open(sb.clone(), arc, MOS_OBJSET_ID, txg, exec)?;
+            let bonus = mos.bonus(userref, arc, txg, exec)?;
+            sb = mos.close();
+            if bonus.len() < 8 {
+                return Err(Error::Corrupt);
+            }
+            let b: [u8; 8] = bonus[..8].try_into().map_err(|_| Error::Corrupt)?;
+            u64::from_le_bytes(b)
+        };
+        holds.insert(tag.to_string(), time);
+    }
+    Ok((sb, holds))
+}
+
 /// Reconstruct a pool from the NEW C-importable dir-tree layout (K2a Step 2):
 /// the root dataset (from the root dir's head), the `$ORIGIN` head + origin
 /// snap (from the root's `prev_snap` chain), and every user dataset (walked
@@ -618,6 +662,24 @@ pub(super) fn open_new_layout(
             }
         }
         let _sb = dir.close(); // read-only pass; the open's `sb` is the caller's
+    }
+
+    // Restore each dataset's user holds (C `dsl_dataset_hold_obj` loading
+    // the `ds_userrefs_obj` ZAP — `tag → userref dnode id`, the hold time
+    // read from the entry dnode's bonus). `0` object id → no holds.
+    for ds in datasets.values_mut() {
+        let zapobj = ds.ds.ds_userrefs_obj;
+        if zapobj == 0 {
+            continue;
+        }
+        let dsobj = ds.dsobj;
+        let (loaded_sb, holds) =
+            load_dataset_userholds(sb, arc, exec, txg, zapobj).map_err(|e| {
+                crate::p07ab!("P07AB_OINL load userholds (dsobj={dsobj}) failed: {e:?}");
+                e
+            })?;
+        sb = loaded_sb;
+        ds.userholds = holds;
     }
 
     Ok((datasets, root_ds))

@@ -78,18 +78,40 @@ impl DslPool {
             return Err(Error::TemporarilyUnavailable);
         }
         if recursive {
-            // The snapshots first (direct children of the head — destroyed
-            // before the head itself), then the dataset children.
-            for tag in snap_tags {
-                self.destroy_one_snap(dsobj, &tag, txg, false)?;
-            }
             // Deepest first: in lexicographic order a dataset's
             // descendants always sort after it, so reverse = deepest first.
-            let mut children = children;
-            children.sort();
-            children.reverse();
-            for child in children {
-                self.destroy_full(&child, txg)?;
+            // The `children` filter above also matched SNAPSHOT names
+            // (`head/b@tag` starts with `head/`) — snapshots are not child-map
+            // entries, so they must go through the snapshot path (C
+            // `zfs destroy -r`: each head's snapshots are destroyed with
+            // that head), not `destroy_full` (whose commit point removes the
+            // name from the parent child map — a snapshot name is not there,
+            // so the `zap_remove` reads ENOENT and the destroy fails).
+            let mut heads: Vec<String> = children
+                .into_iter()
+                .filter(|name| !name.contains('@'))
+                .collect();
+            heads.sort();
+            heads.reverse();
+            // The head's own snapshots first (destroyed before the head
+            // itself), then each child head's (deepest first).
+            for tag in snap_tags {
+                self.destroy_one_snap(dsobj, &tag, txg, defer)?;
+            }
+            for head in &heads {
+                let (child_dsobj, child_snap_tags) = self
+                    .datasets
+                    .values()
+                    .find(|d| d.name == *head)
+                    .map(|h| {
+                        let tags: Vec<String> = h.snapnames.keys().cloned().collect();
+                        (h.dsobj, tags)
+                    })
+                    .ok_or(Error::DatasetNotFound)?;
+                for tag in child_snap_tags {
+                    self.destroy_one_snap(child_dsobj, &tag, txg, defer)?;
+                }
+                self.destroy_full(head, txg)?;
             }
         }
         self.free_dataset(&full_name, dsobj, txg)

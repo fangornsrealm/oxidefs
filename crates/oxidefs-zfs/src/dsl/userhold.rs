@@ -121,7 +121,8 @@ pub fn user_hold(
             pool.dataset_mut(dsobj)
                 .expect("checked")
                 .userholds
-                .insert(tag, time);
+                .insert(tag.clone(), time);
+            pool.user_hold_zap(dsobj, &tag, time, txg)?;
             pool.write_dataset(dsobj, txg)
         },
         tag.to_string(),
@@ -151,6 +152,7 @@ pub fn user_release(pool: &mut DslPool, dsobj: u64, tag: &str, txg: Txg) -> Oxid
                 .userholds
                 .remove(&tag)
                 .expect("checked");
+            pool.user_release_zap(dsobj, &tag, txg)?;
             pool.write_dataset(dsobj, txg)
         },
         tag.to_string(),
@@ -195,6 +197,7 @@ pub fn user_hold_many(
             .expect("checked")
             .userholds
             .insert(tag.to_string(), time);
+        pool.user_hold_zap(dsobj, tag, time, txg)?;
         pool.write_dataset(dsobj, txg)?;
     }
     Ok(())
@@ -247,6 +250,7 @@ pub fn user_release_many(
                 .expect("from dataset_by_name")
                 .userholds
                 .remove(tag);
+            pool.user_release_zap(dsobj, tag, txg)?;
             pool.write_dataset(dsobj, txg)?;
         }
         return Ok(());
@@ -302,6 +306,7 @@ pub fn user_hold_onexit_cleanup(pool: &mut DslPool, tag: &str, txg: Txg) -> Oxid
             .expect("from datasets()")
             .userholds
             .remove(tag);
+        pool.user_release_zap(dsobj, tag, txg)?;
         pool.write_dataset(dsobj, txg)?;
     }
     Ok(())

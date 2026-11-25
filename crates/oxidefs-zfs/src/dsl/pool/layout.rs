@@ -43,6 +43,10 @@ pub(super) const DATA_ROOT_LV: u64 = MAX_NLEVELS as u64;
 /// `volblocksize`, 8 bytes each — the MVP's raw bonus, FINDINGS D2).
 pub(super) const ZVOL_BONUS_LEN: usize = 16;
 
+/// The userref entry object's bonus length (C `sizeof(dsl_userref_phys_t)`
+/// = 128, `dsl_userhold.c`): `dr_time` (seconds since epoch) at offset 0.
+pub(super) const DSL_USERREF_PHYS_SIZE: usize = 128;
+
 /// The pool config object's data block size (C `SPA_CONFIG_BLOCKSIZE`,
 /// `include/sys/spa.h` = 1 << 14): the config is written as full 16 KiB blocks.
 pub(super) const SPA_CONFIG_BLOCKSIZE: u64 = 1 << 14;
@@ -94,10 +98,21 @@ pub(super) enum DslLayout {
 /// The volume data object's bonus bytes: `{volsize, volblocksize}`, LE
 /// (FINDINGS D2 — the C-parity payload without the `sa_handle_phys_t`
 /// prefix this engine has no `sa` layout for).
+#[must_use]
 pub(super) fn zvol_bonus(volsize: u64, volblocksize: u64) -> [u8; ZVOL_BONUS_LEN] {
     let mut b = [0u8; ZVOL_BONUS_LEN];
     b[0..8].copy_from_slice(&volsize.to_le_bytes());
     b[8..16].copy_from_slice(&volblocksize.to_le_bytes());
+    b
+}
+
+/// The userref entry object's bonus bytes (C `dsl_userref_phys_t`,
+/// `dsl_userhold.c` — a 128-byte record whose only field is `dr_time`):
+/// `dr_time` (seconds since epoch) LE in the first 8 bytes, the rest pad.
+#[must_use]
+pub(super) fn dsl_userref_bonus(time: u64) -> [u8; DSL_USERREF_PHYS_SIZE] {
+    let mut b = [0u8; DSL_USERREF_PHYS_SIZE];
+    b[0..8].copy_from_slice(&time.to_le_bytes());
     b
 }
 
@@ -222,6 +237,7 @@ pub(super) fn dsl_dataset_bonus(
     fsid: u64,
     guid: u64,
     flags: u64,
+    bp: BlkPtrRaw,
 ) -> [u8; DSL_DATASET_PHYS_SIZE] {
     DslDatasetPhys {
         ds_dir_obj: dir,
@@ -237,6 +253,7 @@ pub(super) fn dsl_dataset_bonus(
         ds_fsid_guid: fsid,
         ds_guid: guid,
         ds_flags: flags,
+        ds_bp: bp,
         ..DslDatasetPhys::zeroed()
     }
     .to_bytes()

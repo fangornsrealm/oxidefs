@@ -286,6 +286,7 @@ impl DslPool {
                     fsid,
                     guid,
                     DS_FLAG_UNIQUE_ACCURATE,
+                    BlkPtrRaw::ZERO, // ds_bp — a fresh head allocates its own (HOLE until sync)
                 ),
                 txg,
                 &self.exec,
@@ -672,6 +673,7 @@ impl DslPool {
                     fsid,
                     guid,
                     DS_FLAG_UNIQUE_ACCURATE,
+                    BlkPtrRaw::ZERO, // ds_bp — a fresh head allocates its own (HOLE until sync)
                 ),
                 txg,
                 &self.exec,

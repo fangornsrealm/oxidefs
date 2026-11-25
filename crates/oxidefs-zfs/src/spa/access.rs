@@ -280,6 +280,172 @@ impl Spa {
         )
     }
 
+    /// Promote a clone to the head (C `zfs promote` →
+    /// `dsl_dataset_promote`): the clone becomes the head, the origin head
+    /// becomes a clone of the (renamed) snapshot. Record-level — the SPA
+    /// backend has no per-dataset vdev to claim (see [`Self::clone`]).
+    /// At the current txg, from the composition root's time source.
+    pub fn promote(&mut self, name: &str, time: &dyn TimeSource) -> OxideResult<()> {
+        if self.state != SpaState::Open {
+            return Err(Error::NotPermitted);
+        }
+        self.dsl.set_now(time.wallclock_ns() / NANOS_PER_SEC);
+        self.dsl
+            .promote_dataset(name, Txg::from_u64(self.txg.lock().ensure_open_txg()))
+    }
+
+    /// Take a user hold on the snapshot `name` (C `zfs hold` →
+    /// `dsl_dataset_user_hold`) at the current txg. The composition root's
+    /// time source is the wall-clock hold moment (C's `gethrestime_sec()`).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotPermitted`] — the pool is not open;
+    /// - as in [`crate::dsl::user_hold`].
+    pub fn user_hold(&mut self, name: &str, tag: &str, time: &dyn TimeSource) -> OxideResult<()> {
+        if self.state != SpaState::Open {
+            return Err(Error::NotPermitted);
+        }
+        let secs = time.wallclock_ns() / NANOS_PER_SEC;
+        self.dsl.set_now(secs);
+        let dsobj = self.resolve_dsobj(name)?;
+        crate::dsl::user_hold(
+            &mut self.dsl,
+            dsobj,
+            tag,
+            secs,
+            Txg::from_u64(self.txg.lock().ensure_open_txg()),
+        )
+    }
+
+    /// Release a user hold from the snapshot `name` (C `zfs release` →
+    /// `dsl_dataset_user_release`) at the current txg.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotPermitted`] — the pool is not open;
+    /// - as in [`crate::dsl::user_release`].
+    pub fn user_release(
+        &mut self,
+        name: &str,
+        tag: &str,
+        time: &dyn TimeSource,
+    ) -> OxideResult<()> {
+        if self.state != SpaState::Open {
+            return Err(Error::NotPermitted);
+        }
+        self.dsl.set_now(time.wallclock_ns() / NANOS_PER_SEC);
+        let dsobj = self.resolve_dsobj(name)?;
+        crate::dsl::user_release(
+            &mut self.dsl,
+            dsobj,
+            tag,
+            Txg::from_u64(self.txg.lock().ensure_open_txg()),
+        )
+    }
+
+    /// `zfs hold -r <tag> <head>@<snap>` (C `zfs_hold` over the head's
+    /// filesystem tree): hold `tag` on the head snapshot and every
+    /// descendant `child@snap` that exists — all-or-nothing (C
+    /// `dsl_dataset_user_hold`'s check phase). A zero-entry collection is
+    /// [`Error::DatasetNotFound`] (C `zfs_hold`'s ENOENT).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotPermitted`] — the pool is not open;
+    /// - as in [`crate::dsl::user_hold_many`].
+    pub fn user_hold_recursive(
+        &mut self,
+        snap_name: &str,
+        tag: &str,
+        time: &dyn TimeSource,
+    ) -> OxideResult<()> {
+        if self.state != SpaState::Open {
+            return Err(Error::NotPermitted);
+        }
+        let secs = time.wallclock_ns() / NANOS_PER_SEC;
+        self.dsl.set_now(secs);
+        let dsobjs = self.recursive_snap_dsobjs(snap_name)?;
+        if dsobjs.is_empty() {
+            return Err(Error::DatasetNotFound);
+        }
+        crate::dsl::user_hold_many(
+            &mut self.dsl,
+            &dsobjs,
+            tag,
+            secs,
+            Txg::from_u64(self.txg.lock().ensure_open_txg()),
+        )
+    }
+
+    /// `zfs release -r <tag> <head>@<snap>` (C `zfs_release` over the head's
+    /// filesystem tree): release `tag` from the head snapshot and every
+    /// descendant snapshot that is held; an empty release set reports the
+    /// last node's error (C `ha.error`).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotPermitted`] — the pool is not open;
+    /// - as in [`crate::dsl::user_release_many`].
+    pub fn user_release_recursive(
+        &mut self,
+        snap_name: &str,
+        tag: &str,
+        time: &dyn TimeSource,
+    ) -> OxideResult<()> {
+        if self.state != SpaState::Open {
+            return Err(Error::NotPermitted);
+        }
+        self.dsl.set_now(time.wallclock_ns() / NANOS_PER_SEC);
+        let (head, snap) = snap_name.rsplit_once('@').ok_or(Error::InvalidArgument)?;
+        let full_head = self.dsl.resolve_name(head)?;
+        crate::dsl::user_release_many(
+            &mut self.dsl,
+            &full_head,
+            snap,
+            tag,
+            Txg::from_u64(self.txg.lock().ensure_open_txg()),
+        )
+    }
+
+    /// Resolve a caller name (`pool/...` or relative) to its dataset object
+    /// id (C `zfs_open`'s dataset lookup).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidArgument`] — a malformed name;
+    /// - [`Error::DatasetNotFound`] — no such dataset.
+    fn resolve_dsobj(&self, name: &str) -> OxideResult<u64> {
+        let full = self.dsl.resolve_name(name)?;
+        self.dsl
+            .dataset_by_name(&full)
+            .map(|d| d.dsobj)
+            .ok_or(Error::DatasetNotFound)
+    }
+
+    /// The dsobjs of every node in `snap_name`'s head tree carrying the
+    /// snapshot (C `zfs_iter_filesystems_v2` over the truncated head): head
+    /// first, then the descendants in name order; a node without the
+    /// snapshot is skipped (C adds each "if it exists").
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidArgument`] — `snap_name` has no `head@snap` form;
+    /// - [`Error::DatasetNotFound`] — the head dataset is missing.
+    fn recursive_snap_dsobjs(&self, snap_name: &str) -> OxideResult<Vec<u64>> {
+        let (head, snap) = snap_name.rsplit_once('@').ok_or(Error::InvalidArgument)?;
+        let full_head = self.dsl.resolve_name(head)?;
+        let heads = self.dsl.descendants_of(&full_head)?;
+        let mut dsobjs = Vec::new();
+        for fs in &heads {
+            let snap_full = format!("{fs}@{snap}");
+            if let Some(ds) = self.dsl.dataset_by_name(&snap_full) {
+                dsobjs.push(ds.dsobj);
+            }
+        }
+        Ok(dsobjs)
+    }
+
     /// Enable one pool feature (C `zpool set feature@<name>=enabled` →
     /// `spa_feature_enable` → `feature_enable_sync`): enable it (and its
     /// dependencies) at the current txg, then commit.

@@ -5,7 +5,7 @@
 //! (renamed) snapshot.  C `zfs promote` is silent on success.
 
 use anyhow::Result;
-use oxidefs_core::{Error, Txg};
+use oxidefs_core::Error;
 
 use crate::common::{engine_mode, validate_dataset_name};
 
@@ -22,14 +22,18 @@ pub fn run(clone: &str) -> Result<()> {
     }
     let root = oxidefs_server::engine::default_root();
     let pool_name = clone.split('/').next().unwrap_or(clone);
-    let mut pool = match oxidefs_server::engine::Pool::open(&root, pool_name, Txg::MINIMUM) {
+    // SPA-registered pools (C-compatible, `opool create`) and separate-vdev
+    // engine pools both own the dataset layer — `AnyPool` consults the SPA
+    // registry first.
+    let mut pool = match oxidefs_server::engine::AnyPool::open(&root, pool_name) {
         Ok(p) => p,
         Err(_) => {
             eprintln!("cannot open '{clone}': dataset does not exist");
             std::process::exit(1);
         }
     };
-    if let Err(e) = pool.promote(clone, Txg::MINIMUM) {
+    let rt = &oxidefs_server::spa_engine::RealTime;
+    if let Err(e) = pool.promote(clone, rt) {
         let msg = match e {
             Error::NotSupported => format!("cannot promote '{clone}': not a cloned filesystem"),
             // C `zfs_promote`'s EEXIST aux (libzfs_dataset.c): the clone

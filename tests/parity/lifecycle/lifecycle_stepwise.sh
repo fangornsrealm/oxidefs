@@ -245,6 +245,10 @@ lc_step_note() { # <op>
             printf 'NOTE intentional corruption (both cells, per-cell urandom damage): the corrupted scrub block(s) differ by CONSTRUCTION — not a divergence. The scrub_rebuild step is where both pools must converge back to the shared payload bytes\n' ;;
         create_files|rename_file|rename_dir|remove_file|remove_dir|snapshot_s1|clone|snapshot_s2|destroy_clone|destroy_snapshot_s2)
             printf 'NOTE wall-clock: every touched file dnode SA carries atime/mtime/ctime from real time — a HANDFUL of differing words (time fields + the block checksum) on dnode blocks is EXPECTED; words beyond those (txg, size, content, placement) are a divergence\n' ;;
+        hold_release|recursive_snapshot|defer_destroy|promote|send_recv_full|send_recv_incremental|send_recv_raw|send_recv_resume|send_recv_force)
+            printf 'NOTE K5/K6 shared op: the op creates + destroys its own scratch datasets on $POOL — every dnode/SA touch carries real-time atime/mtime/ctime, so a HANDFUL of differing words (time fields + block checksums) on dnode/metaslab blocks is EXPECTED by CONSTRUCTION; the scratch is gone before `fingerprint`, so the surviving tree (data + data@snap1) is what must match — words beyond the time/checksum fields (txg, size, content, placement) are a divergence\n' ;;
+        scrub_after_attach)
+            printf 'NOTE clean scrub: the freshly attached mirror has NO corruption — both pools must settle the attach and report a clean scan (zfs: "repaired 0B"; oxide: 1 ONLINE mirror); the attach+resilver write paths are the divergence candidates here, so any DATA-DIFF is a real divergence\n' ;;
     esac
 }
 

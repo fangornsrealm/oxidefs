@@ -8,7 +8,7 @@
 //! release is a plain not-held tag, `no such tag on this dataset`.
 
 use anyhow::Result;
-use oxidefs_core::{Error, Txg};
+use oxidefs_core::Error;
 
 use crate::common::{engine_mode, validate_dataset_name};
 
@@ -28,9 +28,11 @@ pub fn run(tag: &str, dataset: &str, recursive: bool) -> Result<()> {
     }
     let root = oxidefs_server::engine::default_root();
     // The pool is the HEAD's first component (C `zfs_open(parent)` — the
-    // `@tag` suffix is stripped before the open).
+    // `@tag` suffix is stripped before the open). SPA-registered pools and
+    // separate-vdev engine pools both own the dataset layer — `AnyPool`
+    // consults the SPA registry first.
     let pool_name = head.split('/').next().unwrap_or(head);
-    let mut pool = match oxidefs_server::engine::Pool::open(&root, pool_name, Txg::MINIMUM) {
+    let mut pool = match oxidefs_server::engine::AnyPool::open(&root, pool_name) {
         Ok(pool) => pool,
         Err(_) => {
             // C `zfs_open(parent)` failure (probed, zfs 2.4.4): the head —
@@ -39,10 +41,11 @@ pub fn run(tag: &str, dataset: &str, recursive: bool) -> Result<()> {
             std::process::exit(1);
         }
     };
+    let rt = &oxidefs_server::spa_engine::RealTime;
     let result = if recursive {
-        pool.release_recursive(dataset, tag, Txg::MINIMUM)
+        pool.release_recursive(dataset, tag, rt)
     } else {
-        pool.release(dataset, tag, Txg::MINIMUM)
+        pool.release(dataset, tag, rt)
     };
     if let Err(e) = result {
         let msg = if recursive {
@@ -64,7 +67,7 @@ pub fn run(tag: &str, dataset: &str, recursive: bool) -> Result<()> {
 /// exists but does not carry the tag reads `cannot release hold from
 /// snapshot '<name>': no such tag on this dataset` (C ESRCH →
 /// `EZFS_REFTAG_RELE`).
-fn release_error(pool: &oxidefs_server::engine::Pool, dataset: &str, e: &Error) -> String {
+fn release_error(pool: &oxidefs_server::engine::AnyPool, dataset: &str, e: &Error) -> String {
     match e {
         Error::NotFound => {
             format!("cannot release hold from snapshot '{dataset}': no such tag on this dataset")
@@ -90,7 +93,11 @@ fn release_error(pool: &oxidefs_server::engine::Pool, dataset: &str, e: &Error) 
 /// missing (C ENOENT) → `dataset does not exist`; a missing head reads
 /// `cannot open '<head>': dataset does not exist` (the `@snap` suffix is not
 /// in the reported name).
-fn release_recursive_error(pool: &oxidefs_server::engine::Pool, dataset: &str, e: &Error) -> String {
+fn release_recursive_error(
+    pool: &oxidefs_server::engine::AnyPool,
+    dataset: &str,
+    e: &Error,
+) -> String {
     match e {
         Error::NotFound => {
             format!("cannot release hold from snapshot '{dataset}': no such tag on this dataset")

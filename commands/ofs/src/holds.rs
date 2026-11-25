@@ -9,7 +9,7 @@
 //! (C `zfs_for_each` over a present head succeeds → rc 0).
 
 use anyhow::Result;
-use oxidefs_core::{Error, Txg};
+use oxidefs_core::Error;
 
 use crate::common::engine_mode;
 
@@ -31,8 +31,11 @@ pub fn run(snap: &str, recursive: bool, scripted: bool, parsable: bool) -> Resul
     }
     let head = snap.split_once('@').map(|(h, _)| h).unwrap();
     let root = oxidefs_server::engine::default_root();
+    // SPA-registered pools (C-compatible, `opool create`) and separate-vdev
+    // engine pools both own the dataset layer — `AnyPool` consults the SPA
+    // registry first.
     let pool_name = head.split('/').next().unwrap_or(head);
-    let pool = match oxidefs_server::engine::Pool::open(&root, pool_name, Txg::MINIMUM) {
+    let pool = match oxidefs_server::engine::AnyPool::open(&root, pool_name) {
         Ok(p) => p,
         Err(_) => {
             // The pool (hence the head) is missing — C `zfs_for_each` →
@@ -70,7 +73,10 @@ pub fn run(snap: &str, recursive: bool, scripted: bool, parsable: bool) -> Resul
                 let name = if recursive { head } else { snap };
                 eprintln!("cannot open '{name}': dataset does not exist");
             } else {
-                eprintln!("{}", oxidefs_server::engine::error_message("holds", snap, &e));
+                eprintln!(
+                    "{}",
+                    oxidefs_server::engine::error_message("holds", snap, &e)
+                );
             }
             print!(
                 "{}",

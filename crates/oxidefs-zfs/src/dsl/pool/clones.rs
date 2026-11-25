@@ -495,6 +495,14 @@ impl DslPool {
             .dataset(snap_dsobj)
             .map(|s| s.ds.ds_creation_txg)
             .unwrap_or(0);
+        // C-parity (dsl_dataset.c:1226): the clone copies the origin's `ds_bp`
+        // (which itself copied the head's), so the clone's origin snapshot,
+        // and the origin head all share ONE data-objset root — the destroy's
+        // last-reference gate and the re-pack's sibling re-wire both rely on it.
+        let origin_bp = self
+            .dataset(snap_dsobj)
+            .map(|s| s.ds.ds_bp)
+            .unwrap_or(BlkPtrRaw::ZERO);
         let guid = self.next_guid();
         // C `dsl_dataset.c:1202-1204`: the clone's `ds_fsid_guid` / `ds_guid`
         // are independent (O4 D3) — same derivation as a head's.
@@ -593,6 +601,7 @@ impl DslPool {
                     fsid,
                     guid,
                     DS_FLAG_UNIQUE_ACCURATE,
+                    origin_bp, // ds_bp — the origin's (C-parity, dsl_dataset.c:1226)
                 ),
                 txg,
                 &self.exec,
@@ -630,6 +639,7 @@ impl DslPool {
             ds_fsid_guid: fsid, // O4 D3
             ds_guid: guid,
             ds_flags: DS_FLAG_UNIQUE_ACCURATE,
+            ds_bp: origin_bp, // C-parity: the clone shares the origin's data objset
             ..DslDatasetPhys::zeroed()
         };
         clone.dd = DslDirPhys {
@@ -857,28 +867,105 @@ impl DslPool {
             let head = self.datasets.get_mut(&origin_head_dsobj).expect("the head");
             let _ = head.snapnames.remove(&tag);
             head.ds.ds_num_children = head.ds.ds_num_children.saturating_sub(1);
-            if head.ds.ds_next_snap_obj == origin_snap_dsobj {
+            if self.layout != DslLayout::New && head.ds.ds_next_snap_obj == origin_snap_dsobj {
+                // The OLD layout (OX newest-first): the head's `next` is its
+                // newest snapshot — clear it when the snapshot moves.
                 head.ds.ds_next_snap_obj = snap_next;
             }
+        }
+        {
             let clone = self.datasets.get_mut(&clone_dsobj).expect("the clone");
             clone.snapnames.insert(tag.clone(), origin_snap_dsobj);
             clone.ds.ds_num_children = clone.ds.ds_num_children.saturating_add(1);
-            clone.ds.ds_next_snap_obj = origin_snap_dsobj;
+            if self.layout != DslLayout::New {
+                // The OLD layout (OX newest-first): the clone is the new
+                // head — its `next` becomes the moved snapshot.
+                clone.ds.ds_next_snap_obj = origin_snap_dsobj;
+            } else {
+                // The NEW C chain (C `dsl_dataset_promote_sync`): the clone
+                // is the new head — its `ds_prev_snap_obj` is the snapshot
+                // (already set at clone creation, C `dsl_dataset_clone`
+                // `ds_prev_snap_obj = snap`; reaffirm it) and its
+                // `ds_next_snap_obj` stays 0 (a C head is the chain tail).
+                clone.ds.ds_prev_snap_obj = origin_snap_dsobj;
+            }
         }
-        // (3) Rename the snapshot + repoint its containing dir (the clone).
-        let clone_dir = self
+        if self.layout == DslLayout::New {
+            // The NEW C chain: the snapshot's `ds_next_snap_obj` points at
+            // its head — repoint it from the origin head to the promoted
+            // clone. The origin head keeps `prev = snap`: the same value
+            // now reads as its clone-origin link (a C clone's
+            // `ds_prev_snap_obj` IS the origin snapshot — the
+            // `ds_prev_snap_txg` birth gate and the [`Self::objset_owner`]
+            // walk both rely on it). Leaving the snapshot's `next` on the
+            // origin head makes `objset_owner` loop (snap → head → origin →
+            // snap) and the snapshot destroy's unchain writes the
+            // already-freed origin head (`DatasetNotFound`).
+            let snap = self
+                .datasets
+                .get_mut(&origin_snap_dsobj)
+                .expect("the snapshot");
+            snap.ds.ds_next_snap_obj = clone_dsobj;
+        }
+        // (3) Rename the snapshot + repoint its containing dir (the clone),
+        //     and swap the clone bookkeeping onto the old head.
+        let (clone_dir, clone_dd) = self
             .dataset(clone_dsobj)
-            .map(|c| c.ds.ds_dir_obj)
-            .unwrap_or(0);
-        {
+            .map(|c| (c.ds.ds_dir_obj, c.dd))
+            .unwrap_or((0, DslDirPhys::zeroed()));
+        if self.layout == DslLayout::New {
+            // The clone bookkeeping swap (count-neutral — one clone out, the
+            // old head in; the promote contract: the origin's clone count
+            // stays one, "now the old head"). The [`Self::snap_clone_count`]
+            // gate reads the origin snap's `ds_next_clones_obj` ZAP, so its
+            // membership must follow the role swap: keeping the promoted
+            // clone's entry would pin the renamed snapshot as "has clones"
+            // forever (its new ref-holder, the old head, releases a key the
+            // gate would not find there). The `dd_clones` ZAP is kept in
+            // sync, as the create side does.
+            let (next_clones, clones_zap) = self
+                .dataset(origin_snap_dsobj)
+                .map(|s| (s.ds.ds_next_clones_obj, s.dd.dd_clones))
+                .unwrap_or((0, 0));
+            for zobj in [next_clones, clones_zap] {
+                if zobj == 0 {
+                    continue;
+                }
+                self.with_zap(txg, zobj, |zap, io| {
+                    match zap.remove(&zap_map_key(clone_dsobj), io) {
+                        Ok(()) => Ok(()),
+                        // ENOENT-tolerant, as [`Self::destroy_clone_bookkeeping`].
+                        Err(Error::NotFound) => Ok(()),
+                        Err(e) => Err(e),
+                    }
+                })?;
+                self.with_zap(txg, zobj, |zap, io| {
+                    zap.update(&zap_map_key(origin_head_dsobj), origin_head_dsobj, io)
+                })?;
+            }
+            // The dir move (G7, shared-dir clobbering): the snapshot's `dd`
+            // must become the clone's dir phys — every sharer of a dir holds
+            // a byte-identical `dd` ([`Self::write_dataset`] writes it to
+            // the shared `ds_dir_obj` from whichever record persists last),
+            // and the reopen derives the head from the dir's
+            // `dd_head_dataset_obj`. Carrying the old head's dir phys into
+            // the clone's dir would clobber that dir's head pointer (the
+            // clone would be unresolvable on reopen); leaving the snapshot
+            // in the old head's dir would let its stale `dd` clobber the
+            // head's new `dd_origin_obj` (the origin would resolve to `-`).
             let snap = self
                 .datasets
                 .get_mut(&origin_snap_dsobj)
                 .expect("the snapshot");
             snap.name = new_snap_name.clone();
-            if self.layout == DslLayout::New {
-                snap.dd.dd_parent_obj = clone_dir;
-            }
+            snap.ds.ds_dir_obj = clone_dir;
+            snap.dd = clone_dd;
+        } else {
+            let snap = self
+                .datasets
+                .get_mut(&origin_snap_dsobj)
+                .expect("the snapshot");
+            snap.name = new_snap_name.clone();
         }
 
         // (4) Move the snap-name entry (C `dsl_dataset_promote_sync`:

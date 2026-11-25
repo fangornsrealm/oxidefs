@@ -683,6 +683,7 @@ impl DslPool {
                 root_fsid,
                 root_guid,
                 DS_FLAG_UNIQUE_ACCURATE,
+                BlkPtrRaw::ZERO, // ds_bp — the root ds is HOLE until sync
             ),
             txg,
             &exec,
@@ -714,6 +715,7 @@ impl DslPool {
                 head_fsid,
                 head_guid,
                 DS_FLAG_UNIQUE_ACCURATE,
+                BlkPtrRaw::ZERO, // ds_bp — the $ORIGIN head stays HOLE (O1 exemption)
             ),
             txg,
             &exec,
@@ -737,6 +739,7 @@ impl DslPool {
                 snap_fsid,
                 snap_guid,
                 DS_FLAG_UNIQUE_ACCURATE,
+                BlkPtrRaw::ZERO, // ds_bp — the $ORIGIN snap stays HOLE (O1 exemption)
             ),
             txg,
             &exec,

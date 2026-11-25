@@ -389,6 +389,166 @@ impl AnyPool {
         }
     }
 
+    /// `zfs promote <clone>` (C `zfs_promote`): the clone becomes the head,
+    /// the origin head becomes a clone of the (renamed) snapshot. The engine
+    /// backend also claims the clone's shared data blocks (K5 I3); the SPA
+    /// backend is record-level (no per-dataset vdev — see
+    /// [`Spa::promote`]).
+    ///
+    /// # Errors
+    ///
+    /// As in [`Pool::promote`] / [`Spa::promote`].
+    pub fn promote(
+        &mut self,
+        name: &str,
+        time: &dyn oxidefs_kernel::time::TimeSource,
+    ) -> OxideResult<()> {
+        match self {
+            Self::Engine(pool) => pool.promote(name, Txg::MINIMUM),
+            Self::Spa(pool) => {
+                pool.spa.promote(name, time)?;
+                pool.sync()
+            }
+        }
+    }
+
+    /// `zfs hold <tag> <snap>` (C `zfs_hold`) — both backends share the
+    /// dataset layer; the SPA side commits (the K4 re-pack + labels) like
+    /// its other mutations.
+    ///
+    /// # Errors
+    ///
+    /// As in [`Pool::hold`] / [`Spa::user_hold`].
+    pub fn hold(
+        &mut self,
+        name: &str,
+        tag: &str,
+        time: &dyn oxidefs_kernel::time::TimeSource,
+    ) -> OxideResult<()> {
+        match self {
+            Self::Engine(pool) => pool.hold(name, tag, Txg::MINIMUM),
+            Self::Spa(pool) => {
+                pool.spa.user_hold(name, tag, time)?;
+                pool.sync()
+            }
+        }
+    }
+
+    /// `zfs release <tag> <snap>` (C `zfs_release`).
+    ///
+    /// # Errors
+    ///
+    /// As in [`Pool::release`] / [`Spa::user_release`].
+    pub fn release(
+        &mut self,
+        name: &str,
+        tag: &str,
+        time: &dyn oxidefs_kernel::time::TimeSource,
+    ) -> OxideResult<()> {
+        match self {
+            Self::Engine(pool) => pool.release(name, tag, Txg::MINIMUM),
+            Self::Spa(pool) => {
+                pool.spa.user_release(name, tag, time)?;
+                pool.sync()
+            }
+        }
+    }
+
+    /// `zfs hold -r <tag> <head>@<snap>` (C `zfs_hold` over the head's
+    /// tree) — all-or-nothing, see [`Spa::user_hold_recursive`].
+    ///
+    /// # Errors
+    ///
+    /// As in [`Pool::hold_recursive`] / [`Spa::user_hold_recursive`].
+    pub fn hold_recursive(
+        &mut self,
+        snap_name: &str,
+        tag: &str,
+        time: &dyn oxidefs_kernel::time::TimeSource,
+    ) -> OxideResult<()> {
+        match self {
+            Self::Engine(pool) => pool.hold_recursive(snap_name, tag, Txg::MINIMUM),
+            Self::Spa(pool) => {
+                pool.spa.user_hold_recursive(snap_name, tag, time)?;
+                pool.sync()
+            }
+        }
+    }
+
+    /// `zfs release -r <tag> <head>@<snap>` (C `zfs_release` over the
+    /// head's tree).
+    ///
+    /// # Errors
+    ///
+    /// As in [`Pool::release_recursive`] / [`Spa::user_release_recursive`].
+    pub fn release_recursive(
+        &mut self,
+        snap_name: &str,
+        tag: &str,
+        time: &dyn oxidefs_kernel::time::TimeSource,
+    ) -> OxideResult<()> {
+        match self {
+            Self::Engine(pool) => pool.release_recursive(snap_name, tag, Txg::MINIMUM),
+            Self::Spa(pool) => {
+                pool.spa.user_release_recursive(snap_name, tag, time)?;
+                pool.sync()
+            }
+        }
+    }
+
+    /// `zfs holds <snap>` / `zfs holds -r <snap>` (C `zfs_for_each` over the
+    /// truncated head): the held rows, head first (C `print_holds` order).
+    ///
+    /// # Errors
+    ///
+    /// As in [`Pool::holds_on`].
+    pub fn holds_on(
+        &self,
+        snap_name: &str,
+        recursive: bool,
+    ) -> OxideResult<Vec<(String, Vec<DslUserHold>)>> {
+        let (head, snap) = snap_name.split_once('@').ok_or(Error::InvalidArgument)?;
+        let dsl = self.dsl();
+        let full_head = dsl.resolve_name(head)?;
+        if !recursive {
+            let full = format!("{full_head}@{snap}");
+            let ds = dsl.dataset_by_name(&full).ok_or(Error::DatasetNotFound)?;
+            let holds = user_get_holds(dsl, ds.dsobj)?;
+            return Ok(vec![(full, holds)]);
+        }
+        // Recursive: `descendants_of` is the head-existence check (C
+        // `zfs_for_each` opens the truncated head); a present head with no
+        // `@snap` node is `Ok([])` (C rc 0, `no datasets available`).
+        let fs_list = dsl.descendants_of(&full_head)?;
+        let mut rows = Vec::new();
+        for fs in fs_list {
+            let full = format!("{fs}@{snap}");
+            if let Some(ds) = dsl.dataset_by_name(&full) {
+                let holds = user_get_holds(dsl, ds.dsobj)?;
+                rows.push((full, holds));
+            }
+        }
+        Ok(rows)
+    }
+
+    /// The first snapshot (head first) of the recursive collection already
+    /// holding `tag`, if any (C `zfs_hold_nvl`'s EEXIST names *that*
+    /// snapshot — see [`Pool::first_held_recursive`]).
+    #[must_use]
+    pub fn first_held_recursive(&self, snap_name: &str, tag: &str) -> Option<String> {
+        let (head, snap) = snap_name.rsplit_once('@')?;
+        let dsl = self.dsl();
+        let full_head = dsl.resolve_name(head).ok()?;
+        let fs_list = dsl.descendants_of(&full_head).ok()?;
+        fs_list
+            .into_iter()
+            .map(|fs| format!("{fs}@{snap}"))
+            .find(|name| {
+                dsl.dataset_by_name(name)
+                    .is_some_and(|ds| ds.userholds.contains_key(tag))
+            })
+    }
+
     /// Commit a mutation on the SPA backend (K4): the txg sync re-packs the
     /// C-visible MOS and rewrites the labels — the same commit `ofs create`
     /// / `ofs destroy` run after a SPA mutation (without it a C import reads

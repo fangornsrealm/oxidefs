@@ -73,17 +73,27 @@ const OP_STEPS: &[&str] = &[
     "create_dirs",
     "create_files",
     "create_pool",
+    "defer_destroy",
     "destroy_clone",
     "destroy_snapshot_s2",
     "export_pool",
     "fingerprint",
+    "hold_release",
     "import_pool",
     "mount",
+    "promote",
+    "recursive_snapshot",
     "remove_dir",
     "remove_file",
     "rename_dir",
     "rename_file",
+    "scrub_after_attach",
     "scrub_rebuild",
+    "send_recv_force",
+    "send_recv_full",
+    "send_recv_incremental",
+    "send_recv_raw",
+    "send_recv_resume",
     "snapshot_s1",
     "snapshot_s2",
     "umount",
@@ -146,6 +156,26 @@ fn ok(out: &Output, what: &str) {
         "{what}: rc={:?}, stderr: {}",
         out.status.code(),
         String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// The op was expected to be REFUSED (non-zero rc).
+fn expect_fail(out: &Output, what: &str) {
+    assert_ne!(
+        out.status.code(),
+        Some(0),
+        "{what} should be refused: stdout: {} stderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// The op's stderr must contain the pinned C-parity text.
+fn expect_err_contains(out: &Output, needle: &str, what: &str) {
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains(needle),
+        "{what}: stderr does not contain [{needle}]:\n{err}"
     );
 }
 
@@ -222,8 +252,9 @@ fn region_hex(file: &Path, off: u64, len: usize) -> String {
 
 // ── the fixture (identical to the shell suite's data-plane fixture) ─────
 
-/// The first 17 registry ops, shared by every vdev type (the per-type
-/// tail — attach vs corrupt/import/scrub/add — runs afterwards).
+/// The 26 shared registry ops (everything up to the per-type tail —
+/// attach vs corrupt/import/scrub/add — which runs afterwards; includes
+/// the 9 K5/K6 ops that run on every vdev type).
 struct Fixture {
     ds: String,
     scrub_ref: Vec<u8>,
@@ -457,6 +488,631 @@ fn common_lifecycle(vdev: &str, pool: &str, t: &Path, root: &Path, legs: &[PathB
 
     // destroy_snapshot_s2
     ok(&ofs(root, &["destroy", &snap2]), "destroy data@snap2");
+
+    // ── the K5/K6 shared ops (every vdev type; the shell suite runs the
+    // same 9 ops here, in this order — the byte-verified C-parity
+    // protocols: K5 = s04/s06/s07/s02, K6 = x01/x02/x03/x04) ────────────
+    // Each op is self-contained: it creates its own scratch datasets on
+    // this pool and destroys them before returning, so `fingerprint`
+    // sees a clean tree (data + data@snap1) — the scratch never leaks
+    // into the cross-cell compare.
+
+    // hold_release (K5: hold → recursive list → release → empty list)
+    let hh = format!("{pool}/hh");
+    let hhb = format!("{pool}/hh/b");
+    ok(&ofs(root, &["create", &hh]), "create hh");
+    ok(&ofs(root, &["create", &hhb]), "create hh/b");
+    ok(
+        &ofs(root, &["snapshot", &format!("{hh}@s1")]),
+        "snapshot hh@s1",
+    );
+    ok(
+        &ofs(root, &["snapshot", &format!("{hhb}@s1")]),
+        "snapshot hh/b@s1",
+    );
+    ok(
+        &ofs(root, &["hold", "a", &format!("{hh}@s1")]),
+        "hold tag a on head",
+    );
+    ok(
+        &ofs(root, &["hold", "bb", &format!("{hhb}@s1")]),
+        "hold tag bb on child",
+    );
+    // Observable: recursive parsable holds — name + tag must agree
+    // head-first (C `zfs holds -r`); the epoch column is the wall-clock
+    // hold moment and is NOT compared (s04 parity).
+    let h = ofs(root, &["holds", "-rHp", &format!("{hh}@s1")]);
+    ok(&h, "holds -rHp lists both");
+    let h = String::from_utf8_lossy(&h.stdout).into_owned();
+    let norm: Vec<String> = h
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| l.split('\t').take(2).collect::<Vec<_>>().join("\t"))
+        .collect();
+    assert_eq!(
+        norm,
+        vec![format!("{hh}@s1\ta"), format!("{hhb}@s1\tbb")],
+        "recursive holds name/tag (head-first, C parity):\n{h}"
+    );
+    ok(
+        &ofs(root, &["release", "a", &format!("{hh}@s1")]),
+        "release tag a",
+    );
+    ok(
+        &ofs(root, &["release", "bb", &format!("{hhb}@s1")]),
+        "release tag bb",
+    );
+    let h = ofs(root, &["holds", "-rHp", &format!("{hh}@s1")]);
+    ok(&h, "holds empty after release");
+    assert!(
+        String::from_utf8_lossy(&h.stdout).trim().is_empty(),
+        "holds -rHp should be empty after release: {}",
+        String::from_utf8_lossy(&h.stdout)
+    );
+    ok(
+        &ofs(root, &["destroy", "-r", &hh]),
+        "destroy -r hh (hold_release)",
+    );
+
+    // recursive_snapshot (K5: snapshot -r over a 3-deep tree; every node's
+    // snapshot is individually destroyable — the observable)
+    let rs = format!("{pool}/rs");
+    ok(&ofs(root, &["create", &rs]), "create rs");
+    ok(&ofs(root, &["create", &format!("{rs}/b")]), "create rs/b");
+    ok(
+        &ofs(root, &["create", &format!("{rs}/b/c")]),
+        "create rs/b/c",
+    );
+    ok(
+        &ofs(root, &["snapshot", "-r", &format!("{rs}@s1")]),
+        "snapshot -r (all 3 nodes)",
+    );
+    ok(
+        &ofs(root, &["destroy", &format!("{rs}@s1")]),
+        "head @s1 was created",
+    );
+    ok(
+        &ofs(root, &["destroy", &format!("{rs}/b@s1")]),
+        "child @s1 was created",
+    );
+    ok(
+        &ofs(root, &["destroy", &format!("{rs}/b/c@s1")]),
+        "grandchild @s1 was created",
+    );
+    ok(
+        &ofs(root, &["destroy", "-r", &rs]),
+        "destroy -r rs (recursive_snapshot)",
+    );
+
+    // defer_destroy (K5: a held snapshot's plain destroy is refused with the
+    // pinned C wording; -d bypasses the hold gate silently (D16);
+    // release + recursive reap frees the parked snapshot)
+    let dt = format!("{pool}/dt");
+    ok(&ofs(root, &["create", &dt]), "create dt");
+    ok(
+        &ofs(root, &["snapshot", &format!("{dt}@h")]),
+        "snapshot dt@h",
+    );
+    ok(
+        &ofs(root, &["hold", "t", &format!("{dt}@h")]),
+        "hold tag t on dt@h",
+    );
+    let d = ofs(root, &["destroy", &format!("{dt}@h")]);
+    expect_fail(&d, "held snapshot refused (no -d)");
+    expect_err_contains(
+        &d,
+        &format!("cannot destroy snapshot {dt}@h: it's being held. Run 'zfs holds -r {dt}@h' to see holders."),
+        "held snapshot wording (C parity)",
+    );
+    ok(
+        &ofs(root, &["destroy", "-d", &format!("{dt}@h")]),
+        "destroy -d bypasses the hold gate",
+    );
+    ok(
+        &ofs(root, &["release", "t", &format!("{dt}@h")]),
+        "release tag t (deferred snap still holds it)",
+    );
+    ok(
+        &ofs(root, &["destroy", "-r", &dt]),
+        "destroy -r dt (defer_destroy)",
+    );
+
+    // promote (K5: clone → promote → the role swap)
+    let origin = format!("{pool}/porigin");
+    let psnap = format!("{origin}@s1");
+    let pclone = format!("{pool}/pclone");
+    let psnap2 = format!("{pclone}@s1");
+    ok(&ofs(root, &["create", &origin]), "create porigin");
+    ok(
+        &ofs(root, &["fs", "format", &origin, "--size", "64M"]),
+        "format porigin",
+    );
+    ok(&ofs(root, &["snapshot", &psnap]), "snapshot porigin@s1");
+    ok(
+        &ofs(root, &["clone", &psnap, &pclone]),
+        "clone porigin@s1 → pclone",
+    );
+    let out = ofs(root, &["list", "-o", "name,type,origin", &pclone]);
+    ok(&out, "list pclone origin");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains(&psnap),
+        "clone ORIGIN = {psnap}: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    ok(&ofs(root, &["promote", &pclone]), "promote pclone");
+    // The role swap: the new head's ORIGIN is `-`, the old head's ORIGIN is
+    // the renamed snapshot pclone@s1. `ofs list` always prints a header row
+    // (no -H surface — C `zfs list` uses `-H` for this), and the row order
+    // is pool-order, not argument order — so compare the two expected rows
+    // as a set (shell: -H/tail + sorted compare).
+    let out = ofs(root, &["list", "-o", "name,type,origin", &pclone, &origin]);
+    ok(&out, "list post-promote");
+    let out = String::from_utf8_lossy(&out.stdout).into_owned();
+    let rows: std::collections::BTreeSet<String> = out
+        .lines()
+        .skip(1) // the header row (NAME  TYPE  ORIGIN)
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect();
+    assert!(
+        rows.contains(&format!("{pclone} filesystem -")),
+        "new head ORIGIN `-` after promote:\n{out}"
+    );
+    assert!(
+        rows.contains(&format!("{origin} filesystem {psnap2}")),
+        "old head ORIGIN {psnap2} after promote:\n{out}"
+    );
+    // Teardown order: old head → renamed snap → new head.
+    ok(&ofs(root, &["destroy", &origin]), "destroy old head");
+    ok(&ofs(root, &["destroy", &psnap2]), "destroy renamed snap");
+    ok(&ofs(root, &["destroy", &pclone]), "destroy new head");
+
+    // send_recv_full (K6: full send → receive into a fresh target →
+    // byte-exact read-back parity)
+    let sdata = format!("{pool}/sdata");
+    let scopy = format!("{pool}/scopy");
+    let sstream = t.join("lc-full.stream");
+    let sfile = t.join("lc-full.bin");
+    let sb = lc_pattern("lc-full", 8192);
+    std::fs::write(&sfile, &sb).unwrap();
+    ok(&ofs(root, &["create", &sdata]), "create sdata");
+    ok(
+        &ofs(root, &["fs", "format", &sdata, "--size", "64M"]),
+        "format sdata",
+    );
+    ok(
+        &ofs(root, &["fs", "create", &sdata, "a.bin"]),
+        "create a.bin",
+    );
+    ok(
+        &ofs(
+            root,
+            &[
+                "fs",
+                "write",
+                &sdata,
+                "a.bin",
+                "--file",
+                sfile.to_str().unwrap(),
+            ],
+        ),
+        "write a.bin",
+    );
+    ok(
+        &ofs(root, &["send", &sdata, "-o", sstream.to_str().unwrap()]),
+        "send sdata -o stream",
+    );
+    assert!(
+        sstream.is_file()
+            && std::fs::metadata(&sstream)
+                .map(|m| m.len() > 0)
+                .unwrap_or(false),
+        "send produced an empty stream"
+    );
+    ok(
+        &ofs(
+            root,
+            &[
+                "receive",
+                "--target",
+                &scopy,
+                "-i",
+                sstream.to_str().unwrap(),
+            ],
+        ),
+        "receive the stream into a fresh scopy",
+    );
+    read_and_eq(root, &scopy, "a.bin", &sb);
+    ok(
+        &ofs(root, &["destroy", "-r", &scopy]),
+        "destroy -r scopy (the @--head-- receive snap)",
+    );
+    ok(&ofs(root, &["destroy", &sdata]), "destroy sdata");
+
+    // send_recv_incremental (K6: the same-backend delta round-trip — the
+    // head itself is the receive target; its most-recent snapshot (@s1) is
+    // the delta's anchor, the only fixture that passes the engine's guid
+    // gate (x02's verified oxide protocol). State, not just rc: the base
+    // survived AND the delta is present.)
+    let isrc = format!("{pool}/isrc");
+    let isnap = format!("{isrc}@s1");
+    let idelta = t.join("lc-inc-delta.stream");
+    let ib = lc_pattern("lc-inc-a", 8192);
+    let ibfile = t.join("lc-inc-a.bin");
+    let ic = lc_pattern("lc-inc-b", 4096);
+    let icfile = t.join("lc-inc-b.bin");
+    std::fs::write(&ibfile, &ib).unwrap();
+    std::fs::write(&icfile, &ic).unwrap();
+    ok(&ofs(root, &["create", &isrc]), "create isrc");
+    ok(
+        &ofs(root, &["fs", "format", &isrc, "--size", "64M"]),
+        "format isrc",
+    );
+    ok(
+        &ofs(root, &["fs", "create", &isrc, "a.bin"]),
+        "create a.bin",
+    );
+    ok(
+        &ofs(
+            root,
+            &[
+                "fs",
+                "write",
+                &isrc,
+                "a.bin",
+                "--file",
+                ibfile.to_str().unwrap(),
+            ],
+        ),
+        "write a.bin (the base)",
+    );
+    ok(&ofs(root, &["snapshot", &isnap]), "snapshot isrc@s1");
+    ok(
+        &ofs(root, &["fs", "create", &isrc, "b.bin"]),
+        "create b.bin",
+    );
+    ok(
+        &ofs(
+            root,
+            &[
+                "fs",
+                "write",
+                &isrc,
+                "b.bin",
+                "--file",
+                icfile.to_str().unwrap(),
+            ],
+        ),
+        "write b.bin (the s1→head delta)",
+    );
+    ok(
+        &ofs(
+            root,
+            &[
+                "send",
+                &isrc,
+                "--from",
+                &isnap,
+                "-o",
+                idelta.to_str().unwrap(),
+            ],
+        ),
+        "send --from isrc@s1 -o delta stream",
+    );
+    assert!(
+        idelta.is_file()
+            && std::fs::metadata(&idelta)
+                .map(|m| m.len() > 0)
+                .unwrap_or(false),
+        "incremental send produced an empty stream"
+    );
+    ok(
+        &ofs(
+            root,
+            &["receive", "--target", &isrc, "-i", idelta.to_str().unwrap()],
+        ),
+        "receive the delta into isrc",
+    );
+    read_and_eq(root, &isrc, "a.bin", &ib);
+    read_and_eq(root, &isrc, "b.bin", &ic);
+    ok(
+        &ofs(root, &["destroy", "-r", &isrc]),
+        "destroy -r isrc (with its isrc@s1)",
+    );
+
+    // send_recv_raw (K6: the --raw data-only stream — oxide supports
+    // --raw; K6-13 only gates --replicate — so no self-skip)
+    let rdata = format!("{pool}/rdata");
+    let rraw = format!("{pool}/rraw");
+    let rstream = t.join("lc-raw.stream");
+    let rfile = t.join("lc-raw.bin");
+    let rb = lc_pattern("lc-raw", 8192);
+    std::fs::write(&rfile, &rb).unwrap();
+    ok(&ofs(root, &["create", &rdata]), "create rdata");
+    ok(
+        &ofs(root, &["fs", "format", &rdata, "--size", "64M"]),
+        "format rdata",
+    );
+    ok(
+        &ofs(root, &["fs", "create", &rdata, "a.bin"]),
+        "create a.bin",
+    );
+    ok(
+        &ofs(
+            root,
+            &[
+                "fs",
+                "write",
+                &rdata,
+                "a.bin",
+                "--file",
+                rfile.to_str().unwrap(),
+            ],
+        ),
+        "write a.bin",
+    );
+    ok(
+        &ofs(
+            root,
+            &["send", &rdata, "--raw", "-o", rstream.to_str().unwrap()],
+        ),
+        "send --raw rdata -o raw stream",
+    );
+    assert!(
+        rstream.is_file()
+            && std::fs::metadata(&rstream)
+                .map(|m| m.len() > 0)
+                .unwrap_or(false),
+        "raw send produced an empty stream"
+    );
+    ok(
+        &ofs(
+            root,
+            &[
+                "receive",
+                "--target",
+                &rraw,
+                "-i",
+                rstream.to_str().unwrap(),
+            ],
+        ),
+        "receive the raw stream into a fresh rraw",
+    );
+    read_and_eq(root, &rraw, "a.bin", &rb);
+    ok(&ofs(root, &["destroy", "-r", &rraw]), "destroy -r rraw");
+    ok(&ofs(root, &["destroy", &rdata]), "destroy rdata");
+
+    // send_recv_resume (K6: a truncated `-s` receive is refused (non-zero
+    // rc) but saves the partial target + the resume token (the pinned
+    // 4-line C-parity hint); `send -t <token>` resumes the source — no
+    // dataset arg; the plain receive completes it and the token clears
+    // (x04's verified oxide protocol))
+    let rsrc = format!("{pool}/rsrc");
+    let rcopy = format!("{pool}/rcopy");
+    let rfull = t.join("lc-resume-full.stream");
+    let rpart = t.join("lc-resume-part.stream");
+    let rresume = t.join("lc-resume-resume.stream");
+    let rpayload = t.join("lc-resume.bin");
+    let rf = lc_pattern("lc-resume", 16384);
+    std::fs::write(&rpayload, &rf).unwrap();
+    ok(&ofs(root, &["create", &rsrc]), "create rsrc");
+    ok(
+        &ofs(root, &["fs", "format", &rsrc, "--size", "64M"]),
+        "format rsrc",
+    );
+    ok(
+        &ofs(root, &["fs", "create", &rsrc, "f.bin"]),
+        "create f.bin",
+    );
+    ok(
+        &ofs(
+            root,
+            &[
+                "fs",
+                "write",
+                &rsrc,
+                "f.bin",
+                "--file",
+                rpayload.to_str().unwrap(),
+            ],
+        ),
+        "write f.bin",
+    );
+    ok(
+        &ofs(root, &["send", &rsrc, "-o", rfull.to_str().unwrap()]),
+        "send rsrc -o full stream",
+    );
+    let flen = std::fs::metadata(&rfull).map(|m| m.len()).unwrap_or(0);
+    assert!(flen > 0, "send produced an empty stream");
+    let full_bytes = std::fs::read(&rfull).unwrap();
+    std::fs::write(&rpart, &full_bytes[..flen as usize / 2]).unwrap();
+    let r = ofs(
+        root,
+        &[
+            "receive",
+            "--target",
+            &rcopy,
+            "-s",
+            "-i",
+            rpart.to_str().unwrap(),
+        ],
+    );
+    expect_fail(&r, "partial receive (-s) refused (rc 1)");
+    expect_err_contains(
+        &r,
+        "cannot receive new filesystem stream: checksum mismatch or incomplete stream",
+        "partial: the incomplete-stream text",
+    );
+    expect_err_contains(
+        &r,
+        "Partially received snapshot is saved",
+        "partial: the saved-snapshot text",
+    );
+    expect_err_contains(
+        &r,
+        "A resuming stream can be generated on the sending system by running",
+        "partial: the resume-hint text",
+    );
+    expect_err_contains(&r, "zfs send -t 1-", "partial: the resume-command text");
+    // The token: the `receive_resume_token` property (a bare `1-<hex>`
+    // string, not the `-` cleared marker).
+    let g = ofs(
+        root,
+        &["get", "-H", "-o", "value", "receive_resume_token", &rcopy],
+    );
+    ok(&g, "read the receive_resume_token property");
+    let token = String::from_utf8_lossy(&g.stdout).trim().to_string();
+    assert!(
+        !token.is_empty() && token != "-",
+        "no resume token saved (got: '{token}')"
+    );
+    let s = ofs(
+        root,
+        &["send", "-t", &token, "-o", rresume.to_str().unwrap()],
+    );
+    ok(&s, "resume send -t <token> > resume stream");
+    assert!(
+        rresume.is_file()
+            && std::fs::metadata(&rresume)
+                .map(|m| m.len() > 0)
+                .unwrap_or(false),
+        "resume send produced an empty stream"
+    );
+    ok(
+        &ofs(
+            root,
+            &[
+                "receive",
+                "--target",
+                &rcopy,
+                "-i",
+                rresume.to_str().unwrap(),
+            ],
+        ),
+        "receive the resume stream (plain, no -f)",
+    );
+    read_and_eq(root, &rcopy, "f.bin", &rf);
+    let g = ofs(
+        root,
+        &["get", "-H", "-o", "value", "receive_resume_token", &rcopy],
+    );
+    ok(&g, "re-read the receive_resume_token property");
+    assert_eq!(
+        String::from_utf8_lossy(&g.stdout).trim(),
+        "-",
+        "the token clears after a successful resume"
+    );
+    ok(
+        &ofs(root, &["destroy", "-r", &rcopy]),
+        "destroy -r rcopy (the @--head-- snapshots)",
+    );
+    ok(&ofs(root, &["destroy", &rsrc]), "destroy rsrc");
+
+    // send_recv_force (K6: a full stream onto an existing target is
+    // refused (the two-line C text); -f force-receives; byte-exact
+    // read-back parity (x04's verified oxide protocol))
+    let fsrc = format!("{pool}/fsrc");
+    let fforce = format!("{pool}/fforce");
+    let ffull = t.join("lc-force-full.stream");
+    let fbin = t.join("lc-force-f.bin");
+    let gbin = t.join("lc-force-g.bin");
+    let fb = lc_pattern("lc-force-f", 16384);
+    let gb = lc_pattern("lc-force-g", 8192);
+    std::fs::write(&fbin, &fb).unwrap();
+    std::fs::write(&gbin, &gb).unwrap();
+    ok(&ofs(root, &["create", &fsrc]), "create fsrc");
+    ok(
+        &ofs(root, &["fs", "format", &fsrc, "--size", "64M"]),
+        "format fsrc",
+    );
+    ok(
+        &ofs(root, &["fs", "create", &fsrc, "f.bin"]),
+        "create f.bin",
+    );
+    ok(
+        &ofs(
+            root,
+            &[
+                "fs",
+                "write",
+                &fsrc,
+                "f.bin",
+                "--file",
+                fbin.to_str().unwrap(),
+            ],
+        ),
+        "write f.bin (source)",
+    );
+    ok(
+        &ofs(root, &["send", &fsrc, "-o", ffull.to_str().unwrap()]),
+        "send fsrc -o full stream",
+    );
+    assert!(
+        ffull.is_file()
+            && std::fs::metadata(&ffull)
+                .map(|m| m.len() > 0)
+                .unwrap_or(false),
+        "send produced an empty stream"
+    );
+    ok(
+        &ofs(root, &["create", &fforce]),
+        "create fforce (the diverged target)",
+    );
+    ok(
+        &ofs(root, &["fs", "format", &fforce, "--size", "64M"]),
+        "format fforce",
+    );
+    ok(
+        &ofs(root, &["fs", "create", &fforce, "g.bin"]),
+        "create g.bin",
+    );
+    ok(
+        &ofs(
+            root,
+            &[
+                "fs",
+                "write",
+                &fforce,
+                "g.bin",
+                "--file",
+                gbin.to_str().unwrap(),
+            ],
+        ),
+        "write g.bin (diverged content)",
+    );
+    let r = ofs(
+        root,
+        &[
+            "receive",
+            "--target",
+            &fforce,
+            "-i",
+            ffull.to_str().unwrap(),
+        ],
+    );
+    expect_fail(&r, "receive onto the existing target refused");
+    expect_err_contains(
+        &r,
+        "must specify -F to overwrite it",
+        "the refusal (shared line)",
+    );
+    ok(
+        &ofs(
+            root,
+            &[
+                "receive",
+                "-f",
+                "--target",
+                &fforce,
+                "-i",
+                ffull.to_str().unwrap(),
+            ],
+        ),
+        "receive -f onto the diverged target",
+    );
+    read_and_eq(root, &fforce, "f.bin", &fb);
+    ok(&ofs(root, &["destroy", "-r", &fforce]), "destroy -r fforce");
+    ok(&ofs(root, &["destroy", &fsrc]), "destroy fsrc");
 
     // umount (oxide: no explicit verb — the pool state closes on export)
     eprintln!("  ok    umount (oxide: no explicit verb; the pool closes on export)");
@@ -789,6 +1445,26 @@ fn lifecycle_single() {
         "attached leg present:\n{st}"
     );
 
+    // scrub_after_attach (K7: the new mirror scrubs clean — 0 repairs)
+    ok(
+        &run(&opool, &root, &["scrub", pool, "-w"]),
+        "opool scrub -w the new mirror",
+    );
+    let st = run(&opool, &root, &["status", pool]);
+    ok(&st, "status after scrub");
+    let st = String::from_utf8_lossy(&st.stdout).into_owned();
+    let mirrors = st
+        .lines()
+        .filter(|l| {
+            let t = l.trim();
+            t.starts_with("mirror") && t.split_whitespace().nth(1) == Some("ONLINE")
+        })
+        .count();
+    assert_eq!(
+        mirrors, 1,
+        "after scrub: exactly 1 ONLINE mirror (scrubs clean):\n{st}"
+    );
+
     // fingerprint + umount (no-op) + export_pool
     assert_final_state(&root, pool, &fx);
     ok(&run(&opool, &root, &["export", pool]), "opool export");
@@ -847,11 +1523,11 @@ fn op_registry_shape() {
     // The op registry the driver cross-checks against the shell suite.
     assert_eq!(
         OP_STEPS.len(),
-        24,
-        "the op registry has 24 ops (the shell lc_ops_for union)"
+        34,
+        "the op registry has 34 ops (the shell lc_ops_for union)"
     );
     let set: std::collections::BTreeSet<_> = OP_STEPS.iter().copied().collect();
-    assert_eq!(set.len(), 24, "OP_STEPS is unique");
+    assert_eq!(set.len(), 34, "OP_STEPS is unique");
     let mut sorted = OP_STEPS.to_vec();
     sorted.sort_unstable();
     assert_eq!(sorted, OP_STEPS.to_vec(), "OP_STEPS is sorted");

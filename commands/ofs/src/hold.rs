@@ -6,7 +6,7 @@
 //! prefix is a command-level error (C `zfs_do_hold_rele_impl`, hold-only).
 
 use anyhow::Result;
-use oxidefs_core::{Error, Txg};
+use oxidefs_core::Error;
 
 use crate::common::{engine_mode, validate_dataset_name};
 
@@ -41,9 +41,11 @@ pub fn run(tag: &str, dataset: &str, recursive: bool) -> Result<()> {
     }
     let root = oxidefs_server::engine::default_root();
     // The pool is the HEAD's first component (C `zfs_open(parent)` — the
-    // `@tag` suffix is stripped before the open).
+    // `@tag` suffix is stripped before the open). SPA-registered pools
+    // (C-compatible, `opool create`) and separate-vdev engine pools both
+    // own the dataset layer — `AnyPool` consults the SPA registry first.
     let pool_name = head.split('/').next().unwrap_or(head);
-    let mut pool = match oxidefs_server::engine::Pool::open(&root, pool_name, Txg::MINIMUM) {
+    let mut pool = match oxidefs_server::engine::AnyPool::open(&root, pool_name) {
         Ok(pool) => pool,
         Err(_) => {
             // C `zfs_open(parent)` failure (probed, zfs 2.4.4): the head —
@@ -52,10 +54,11 @@ pub fn run(tag: &str, dataset: &str, recursive: bool) -> Result<()> {
             std::process::exit(1);
         }
     };
+    let rt = &oxidefs_server::spa_engine::RealTime;
     let result = if recursive {
-        pool.hold_recursive(dataset, tag, Txg::MINIMUM)
+        pool.hold_recursive(dataset, tag, rt)
     } else {
-        pool.hold(dataset, tag, Txg::MINIMUM)
+        pool.hold(dataset, tag, rt)
     };
     if let Err(e) = result {
         let msg = if matches!(e, Error::TagTooLong) {
@@ -82,7 +85,7 @@ pub fn run(tag: &str, dataset: &str, recursive: bool) -> Result<()> {
 /// reported name), or `cannot hold snapshot '<name>': dataset does not
 /// exist` when the head exists but no `@<tag>` (C `zfs_hold`'s empty
 /// collection, ENOENT).
-fn hold_error(pool: &oxidefs_server::engine::Pool, dataset: &str, e: &Error) -> String {
+fn hold_error(pool: &oxidefs_server::engine::AnyPool, dataset: &str, e: &Error) -> String {
     match e {
         Error::AlreadyExists => {
             format!("cannot hold snapshot '{dataset}': tag already exists on this dataset")
@@ -113,7 +116,7 @@ fn hold_error(pool: &oxidefs_server::engine::Pool, dataset: &str, e: &Error) -> 
 /// but no node carries the snapshot → `cannot hold snapshot '<head>@<snap>':
 /// dataset does not exist` (C `zfs_hold`'s empty collection, ENOENT).
 fn hold_recursive_error(
-    pool: &oxidefs_server::engine::Pool,
+    pool: &oxidefs_server::engine::AnyPool,
     dataset: &str,
     tag: &str,
     e: &Error,

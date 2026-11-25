@@ -322,6 +322,163 @@ impl DslPool {
         Ok(())
     }
 
+    /// C `dsl_dataset_user_hold_sync` (dsl_userhold.c) — the userref-link
+    /// half of a hold (the NEW-layout counterpart of the OLD layout's
+    /// inline holds in block 0): add `tag → userref dnode id` to the
+    /// dataset's `ds_userrefs_obj` ZAP (`DMU_OT_USERREFS`), the userref
+    /// dnode carrying the 128-byte `dsl_userref_phys_t` bonus with
+    /// `dr_time`. The dataset dnode bonus gets the ZAP id — persisted by
+    /// the caller's [`Self::write_dataset`] (the same bonus-refresh dance
+    /// as the props ZAP id, C `dsl_dataset_user_hold_sync`'s `zap_create`
+    /// + `ds_phys` update).
+    ///
+    /// An OLD-layout pool is a no-op (its holds live inline in the
+    /// dataset's block 0, which the caller's [`Self::write_dataset`]
+    /// persists).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::DatasetNotFound`] — no dataset with `dsobj`;
+    /// - the mapped ZIO error on a write failure.
+    pub fn user_hold_zap(&mut self, dsobj: u64, tag: &str, time: u64, txg: Txg) -> OxideResult<()> {
+        if self.layout != DslLayout::New {
+            return Ok(());
+        }
+        let (zapobj, userref) = if self
+            .datasets
+            .get(&dsobj)
+            .ok_or(Error::DatasetNotFound)?
+            .ds
+            .ds_userrefs_obj
+            == 0
+        {
+            // First hold on this dataset: create the `ds_userrefs_obj` ZAP
+            // (type 41, micro-ZAP block 0) and the userref entry object
+            // (type 41, `dr_time` bonus) — C `dsl_dataset_user_hold_sync`'s
+            // `zap_create(dp_mos, ...)` + the userref dnode alloc.
+            let mut mos = Objset::open(self.sb.clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
+            let zapobj = mos.next_object();
+            mos.create_object(
+                zapobj,
+                MOS_BLOCKSIZE,
+                ot::USERREFS,
+                ot::NONE,
+                &[],
+                txg,
+                &self.exec,
+            )?;
+            mos.write(
+                zapobj,
+                0,
+                zap_block0(MOS_BLOCKSIZE, draw_zap_salt(&self.entropy)),
+                txg,
+                &self.arc,
+                &self.exec,
+            )?;
+            let userref = mos.next_object();
+            mos.create_object(
+                userref,
+                MOS_BLOCKSIZE,
+                ot::USERREFS,
+                ot::USERREFS,
+                &dsl_userref_bonus(time),
+                txg,
+                &self.exec,
+            )?;
+            self.sb = mos.close();
+            (zapobj, userref)
+        } else {
+            let zapobj = self
+                .datasets
+                .get(&dsobj)
+                .ok_or(Error::DatasetNotFound)?
+                .ds
+                .ds_userrefs_obj;
+            let userref = {
+                let mut mos =
+                    Objset::open(self.sb.clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
+                let userref = mos.next_object();
+                mos.create_object(
+                    userref,
+                    MOS_BLOCKSIZE,
+                    ot::USERREFS,
+                    ot::USERREFS,
+                    &dsl_userref_bonus(time),
+                    txg,
+                    &self.exec,
+                )?;
+                self.sb = mos.close();
+                userref
+            };
+            (zapobj, userref)
+        };
+        // Stamp the ZAP id on the dataset record (in memory; the caller's
+        // `write_dataset` persists the bonus — order matters: this runs
+        // before it).
+        self.datasets
+            .get_mut(&dsobj)
+            .expect("checked")
+            .ds
+            .ds_userrefs_obj = zapobj;
+        // `tag → userref id` in the userref ZAP (C `zap_add(ds->ds_userrefs,
+        // tag, ...)` — the ZAP value is the userref dnode id, not the time;
+        // C reads the time from the entry dnode's bonus).
+        self.with_zap(txg, zapobj, |zap, io| {
+            zap.update(tag.as_bytes(), userref, io)
+        })?;
+        Ok(())
+    }
+
+    /// C `dsl_dataset_user_release_sync` (dsl_userhold.c) — the
+    /// userref-link half of a release: remove `tag` from the dataset's
+    /// `ds_userrefs_obj` ZAP and free the userref entry dnode (C
+    /// `dmu_object_free`; the ZAP itself is kept, like C — C only
+    /// `zap_remove`s the entry). ENOENT on the entry is tolerated (the
+    /// in-memory check already ran).
+    ///
+    /// An OLD-layout pool is a no-op (its holds live inline in the
+    /// dataset's block 0, which the caller's [`Self::write_dataset`]
+    /// persists).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::DatasetNotFound`] — no dataset with `dsobj`;
+    /// - the mapped ZIO error on a read / write failure.
+    pub fn user_release_zap(&mut self, dsobj: u64, tag: &str, txg: Txg) -> OxideResult<()> {
+        if self.layout != DslLayout::New {
+            return Ok(());
+        }
+        let zapobj = self
+            .datasets
+            .get(&dsobj)
+            .ok_or(Error::DatasetNotFound)?
+            .ds
+            .ds_userrefs_obj;
+        if zapobj == 0 {
+            return Ok(());
+        }
+        let userref = self.with_zap(txg, zapobj, |zap, io| {
+            match zap.lookup(tag.as_bytes(), io) {
+                Ok(v) => Ok(v),
+                Err(Error::NotFound) => Ok(0),
+                Err(e) => Err(e),
+            }
+        })?;
+        if userref == 0 {
+            return Ok(());
+        }
+        self.with_zap(txg, zapobj, |zap, io| {
+            zap_remove_tolerant(zap, io, tag.as_bytes())
+        })?;
+        // Free the userref entry dnode (C `dmu_object_free`). The dnode
+        // array changes: refresh the C-visible MOS at the next sync (K4).
+        let mut mos = Objset::open(self.sb.clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
+        mos.free_object(userref, txg, &self.arc, &self.exec)?;
+        self.sb = mos.close();
+        self.mos_dirty = true;
+        Ok(())
+    }
+
     /// The dsobj for `name`, if registered (C `dsl_dataset_name_search`
     /// over `dp_names`). Part of the name-map trio (`name_add` / `name_lookup`
     /// / `name_remove`); exercised by the unit tests (the pool's runtime paths
