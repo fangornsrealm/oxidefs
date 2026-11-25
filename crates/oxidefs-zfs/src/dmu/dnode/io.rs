@@ -147,10 +147,13 @@ impl Dnode {
                     // mark each for (re)serialization so `dnode_sync` re-writes
                     // them (C `dnode_free_range`).
                     Self::mark_ancestors_locked(&mut inner, 0, blkid);
+                    // The dnode is dirty only if a block was actually freed —
+                    // C `dnode_free_range` returns without dirtying when the
+                    // range holds no allocated block (dnode.c:2265).
+                    inner.dirty = true;
                 }
             }
         }
-        inner.dirty = true;
         freed
     }
 

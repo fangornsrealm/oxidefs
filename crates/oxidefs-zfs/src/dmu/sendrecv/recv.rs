@@ -1987,6 +1987,7 @@ mod tests {
     /// props-matching record leaves the object's other attributes untouched.
     #[test]
     fn incremental_rm_spill_when_not_carried() {
+        use crate::dmu::dnode::dnode_flags;
         let a = arc();
         let d = dev();
         // Target: an SA object with a spill block (the ancestor's state).
@@ -2017,7 +2018,15 @@ mod tests {
         let phys = target.dnode(1).expect("dnode").phys();
         assert_eq!(phys.dn_type, ot::SA, "type unchanged");
         assert_eq!(phys.dblksz(), DBLKSZ, "block size unchanged");
-        assert!(phys.spill().is_hole(), "the stale spill block is removed");
+        // The stale spill is invalidated by clearing `DNODE_FLAG_SPILL_BLKPTR`
+        // (C `dnode_sync`'s spill kill frees the block and clears the flag —
+        // it never zeroes the slot bytes, which a bonus-holding dnode's
+        // `dn_bonuslen > 320` would still be reading).
+        assert_eq!(
+            phys.dn_flags & dnode_flags::SPILL_BLKPTR,
+            0,
+            "the spill flag is cleared"
+        );
     }
 
     /// W5.2: a **full** stream (`fromguid == 0`) re-declaring an existing

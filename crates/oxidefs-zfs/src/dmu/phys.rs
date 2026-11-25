@@ -246,9 +246,19 @@ impl DnodePhys {
         self.dn_bonustype = typ;
     }
 
-    /// Remove the spill slot (`dnode_rm_spill`).
+    /// Remove the spill slot (C `dnode_rm_spill` + `dnode_sync`'s spill kill).
+    ///
+    /// C kills the spill **only when `DNODE_FLAG_SPILL_BLKPTR` is set**
+    /// (`dnode_sync.c`: `kill_spill` is gated on the flag), and even then
+    /// merely frees the block and clears the flag — it **never zeroes the
+    /// slot bytes** (the stale blkptr stays; the flag is what invalidates it).
+    /// A dnode without the flag carries bonus / padding in the slot, not a
+    /// blkptr: the slot is the tail's last 64 bytes and the bonus occupies
+    /// `128..128 + dn_bonuslen` (up to 384), so a `dn_bonuslen > 320` dnode's
+    /// live bonus bytes sit in the slot. Zeroing it unconditionally would
+    /// clobber them — C leaves them untouched (X02-B BUG B).
     pub fn rm_spill(&mut self) {
-        self.set_spill(BlkPtr::ZERO);
+        self.dn_flags &= !super::dnode::dnode_flags::SPILL_BLKPTR;
     }
 
     // -- endianness (C `dnode_byteswap`) ---------------------------------
@@ -667,12 +677,23 @@ mod tests {
     }
 
     #[test]
-    fn spill_accessor_is_a_single_blkptr() {
+    fn rm_spill_clears_the_flag_not_the_slot() {
         let mut d = DnodePhys::zeroed();
         d.set_spill(marker_bp(99, 0));
-        assert_eq!(d.spill().fill, 99);
+        // With the flag set, `rm_spill` clears the flag but leaves the slot
+        // bytes (C `dnode_sync` kills the spill by freeing the block and
+        // clearing `DNODE_FLAG_SPILL_BLKPTR` — it never zeroes the slot).
+        d.dn_flags |= crate::dmu::dnode::dnode_flags::SPILL_BLKPTR;
         d.rm_spill();
-        assert!(d.spill().is_hole());
+        assert_eq!(d.dn_flags & crate::dmu::dnode::dnode_flags::SPILL_BLKPTR, 0);
+        assert_eq!(d.spill().fill, 99, "the stale slot bytes survive");
+        // Without the flag (the slot is bonus / padding, not a blkptr), the
+        // record must be byte-identical — C kills nothing (X02-B BUG B).
+        let mut d2 = DnodePhys::zeroed();
+        d2.set_spill(marker_bp(7, 0));
+        let before = d2.to_bytes();
+        d2.rm_spill();
+        assert_eq!(d2.to_bytes(), before, "no-flag rm_spill is a no-op");
     }
 
     // -- byteswap round-trip -------------------------------------------

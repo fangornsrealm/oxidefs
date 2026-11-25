@@ -1472,6 +1472,131 @@ pub(super) fn snapshot_delta_send_c_shape_dnode_only() {
     let _ = g_payload;
 }
 
+/// X02-B regression: replaying a C-shape `-i` delta onto a head that
+/// already carries the new dentry (the same state the delta describes) must
+/// be a no-op — the head's files read back byte-exact after the replay.
+///
+/// The root cause was the FREE no-op: a `DRR_FREE` with `len == 0` is a pure
+/// no-op in C (`dmu_free_long_range_impl` gates its body on
+/// `while (length != 0)`, dmu.c:1056) — no `dnode_sync`, no record write. The
+/// Rust `Objset::free_range` used to re-serialize the dnode record
+/// unconditionally, which rewrote the SA-master record (bonus-holding,
+/// in-memory bptree empty, on-disk `nblk > 0`) into the "cleaned" empty
+/// shape and corrupted the head on the next mount (the SA/znode attribute
+/// decode read the rewritten record and failed `Corrupt`). The fix gates the
+/// sync / record write on the free actually having freed a block
+/// (`crates/oxidefs-zfs/src/dmu/objset.rs`, `Objset::free_range`).
+#[test]
+pub(super) fn delta_recv_onto_head_repro() {
+    use oxidefs_kernel::fdio::MemFdIo;
+    const FD: u64 = 7;
+
+    let root = temp_root("eng_x02b_repro");
+    let root = root.path();
+    let base_payload = make_c_shape_source(root);
+
+    // Snapshot at the base state, then the post-snapshot dentry addition:
+    // a second file `g`.
+    {
+        let mut pool = SpaPool::open(root, "tank").expect("open");
+        pool.spa
+            .snapshot("tank/data", "s1", &crate::spa_engine::RealTime)
+            .expect("snapshot 'tank/data@s1'");
+        pool.sync().expect("sync the snapshot");
+    }
+    let post_txg = Txg::from_u64({
+        let pool = SpaPool::open(root, "tank").expect("open");
+        let t = pool.spa.txg.lock();
+        if t.open_txg().is_some() {
+            t.current_txg()
+        } else {
+            t.current_txg() + 1
+        }
+    });
+    let g_payload: Vec<u8> = (0..2048).map(|i| ((i * 7) % 251) as u8).collect();
+    {
+        let mut mount = zpl_mount_in_pool(root, "tank/data", TXG).expect("mount");
+        let root_obj = mount.root();
+        let g_zoid = mount
+            .create(root_obj, b"g", post_txg, FIXED_NOW, 0, 0, 0o644)
+            .expect("create g");
+        mount
+            .write(g_zoid, 0, &g_payload, post_txg, FIXED_NOW)
+            .expect("write g");
+        mount.commit().expect("commit (the post-snapshot delta)");
+    }
+
+    // Pre-delta sanity: both files read back byte-exact.
+    {
+        let mount = zpl_mount_in_pool(root, "tank/data", TXG).expect("mount");
+        let root_obj = mount.root();
+        let f = mount.lookup(root_obj, b"f", TXG).expect("f pre");
+        assert_eq!(
+            mount
+                .read(f, 0, base_payload.len() as u64, TXG)
+                .expect("read f pre"),
+            base_payload
+        );
+        let g = mount.lookup(root_obj, b"g", TXG).expect("g pre");
+        assert_eq!(
+            mount
+                .read(g, 0, g_payload.len() as u64, TXG)
+                .expect("read g pre"),
+            g_payload
+        );
+    }
+
+    // The s1 -> head delta, replayed onto the head itself (its `@s1`
+    // snapshot is the anchor the guid gate accepts).
+    let delta = {
+        let mut pool = SpaPool::open(root, "tank").expect("open");
+        let io = MemFdIo::new();
+        io.register(FD, Vec::new());
+        let io = pool
+            .send(
+                "tank/data",
+                Some("tank/data@s1"),
+                TXG,
+                io,
+                FD,
+                false,
+                false,
+                None,
+            )
+            .expect("the delta send");
+        io.written(FD)
+    };
+    assert!(!delta.is_empty(), "the delta body is non-empty");
+    {
+        let mut pool = SpaPool::open(root, "tank").expect("open");
+        let io = MemFdIo::new();
+        io.register(FD, delta);
+        let state = pool
+            .receive("tank/data", 0, TXG, io, FD, false, false)
+            .unwrap_or_else(|e| panic!("delta receive failed: {e:?}"));
+        assert!(matches!(state, ReceiveOutcome::Completed));
+    }
+
+    // Post-delta: the replay was a no-op on an already-current head — both
+    // files must still read back byte-exact.
+    let mount = zpl_mount_in_pool(root, "tank/data", TXG).expect("mount post");
+    let root_obj = mount.root();
+    let f = mount.lookup(root_obj, b"f", TXG).expect("f post");
+    assert_eq!(
+        mount
+            .read(f, 0, base_payload.len() as u64, TXG)
+            .expect("read f post"),
+        base_payload
+    );
+    let g = mount.lookup(root_obj, b"g", TXG).expect("g post");
+    assert_eq!(
+        mount
+            .read(g, 0, g_payload.len() as u64, TXG)
+            .expect("read g post"),
+        g_payload
+    );
+}
+
 /// W5.4 (X02-A, standalone mirror): `Pool::send` of a **snapshot** (C
 /// `zfs send <head>@<tag>`) — the BEGIN carries the snapshot's own
 /// identity, the body is non-empty, and the stream received into a fresh

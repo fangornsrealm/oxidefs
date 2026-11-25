@@ -416,6 +416,14 @@ impl Objset {
         }
         dn.dnode_sync(&dirty, &mut self.sb, arc, txg, executor)
             .map_err(|e| e)?;
+        crate::recv_dbg!(
+            "TRC write phys obj={} blkid={} type={} blksz={} bonuslen={} nlvl={} nblk={} maxblkid={} used={} space={} top={} maxblk0={} bp0(lvl={}/off={}/lsize={}/hole={}) bp(0,0)(off={}/lsize={}/hole={})",
+            objid, blkid, dn.phys().dn_type, dn.phys().dblksz(), dn.phys().dn_bonuslen,
+            dn.phys().dn_nlevels, dn.phys().dn_nblkptr, dn.phys().dn_maxblkid, dn.phys().dn_used,
+            dn.space(true), dn.top_level(), dn.level_maxblkid(0),
+            dn.phys().blkptr(0).level, dn.phys().blkptr(0).blk_dva[0].offset, dn.phys().blkptr(0).lsize, dn.phys().blkptr(0).is_hole(),
+            dn.block(0, 0).map(|b| b.blk_dva[0].offset).unwrap_or(u64::MAX), dn.block(0, 0).map(|b| b.lsize).unwrap_or(u64::MAX), dn.block(0, 0).map(|b| b.is_hole()).unwrap_or(true)
+        );
 
         // Capture the dnode record, and refresh `used`, so the durable record
         // reflects the write.
@@ -522,8 +530,16 @@ impl Objset {
         if bp.is_hole() {
             return Ok(vec![0u8; dn.dblksz() as usize]);
         }
-        arc.read(dn.bookmark(0, blkid), &bp, txg, executor)
-            .map_err(zio_err)
+        match arc.read(dn.bookmark(0, blkid), &bp, txg, executor) {
+            Ok(data) => Ok(data),
+            Err(e) => {
+                crate::recv_dbg!(
+                    "TRC READ FAIL obj={} blkid={} os={} bp(off={}/lsize={}/lvl={}/hole={}) err={:?}",
+                    objid, blkid, self.id, bp.blk_dva[0].offset, bp.lsize, bp.level, bp.is_hole(), e
+                );
+                Err(zio_err(e))
+            }
+        }
     }
 
     /// Decode an embedded block pointer (`SPA_FEATURE_EMBEDDED_DATA`) for a
@@ -935,6 +951,22 @@ impl Objset {
             .expect("object present in the registry")
             .clone();
         let freed = dn.free_range(off, len);
+        if freed.is_empty() {
+            // A free that freed nothing (a zero-length range, or a range
+            // covering no allocated block) is a pure no-op in C:
+            // `dmu_free_long_range_impl` runs its body only under
+            // `while (length != 0)` (dmu.c:1056), and `dnode_free_range`
+            // returns without dirtying the dnode when the range holds no
+            // allocated block (dnode.c:2265) — so C performs no
+            // `dnode_sync` and writes no dnode record. That distinction is
+            // load-bearing: re-serializing a bonus-holding dnode whose
+            // in-memory bptree is empty but whose on-disk record is not
+            // (the SA master — `load_blocks` early-returns on
+            // `dn_used == 0` and leaves the inline payload behind
+            // `nblk > 0`) would rewrite the record into the "cleaned" empty
+            // shape and destroy bytes C leaves untouched (X02-B).
+            return Ok(());
+        }
         // The dirty set for the sync (the C `dn_dirty_records`): the freed
         // level-0 blocks and their full ancestor chains (C `dnode_free_range`
         // marks the ancestor interiors for (re)serialization, then
@@ -959,6 +991,14 @@ impl Objset {
         }
         dn.dnode_sync(&dirty, &mut self.sb, arc, txg, executor)
             .map_err(|e| e)?;
+        crate::recv_dbg!(
+            "TRC free_range phys obj={} type={} blksz={} bonuslen={} nlvl={} nblk={} maxblkid={} used={} space={} top={} maxblk0={} bp0(lvl={}/off={}/lsize={}/hole={}) bp(0,0)(off={}/lsize={}/hole={})",
+            objid, dn.phys().dn_type, dn.phys().dblksz(), dn.phys().dn_bonuslen,
+            dn.phys().dn_nlevels, dn.phys().dn_nblkptr, dn.phys().dn_maxblkid, dn.phys().dn_used,
+            dn.space(true), dn.top_level(), dn.level_maxblkid(0),
+            dn.phys().blkptr(0).level, dn.phys().blkptr(0).blk_dva[0].offset, dn.phys().blkptr(0).lsize, dn.phys().blkptr(0).is_hole(),
+            dn.block(0, 0).map(|b| b.blk_dva[0].offset).unwrap_or(u64::MAX), dn.block(0, 0).map(|b| b.lsize).unwrap_or(u64::MAX), dn.block(0, 0).map(|b| b.is_hole()).unwrap_or(true)
+        );
         for (vdev, offset, size) in freed {
             self.sb.free_block(vdev, offset, size)?;
         }
@@ -1098,6 +1138,14 @@ impl Objset {
             .expect("object present in the registry")
             .clone();
         dn.rm_spill();
+        crate::recv_dbg!(
+            "TRC rm_spill phys obj={} type={} blksz={} bonuslen={} nlvl={} nblk={} maxblkid={} used={} space={} top={} maxblk0={} bp0(lvl={}/off={}/lsize={}/hole={}) bp(0,0)(off={}/lsize={}/hole={})",
+            objid, dn.phys().dn_type, dn.phys().dblksz(), dn.phys().dn_bonuslen,
+            dn.phys().dn_nlevels, dn.phys().dn_nblkptr, dn.phys().dn_maxblkid, dn.phys().dn_used,
+            dn.space(true), dn.top_level(), dn.level_maxblkid(0),
+            dn.phys().blkptr(0).level, dn.phys().blkptr(0).blk_dva[0].offset, dn.phys().blkptr(0).lsize, dn.phys().blkptr(0).is_hole(),
+            dn.block(0, 0).map(|b| b.blk_dva[0].offset).unwrap_or(u64::MAX), dn.block(0, 0).map(|b| b.lsize).unwrap_or(u64::MAX), dn.block(0, 0).map(|b| b.is_hole()).unwrap_or(true)
+        );
         self.refresh_used();
         let dnode_bytes = dn.phys().to_bytes();
         let offset = dn.dnode_offset;
@@ -2301,6 +2349,73 @@ mod tests {
         assert_eq!(dn2.phys().dn_used, 0, "the refreshed record survives");
         assert_eq!(dn2.phys().dn_bonuslen as usize, 320);
         assert!(dn2.phys().blkptr(0).is_hole());
+    }
+
+    #[test]
+    fn free_that_frees_nothing_does_not_rewrite_the_record() {
+        // C `dmu_free_long_range_impl` runs its body under
+        // `while (length != 0)` (dmu.c:1056), and `dnode_free_range` returns
+        // without dirtying when the range holds no allocated block
+        // (dnode.c:2265): a free that freed nothing does no `dnode_sync` and
+        // writes no dnode record. That is load-bearing for a bonus-holding
+        // dnode whose in-memory bptree is drained but whose record is not
+        // (the C SA-master shape — `nblk > 0`, `dn_used == 0`, the inline
+        // payload behind the bonus): re-serializing would rewrite the record
+        // into the "cleaned" empty shape and destroy bytes C leaves
+        // untouched (X02-B).
+        let a = arc();
+        let dev = dev();
+        let mut os = Objset::create(VDEV, DBLKSZ).expect("create");
+        os.create_object(
+            304,
+            DBLKSZ,
+            ot::SA_MASTER_NODE,
+            ot::SA,
+            &[0xABu8; 256],
+            TXG,
+            &dev,
+        )
+        .expect("create_object");
+        // A drained, bonus-holding dnode (the C SA-master shape): the block
+        // is freed — the record keeps the hole slot (`nblk > 0`, `used == 0`)
+        // and the bonus.
+        os.write(304, 0, vec![0x5Au8; DBLKSZ as usize], TXG, &a, &dev)
+            .expect("write");
+        os.free_range(304, 0, DBLKSZ, TXG, &a, &dev).expect("drain");
+        let dn = os.dnodes.get(&304).expect("object");
+        assert_eq!(dn.phys().dn_nblkptr, 1, "the drained record keeps nblk");
+        assert_eq!(dn.phys().dn_used, 0);
+        assert_eq!(dn.phys().dn_bonuslen as usize, 256);
+        let before = dn.phys().to_bytes();
+        let free_before = os.free_space();
+
+        // A zero-length free is a no-op (C `while (length != 0)`): the record
+        // is byte-identical, and no pool space moves.
+        os.free_range(304, 0, 0, TXG, &a, &dev)
+            .expect("zero-length free");
+        let dn = os.dnodes.get(&304).expect("object");
+        assert_eq!(dn.phys().to_bytes(), before, "the record is byte-identical");
+        assert_eq!(os.free_space(), free_before, "no space moved");
+
+        // A past-EOF free (nothing to free) is a no-op too (C
+        // `dnode_free_range` returns without dirtying).
+        os.free_range(304, 2 * DBLKSZ, DBLKSZ, TXG, &a, &dev)
+            .expect("past-EOF free");
+        let dn = os.dnodes.get(&304).expect("object");
+        assert_eq!(dn.phys().to_bytes(), before, "the record is byte-identical");
+        assert_eq!(os.free_space(), free_before, "no space moved");
+
+        // Durable: the record survives a close → reopen byte-identical.
+        let id = os.id();
+        let sb = os.close();
+        let a2 = arc();
+        let os2 = Objset::open(sb, &a2, id, TXG, &dev).expect("open");
+        let dn2 = os2.dnodes.get(&304).expect("object durable");
+        assert_eq!(
+            dn2.phys().to_bytes(),
+            before,
+            "the durable record is byte-identical"
+        );
     }
 
     #[test]

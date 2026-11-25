@@ -115,7 +115,11 @@ impl Dnode {
         inner.dirty = true;
     }
 
-    /// Remove the spill slot (C `dnode_rm_spill`).
+    /// Remove the spill slot (C `dnode_rm_spill` + `dnode_sync`'s spill kill):
+    /// clear `DNODE_FLAG_SPILL_BLKPTR`. A dnode without the flag (the slot is
+    /// bonus / padding, not a blkptr) is left byte-identical — C kills the
+    /// spill only when the flag is set, and even then never zeroes the slot
+    /// bytes.
     pub fn rm_spill(&self) {
         let mut inner = self.inner.lock();
         inner.phys.rm_spill();
