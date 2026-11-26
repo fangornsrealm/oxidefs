@@ -127,11 +127,7 @@ impl PoolExecutor {
         let dva = zio.bp().blk_dva[0];
         let vdev = if dva.is_empty() { 0 } else { dva.vdev };
         match self.tops.get(vdev as usize) {
-            Some(range) =>
-            {
-                #[cfg(not(feature = "no_std"))]
-                Ok(*range)
-            }
+            Some(range) => Ok(*range),
             None => Err(ZioError::Io),
         }
     }

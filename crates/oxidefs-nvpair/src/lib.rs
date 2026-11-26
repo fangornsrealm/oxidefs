@@ -51,6 +51,8 @@
 extern crate alloc;
 
 use alloc::string::String;
+use alloc::string::ToString;
+use alloc::vec;
 use alloc::vec::Vec;
 
 // ─────────────────────────────────────────────────────────────────────
@@ -110,23 +112,69 @@ pub const DATA_TYPE_DOUBLE: i32 = 27;
 // ─────────────────────────────────────────────────────────────────────
 
 /// Errors that can occur during nvlist pack/unpack.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+///
+/// The std build gets its `Display` / `Error` impls from `thiserror` (a
+/// `std`-linked crate). The `no_std` / in-kernel build cannot link `thiserror`
+/// (its `aserror` module references `std::error::Error`, and its derive
+/// expands to `impl std::error::Error`), so the impls are hand-written
+/// against `core::error::Error` (stable since Rust 1.81). Both builds expose
+/// the identical API.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(feature = "no_std"), derive(thiserror::Error))]
 pub enum NvpairError {
-    #[error("buffer too short: need {need} bytes, have {have}")]
+    #[cfg_attr(
+        not(feature = "no_std"),
+        error("buffer too short: need {need} bytes, have {have}")
+    )]
     BufferTooShort { need: usize, have: usize },
 
-    #[error("invalid nvpair size {size} at offset {offset}")]
+    #[cfg_attr(
+        not(feature = "no_std"),
+        error("invalid nvpair size {size} at offset {offset}")
+    )]
     InvalidPair { size: usize, offset: usize },
 
-    #[error("unsupported encoding {0} (only native=0 is supported)")]
+    #[cfg_attr(
+        not(feature = "no_std"),
+        error("unsupported encoding {0} (only native=0 is supported)")
+    )]
     UnsupportedEncoding(u8),
 
-    #[error("endianness mismatch: packed {packed}, host {host}")]
+    #[cfg_attr(
+        not(feature = "no_std"),
+        error("endianness mismatch: packed {packed}, host {host}")
+    )]
     EndiannessMismatch { packed: u8, host: u8 },
 
-    #[error("unsupported data type {0}")]
+    #[cfg_attr(not(feature = "no_std"), error("unsupported data type {0}"))]
     UnsupportedType(i32),
 }
+
+#[cfg(feature = "no_std")]
+impl core::fmt::Display for NvpairError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            NvpairError::BufferTooShort { need, have } => {
+                write!(f, "buffer too short: need {need} bytes, have {have}")
+            }
+            NvpairError::InvalidPair { size, offset } => {
+                write!(f, "invalid nvpair size {size} at offset {offset}")
+            }
+            NvpairError::UnsupportedEncoding(e) => {
+                write!(f, "unsupported encoding {e} (only native=0 is supported)")
+            }
+            NvpairError::EndiannessMismatch { packed, host } => {
+                write!(f, "endianness mismatch: packed {packed}, host {host}")
+            }
+            NvpairError::UnsupportedType(t) => {
+                write!(f, "unsupported data type {t}")
+            }
+        }
+    }
+}
+
+#[cfg(feature = "no_std")]
+impl core::error::Error for NvpairError {}
 
 // ─────────────────────────────────────────────────────────────────────
 // NvpairValue

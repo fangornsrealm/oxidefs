@@ -97,12 +97,13 @@ RUSTFLAGS     ?= --cfg kmod_kver_major=\"$(KVER_MAJOR)\" --cfg kmod_kver_minor=\
 OX_CFLAGS ?= -DKMOD_KVER_MAJOR=$(KVER_MAJOR) -DKMOD_KVER_MINOR=$(KVER_MINOR)
 
 # ─────────────────────────────────────────────────────────────────────
-# E0.1 engine closure (Part B §2.1): the OxideFS `no_std` engine crates
+# E0.1 engine closure (Part B §2.1): the OxideFS `no_std` engine closure
 # compiled against this tree's prebuilt `core` rmeta by `rust/build-libs.sh`
-# (std `alloc` from rust-src + vendored serde + the `libc` errno shim +
-# `oxidefs-core`). Output lives per-tree under `rust/oxlibs-<tree>` so a
+# (std `alloc` from rust-src + vendored serde + the `libc` errno shim + the
+# crypto / checksum / compression third-party chain + the six oxidefs
+# crates). Output lives per-tree under `rust/oxlibs-<tree>` so a
 # matrix run builds each tree's closure once and reuses it afterwards
-# (the script is idempotent: existing outputs are skipped).
+# (the script is idempotent: existing, still-fresh outputs are skipped).
 #
 # The rlibs are injected into the module's rustc invocation by *appending*
 # to `RUSTFLAGS_MODULE` (the same channel the KVER cfg surface already uses):
@@ -111,11 +112,46 @@ OX_CFLAGS ?= -DKMOD_KVER_MAJOR=$(KVER_MAJOR) -DKMOD_KVER_MINOR=$(KVER_MINOR)
 # proc-macro, alloc) resolves without E0463.
 # ─────────────────────────────────────────────────────────────────────
 OXLDIR     := $(abspath $(PWD)/rust/oxlibs-$(notdir $(abspath $(KDIR))))
+# One `--extern` per crate in the engine closure (name -> `lib<name>.rlib`),
+# so the module (and any engine crate it names) resolves every extern without
+# depending on search-path discovery; the two `-L`s resolve *metadata*
+# dependencies of loaded rlibs (serde -> serde_core -> serde_derive proc-macro,
+# the crypto chain's recorded deps), which `--extern` does not cover.
 OX_ENGINE_RUSTFLAGS := \
-    --extern oxidefs_core=$(OXLDIR)/liboxidefs_core.rlib \
     --extern alloc=$(OXLDIR)/liballoc.rlib \
+    --extern oxidefs_core=$(OXLDIR)/liboxidefs_core.rlib \
     --extern serde=$(OXLDIR)/libserde.rlib \
+    --extern serde_core=$(OXLDIR)/libserde_core.rlib \
     --extern libc=$(OXLDIR)/liblibc.rlib \
+    --extern log=$(OXLDIR)/liblog.rlib \
+    --extern typenum=$(OXLDIR)/libtypenum.rlib \
+    --extern generic_array=$(OXLDIR)/libgeneric_array.rlib \
+    --extern subtle=$(OXLDIR)/libsubtle.rlib \
+    --extern block_buffer=$(OXLDIR)/libblock_buffer.rlib \
+    --extern crypto_common=$(OXLDIR)/libcrypto_common.rlib \
+    --extern digest=$(OXLDIR)/libdigest.rlib \
+    --extern cfg_if=$(OXLDIR)/libcfg_if.rlib \
+    --extern cpufeatures=$(OXLDIR)/libcpufeatures.rlib \
+    --extern sha2=$(OXLDIR)/libsha2.rlib \
+    --extern hmac=$(OXLDIR)/libhmac.rlib \
+    --extern hkdf=$(OXLDIR)/libhkdf.rlib \
+    --extern lz4_flex=$(OXLDIR)/liblz4_flex.rlib \
+    --extern opaque_debug=$(OXLDIR)/libopaque_debug.rlib \
+    --extern inout=$(OXLDIR)/libinout.rlib \
+    --extern cipher=$(OXLDIR)/libcipher.rlib \
+    --extern aes=$(OXLDIR)/libaes.rlib \
+    --extern ctr=$(OXLDIR)/libctr.rlib \
+    --extern aead=$(OXLDIR)/libaead.rlib \
+    --extern universal_hash=$(OXLDIR)/libuniversal_hash.rlib \
+    --extern polyval=$(OXLDIR)/libpolyval.rlib \
+    --extern ghash=$(OXLDIR)/libghash.rlib \
+    --extern aes_gcm=$(OXLDIR)/libaes_gcm.rlib \
+    --extern oxidefs_nvpair=$(OXLDIR)/liboxidefs_nvpair.rlib \
+    --extern oxidefs_kernel=$(OXLDIR)/liboxidefs_kernel.rlib \
+    --extern oxidefs_safe=$(OXLDIR)/liboxidefs_safe.rlib \
+    --extern oxidefs_zstd=$(OXLDIR)/liboxidefs_zstd.rlib \
+    --extern oxidefs_zfs=$(OXLDIR)/liboxidefs_zfs.rlib \
+    --extern oxidefs_kmod_adapter=$(OXLDIR)/liboxidefs_kmod_adapter.rlib \
     -L $(OXLDIR) -L $(OXLDIR)/host/target/release/deps
 
 # ─────────────────────────────────────────────────────────────────────

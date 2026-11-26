@@ -497,7 +497,7 @@ impl Spa {
                 continue;
             }
             if self.dsl.feature_enable(f.guid, txg)? {
-                enabled.push(crate::dsl::feature::feature_uname(f.guid).to_owned());
+                enabled.push(String::from(crate::dsl::feature::feature_uname(f.guid)));
             }
         }
         if !enabled.is_empty() {

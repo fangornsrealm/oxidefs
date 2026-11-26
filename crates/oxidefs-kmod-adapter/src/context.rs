@@ -41,6 +41,8 @@ use oxidefs_kernel::sync::{Arc, Mutex};
 use alloc::collections::BTreeMap;
 #[cfg(feature = "no_std")]
 use alloc::string::{String, ToString};
+#[cfg(feature = "no_std")]
+use alloc::vec::Vec;
 
 #[cfg(not(feature = "no_std"))]
 use std::collections::BTreeMap;

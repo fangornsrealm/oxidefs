@@ -7,6 +7,7 @@ use core::sync::atomic::{
 };
 
 use alloc::boxed::Box;
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 

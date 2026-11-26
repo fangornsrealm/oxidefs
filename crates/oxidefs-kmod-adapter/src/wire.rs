@@ -52,8 +52,6 @@ use oxidefs_core::{Error, OxideResult};
 use oxidefs_nvpair::{Nvlist, NvpairError};
 
 #[cfg(feature = "no_std")]
-use alloc::string::String;
-#[cfg(feature = "no_std")]
 use alloc::vec::Vec;
 
 #[cfg(not(feature = "no_std"))]

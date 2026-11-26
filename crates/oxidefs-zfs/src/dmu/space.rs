@@ -33,6 +33,7 @@
 use core::mem;
 
 use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::vec::Vec;
 
 use oxidefs_core::{Error, OxideResult, Txg};
 use oxidefs_kernel::sync::{Arc, Mutex};
