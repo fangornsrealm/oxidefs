@@ -260,7 +260,26 @@ lc_interop_ox2z() {
     return 12
 }
 
-# ── the cell ─────────────────────────────────────────────────────────────
+# ── the cell ─────────────────────────────────────────────────────────────────
+# lc_mkleg <path> <size_bytes> — a SPARSE leg file (truncate; dd fallback).
+# The legs are the realistic-fleet matrix (see below): TB-scale where the
+# engine work is block-based (create/add/scrub/locate are size-independent),
+# and 64G for the single cell's base+attach pair (oxide's MVP RESILVER copies
+# the ENTIRE data region — 64G is the largest full-region copy that fits in
+# this host's scratch space; C's RESILVER is allocation-based, so it sees a
+# ~155 MB/s vs full-size asymmetry — recorded as a finding in 17_PLAN_K7.md).
+# 8 TiB is the hard max here: this host's ext4 per-file ceiling (16T/30T →
+# "File too large") — the plan's 30 TB legs are documented deviations.
+lc_mkleg() { # <path> <size_bytes>
+    local p="$1" sz="$2"
+    if command -v truncate >/dev/null 2>&1; then
+        truncate -s "$sz" "$p" || fail "mkleg $p: truncate -s $sz"
+    else
+        dd if=/dev/zero of="$p" bs=1M count=$((sz / 1048576)) status=none \
+            || fail "mkleg $p: dd $((sz / 1048576)) MiB"
+    fi
+}
+
 # run_cell <vdev> <builder> — one full registry pass + the interop phase.
 # Returns 0 (PASS) / non-zero (FAIL; the row is already recorded).
 run_cell() {
@@ -273,13 +292,13 @@ run_cell() {
     local tag="${b}"; [ "$b" = ox ] && tag=oxide
     BACKEND="$tag"
     LC_VDEV="$vdev"
-    local legs extra
+    local legs
     case "$vdev" in
-        single) legs=1; extra=1 ;;
-        mirror) legs=2; extra=2 ;;
-        raidz1) legs=3; extra=3 ;;
-        raidz2) legs=4; extra=4 ;;
-        raidz3) legs=5; extra=5 ;;
+        single) legs=1 ;;
+        mirror) legs=2 ;;
+        raidz1) legs=3 ;;
+        raidz2) legs=4 ;;
+        raidz3) legs=5 ;;
     esac
     DEVS_STR=""
     local i
@@ -287,7 +306,9 @@ run_cell() {
         DEVS_STR="$DEVS_STR $CELL_DIR/leg_${i}.img"
     done
     if [ "$vdev" = single ]; then
-        EXTRA_STR="$CELL_DIR/leg_attach.img"
+        # attach leg (leg_attach.img) + the add_mixed_size_vdevs pair:
+        # leg_add_0.img = 2T "SSD", leg_add_1.img = 8T "HDD".
+        EXTRA_STR="$CELL_DIR/leg_attach.img $CELL_DIR/leg_add_0.img $CELL_DIR/leg_add_1.img"
     else
         EXTRA_STR=""
         for i in $(seq 0 $((legs - 1))); do
@@ -312,14 +333,31 @@ run_cell() {
         mkdir -p "$OFS_ROOT_DIR"
     fi
     : > "$FP_SCRUB"
+    # The leg-size matrix (2026-11-26; sparse — real blocks only where
+    # data/metadata lands, and teardown is an instant rm -rf):
+    #   single: 64G base + 64G attach (RESILVER full-region copy budget)
+    #           + 2T/8T add pair (add_mixed_size_vdevs)
+    #   mirror: 2T + 8T base (C create/add need -f) + 2T + 8T add
+    #   raidzN: 8T x N base + 8T x N add
+    local GiB=$((1024 ** 3)) TiB=$((1024 ** 4)) sz
     for i in $(seq 0 $((legs - 1))); do
-        dd if=/dev/zero of="$CELL_DIR/leg_${i}.img" bs=1M count=128 status=none
+        case "$vdev" in
+            single)  sz=$((64 * GiB)) ;;
+            mirror)  [ "$i" = 0 ] && sz=$((2 * TiB)) || sz=$((8 * TiB)) ;;
+            raidz*)  sz=$((8 * TiB)) ;;
+        esac
+        lc_mkleg "$CELL_DIR/leg_${i}.img" "$sz"
     done
     if [ "$vdev" = single ]; then
-        dd if=/dev/zero of="$CELL_DIR/leg_attach.img" bs=1M count=128 status=none
+        lc_mkleg "$CELL_DIR/leg_attach.img" "$((64 * GiB))"
+        lc_mkleg "$CELL_DIR/leg_add_0.img" "$((2 * TiB))"
+        lc_mkleg "$CELL_DIR/leg_add_1.img" "$((8 * TiB))"
     else
         for i in $(seq 0 $((legs - 1))); do
-            dd if=/dev/zero of="$CELL_DIR/leg_add_${i}.img" bs=1M count=128 status=none
+            lc_mkleg "$CELL_DIR/leg_add_${i}.img" "$(case "$vdev" in
+                mirror) [ "$i" = 0 ] && printf '%s' $((2 * TiB)) || printf '%s' $((8 * TiB)) ;;
+                raidz*) printf '%s' $((8 * TiB)) ;;
+            esac)"
         done
     fi
     export BACKEND LC_VDEV POOL CELL CELL_DIR DEVS_STR EXTRA_STR ALTROOT OFS_ROOT_DIR FP_FILE FP_SCRUB
@@ -382,13 +420,33 @@ run_cell() {
             "${SUDO[@]}" timeout 60 zpool destroy "$POOL" 2>/dev/null || true
         fi
     fi
-    if [ "$rc" -ne 0 ]; then
-        printf '  (artifacts left for forensics: %s)\n' "$CELL_DIR"
+    case "$rc" in
+        0|11|12|20)
+            # Persist the fingerprint BEFORE the cell dir goes (or stays)
+            # — the cross-cell parity below compares these copies. rc
+            # 11/12/20 are PASS-with-recorded-gap/expected-fail cells (z2ox
+            # wedge GAP, K8a-closure PASS, EXPECTED-FAIL) — their final
+            # state is EXACTLY what the state-parity row must compare
+            # (previously only rc 0 persisted, so multi-top cells' parity
+            # was always SKIP — the 2026-11-25 "parity-mirror state-parity
+            # SKIP").
+            [ -f "$FP_FILE" ] && cp "$FP_FILE" "$RESULTS/fp_$CELL.txt"
+            ;;
+        *)
+            printf '  (artifacts left for forensics: %s)\n' "$CELL_DIR"
+            ;;
+    esac
+    # A C-poisoned cell (the z2ox multi-top wedge — the C teardown above
+    # was skipped; a C re-import of those images PANICS) keeps its images
+    # for forensics; every other completed cell's scratch dir goes (sparse
+    # TB legs → instant rm -rf; only the data blocks are real disk).
+    if [ -f "$RESULTS/gaps_$CELL.txt" ] \
+        && grep -qs 'z2ox-multi-top-c-reimport-wedge' "$RESULTS/gaps_$CELL.txt"; then
+        printf '  (artifacts kept — C-poisoned images: %s)\n' "$CELL_DIR"
     else
-        # Persist the fingerprint BEFORE the cell dir goes — the
-        # cross-cell parity below compares these copies.
-        [ -f "$FP_FILE" ] && cp "$FP_FILE" "$RESULTS/fp_$CELL.txt"
-        rm -rf "$CELL_DIR" 2>/dev/null || true
+        case "$rc" in
+            0|11|12|20) rm -rf "$CELL_DIR" 2>/dev/null || true ;;
+        esac
     fi
     # The gap rows (documented oxide gaps — the cell completed; recorded,
     # not FAILed; flip to green when the defects are fixed).
@@ -424,6 +482,11 @@ run_cell() {
 # ── the matrix ───────────────────────────────────────────────────────────
 FAILS=0
 for vdev in "${VDEV_TYPES[@]}"; do
+    # Prune the PREVIOUS run's fingerprints before the cells of this vdev
+    # run: if a cell FAILs this run (no fingerprint persisted), the
+    # state-parity row must be SKIP — not a PASS/FAIL computed against a
+    # stale fingerprint of an older build/matrix.
+    rm -f "$RESULTS/fp_lc_${vdev}_ox.txt" "$RESULTS/fp_lc_${vdev}_zfs.txt"
     for builder in oxide zfs; do
         cell="lc_${vdev}_$([ "$builder" = oxide ] && echo ox || echo zfs)"
         [ -n "$CELL_FILTER" ] && [ "$cell" != "$CELL_FILTER" ] && continue

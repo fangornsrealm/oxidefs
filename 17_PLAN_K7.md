@@ -934,6 +934,96 @@ moved to the bridge the same day.
 
 ### 2.10 Harness drivers P07–P09 (K7-10)
 
+- **Status (2026-11-26, cont'd):** `opool add` is now in the **full-lifecycle
+suite** — the new op **`add_mixed_size_vdevs`** (single cell
+  only, after `scrub_after_attach`): the attached mirror gets **two bare
+  single tops of DIFFERENT sizes** (2T "SSD" + 8T "HDD" mixed fleet). C
+  parity asserted: bare-single-on-mirror is refused without `-f`
+  ("mismatched replication level", the P08 contract), accepted with `-f`;
+  oxide accepts both; topology (mirror + 2 device-path tops ONLINE) + data
+  intact on both backends. The op registry is now **35 ops** (Rust
+  `OP_STEPS` + `op_registry_shape` + README + both `lc_ops_for` sequences
+  updated together — the drift check hard-fails otherwise). Companion
+  changes, all verified by probe first:
+  - **Leg-size matrix** (`lc_mkleg`, sparse `truncate`): single 64G base/
+    attach + 2T/8T add; mirror 2T+8T base and add (C `create`/`add` need
+    `-f` — "mirror contains devices of different sizes"; mirror size = min
+    leg, both backends); raidzN 8T×N. **8 TiB is this host's ext4
+    per-file ceiling** (16T/30T → "File too large") — the plan's 30 TB
+    legs are a documented, machine-forced deviation.
+  - **Single base/attach = 64G, not TB-scale (finding):** oxide's MVP
+    RESILVER copies the **entire data region** (4 MiB quantum "safe
+    over-copy"), measured ~155 MB/s in the debug build (2 GB attach =
+    12.85 s `opool wait` ⇒ 64G ≈ 7 min); C's RESILVER is
+    **allocation-based** (2 GB attach copied only 192–254K blocks). The
+    asymmetry is real (oxide over-copies empty space) but safe; full-region
+    parity is the K8b refinement. 64G is the largest full-region copy that
+    fits in the host's scratch space; all other cells are TB-scale.
+  - **`lc_locate_scrub_block` rewritten**: the old 4–128 MiB windowed scan
+    misses the data block on TB legs (first data block at ~16.004 GiB —
+    the 16 GiB metaslab region, bottom-up allocation; C and oxide alike).
+    It now walks **data extents only** (SEEK_DATA/SEEK_HOLE over the
+    sparse leg; 32 MiB/extent, 2 GiB/leg caps; needle ladder
+    4096/2048/1024/512 unchanged) — found the block in the first 4
+    extents on both C and oxide 8T legs.
+  - **Fingerprint persistence fix**: the fingerprint was persisted only
+    for rc 0, but zfs multi-top cells end at rc 20 (the
+    `z2ox-multi-top-c-reimport-wedge` GAP) — their state-parity row was
+    **always SKIP** (confirmed 2026-11-25: `parity-mirror state-parity
+    SKIP`, `fp_lc_mirror_zfs.txt` missing). Now persisted for rc ∈
+    {0, 11, 12, 20}; C-poisoned cells still keep their images for
+    forensics (C teardown skipped — a C re-import of those images PANICS).
+  - `lc_wait_scan_zfs` deadline 120 s → 300 s (C attach is allocation-
+    based, so this is headroom; TB-scale create/import must not race a
+    slow first sync).
+  - Rust mirror (`lifecycle_parity.rs`): `lifecycle_single` drives the
+    new op (two different-size `opool add`s + topology + data-intact
+    asserts); `new_cell("single")` returns the add legs; the mirror cell's
+    base+add legs are mixed-size (128 MiB + 256 MiB) mirroring the shell
+    matrix; Rust legs stay MiB-scale (the shell suite carries the TB
+    scale). `lifecycle_features.sh` / `lifecycle_stepwise.sh` stay at
+    128 MiB (block-based; documented in the suite README).
+
+- **64 GiB single cell: deterministic checksum corruption — root-caused +
+  fixed (2026-11-26).** `lc_single_ox` (the only cell with a >32 GiB leg)
+  failed deterministically at `create d5/inner/x` with "data corrupt or
+  checksum mismatch" (Fletcher4); the 128 MiB cell passed. The capture
+  (bisect dir under `results/`) confirmed a **cross-process
+double-allocation**: `mkdir d5` and `mkdir d5/inner` both claimed
+  metaslab-64+ ranges and the second op's ZAP write physically clobbered
+  the first op's live dnode. The canary was `P07AB_CRS decode ...
+  fetched=` growing per import and then **saturating at exactly 64**.
+  - **Root cause (definitive):** `Objset::read` returns **one block per
+    call**, and the C-import seam read the `metaslab_array` body (one LE
+    u64 per metaslab, in 512 B blocks) with a **block-0-only read** in
+    `c_root_superblock` — and `fetch_space_maps` had the same shape for
+    multi-block space-map bodies (latent). Past **64 metaslabs** (vdev
+    > 32 GiB, `ms_shift = 29`) the body spans 2+ blocks and entries 64+
+    were silently dropped → metaslabs 64+ re-imported as all-free → the
+    next sync re-handed out their allocated bytes. The real boundary is
+    **array entry 64** (the second array block), NOT "asize ≥ 2³⁵"
+    (ms64 happens to start at asize 32 GiB in this geometry — coincidence);
+    the metaslab stride here is **512 MiB**, not 32 MiB; the pool's
+    `count = 127` metaslabs is correct floor geometry and
+    `decode_from_array`'s length check is load-bearing (the on-disk array
+    was complete — the *read* was truncated). Double-allocation was the
+    *symptom*; the allocator and the persist side (`sync_space_maps`)
+    were innocent.
+  - **Fix:** both croot.rs sites now loop `mos.read(obj, blkid)` until the
+    known body length is reached (the metaslab-array read computes
+    `count = (vdev_size >> ms_shift)` first; `fetch_space_maps` reads until
+    `smp_length`), matching the existing log-spacemap import pattern.
+  - **Verification:** the 64 GiB bisect capture is ALL-OK and `fetched=`
+    continues past the old ceiling (66/69/72); K7 single cell PASS;
+    `cargo test --workspace` green (4090 passed). **Regression test:**
+    `commands/ofs/tests/high_metaslab_import.rs` (`high_metaslab_maps_
+survive_reimport`) — a 64 GiB sparse leg whose 32 `mkdir` ops cross the
+    64-map boundary plus the failing `d5/inner` tail; verified to FAIL on
+    the unfixed code (dies at `mkdir m20`, a clobbered dnode — the same
+    boundary window) and PASS with the fix (~26 s). Canary: if any future
+    change makes `fetched=` stop growing past 64 on a >32 GiB pool, this
+    bug class is back.
+
 - **Status (2026-10-02):** DONE and verified live on both backends
   (2026-10-02: `bash tests/parity/run.sh --backend=zfs` → **all 19 rows
   PASS** incl. P07/P08/P09; `--backend=oxide` → **all PASS** except

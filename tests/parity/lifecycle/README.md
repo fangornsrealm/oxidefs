@@ -20,7 +20,7 @@ then the suite asserts:
 |-----|-----------------|
 | `lifecycle` (per cell) | every op in the registry succeeds (or is a documented GAP) on that backend |
 | `state-parity-<vdev>` | the two cells' **final state is identical** — dataset tree, file inventory (size + md5), surviving snapshots, topology |
-| `interop-z2ox-<vdev>` | the **zfs-built pool is imported by OxideFS**, OxideFS reads the full state back, exports, and C re-imports + reads it (the L3x green bar) — single-top **GREEN**; multi-top (after `add_same_layout_vdev`): the OX-side round-trip is **GREEN** (K7-4, 7443f9a5), but the **C re-import after the OX round-trip is a 🔴 WEDGE hazard** (metaslab segment-overlap panic, live 2026-11-11; gap `z2ox-multi-top-c-reimport-wedge`) |
+| `interop-z2ox-<vdev>` | the **zfs-built pool is imported by OxideFS**, OxideFS reads the full state back, exports, and C re-imports + reads it (the L3x green bar) — single-top **GREEN**; multi-top (single after `add_mixed_size_vdevs`; mirror/raidz after `add_same_layout_vdev`): the OX-side round-trip is **GREEN** (K7-4, 7443f9a5), but the **C re-import after the OX round-trip is a 🔴 WEDGE hazard** (metaslab segment-overlap panic, live 2026-11-11; gap `z2ox-multi-top-c-reimport-wedge`) |
 | `interop-ox2z-<vdev>` | the **oxide-built pool is imported by C** — **ON by default**: bounded, dmesg-guarded, image-poisoning on wedge (the K8a closure bar, live GREEN 2026-11-11) |
 
 Status vocabulary (recorded to `results/summary.tsv`):
@@ -43,14 +43,58 @@ create_pool → create_dataset → mount → create_dirs → create_files
 
 then the **vdev-specific tail**:
 
-- `single`: `attach_second_leg` (the pool becomes a mirror) → `fingerprint`
+- `single`: `attach_second_leg` (the pool becomes a mirror) →
+  `scrub_after_attach` → `add_mixed_size_vdevs` (two bare single tops of
+  DIFFERENT sizes over the mirror) → `fingerprint`
 - `mirror` / `raidz*`: `corrupt_leg` → `import_pool` → `scrub_rebuild`
   → `add_same_layout_vdev` → `fingerprint`
 
-The union is **24 ops**. `lifecycle_run.sh` mechanically diffs this union
+The union is **35 ops**. `lifecycle_run.sh` mechanically diffs this union
 against the Rust `OP_STEPS` (between the `OP_STEPS-BEGIN` / `OP_STEPS-END`
 markers in `commands/ofs/tests/lifecycle_parity.rs`) — the two registries
 cannot silently drift.
+
+### The leg-size matrix (2026-11-26 — realistic fleet, sparse)
+
+Legs are `truncate`d sparse files (real blocks only where data/metadata
+lands; teardown is an instant `rm -rf`):
+
+| cell | base legs | attach leg | add legs |
+|------|-----------|------------|----------|
+| `single` | 1 × 64G | 1 × 64G | **2T + 8T** (`add_mixed_size_vdevs`) |
+| `mirror` | **2T + 8T** (C needs `-f`) | — | **2T + 8T** (C needs `-f`) |
+| `raidz1` | 8T × 3 | — | 8T × 3 |
+| `raidz2` | 8T × 4 | — | 8T × 4 |
+| `raidz3` | 8T × 5 | — | 8T × 5 |
+
+Documented deviations (both engine/machine-forced, recorded in
+`17_PLAN_K7.md` §2.10):
+
+- **8 TiB instead of the plan's 30 TB**: this host's ext4 per-file ceiling
+  is 8 TiB (`truncate -s 16T/30T` → "File too large").
+- **Single base/attach = 64G, not TB-scale**: oxide's MVP RESILVER copies
+  the ENTIRE data region (measured ~155 MB/s in the debug build — 64G ≈
+  7 min), while C's RESILVER is allocation-based (a 2 GB attach copies only
+  the allocated blocks, ~192–254K blocks). 64G is the largest full-region
+  copy that fits in this host's scratch space.
+- **The 64 GiB `single` cell is also the only cell past the import
+  threshold** of 64 metaslabs (64 GiB ÷ 512 MiB `ms_shift=29` metaslabs
+  = 127). A 2026-11-26 run of this cell exposed a deterministic
+  double-allocation (the C-import seam read the `metaslab_array` object
+  with a **single-block** `Objset::read`, silently dropping entries 64+ →
+  metaslabs 64+ re-imported as all-free → the next sync re-handed out
+  their allocated bytes — `create d5/inner/x` failed with "data corrupt
+  or checksum mismatch"). Fixed in `dsl/pool/croot.rs` (both body reads
+  now loop blocks until the known length); **regression test:**
+  `commands/ofs/tests/high_metaslab_import.rs`. Details:
+  `17_PLAN_K7.md` §2.10. The 128 MiB legs below the threshold have only
+  one metaslab — they can never catch this class of bug.
+
+The `lc_locate_scrub_block` locator walks **data extents only**
+(SEEK_DATA/SEEK_HOLE — the first data block sits at ~16 GiB on a TB leg,
+past any fixed window); the `lifecycle_features.sh` / `lifecycle_stepwise.sh`
+suites stay at 128 MiB legs (block-based; the TB scale is carried by the
+full-lifecycle suite above).
 
 ### The data-plane fixture (identical on both backends)
 
@@ -586,7 +630,7 @@ operation:
 |------|-----------|
 | `lifecycle_lib.sh` | shared helpers: status vocabulary, `lc_run`/`lc_run_c` (timeout + dmesg guard), `lc_opool`/`lc_ofs`, the fingerprint (`lc_write_fingerprint` + `lc_compare_fp`), the scrub-block locator |
 | `lifecycle_ops.sh` | **the op registry** — `lc_ops_for` (the sequences) + one `lc_op_<name>` per op (zfs/oxide branches) |
-| `lifecycle_run.sh` | the driver: registry consistency check, `run_cell` (fresh 128 MiB legs, per-cell pool, op pass, interop phase, teardown with forensic retention on FAIL), the interop phases, the matrix, `results/summary.tsv` |
+| `lifecycle_run.sh` | the driver: registry consistency check, `run_cell` (the leg-size matrix above via `lc_mkleg`, per-cell pool, op pass, interop phase, teardown with forensic retention on FAIL / C-poisoned cells), the interop phases, the matrix, `results/summary.tsv` |
 | `lifecycle_stepwise.sh` | the **stepwise binary-parity** driver: one op at a time, raw-image compare per step, first data-region divergence is the stop signal |
 | `lc_multiset.py` | md5 content-bag comparison of two images (placement vs content difference) |
 | `lc_blocks.py` | nonzero/non-label 4 KiB block enumeration grouped by content, with offsets + magic classification |

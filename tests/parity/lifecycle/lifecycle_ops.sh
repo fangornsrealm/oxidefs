@@ -14,9 +14,9 @@
 #   Rust OP_STEPS list, so the two cannot drift silently.
 #
 # VDEV-type applicability lives in lc_ops_for(): `single` runs
-# attach_second_leg; the redundant types (mirror / raidz1-3) run the
-# corrupt → import → scrub → add-same-layout dance (the user's requested
-# per-type op set).
+# attach → scrub → add-mixed-size-singles; the redundant types
+# (mirror / raidz1-3) run the corrupt → import → scrub → add-same-layout
+# dance (the user's requested per-type op set).
 . "$(dirname "${BASH_SOURCE[0]}")/lifecycle_lib.sh"
 
 # ── the ordered op sequences (per vdev type) ────────────────────────────
@@ -51,6 +51,7 @@ lc_ops_for() { # <vdev> → ordered op list on stdout
                 send_recv_force \
                 attach_second_leg \
                 scrub_after_attach \
+                add_mixed_size_vdevs \
                 fingerprint \
                 umount \
                 export_pool
@@ -124,7 +125,15 @@ lc_op_create_pool() {
         raidz3) spec=(raidz3 "${DEVS[0]}" "${DEVS[1]}" "${DEVS[2]}" "${DEVS[3]}" "${DEVS[4]}") ;;
     esac
     if [ "$BACKEND" = zfs ]; then
-        lc_run_c 60 "zpool create" zpool create -o altroot="$ALTROOT" "$POOL" "${spec[@]}"
+        if [ "$LC_VDEV" = mirror ]; then
+            # C parity: a mirror with legs of DIFFERENT sizes (the matrix's
+            # 2T "SSD" + 8T "HDD" fleet) is refused ("mirror contains devices
+            # of different sizes") unless forced with -f; the mirror's size
+            # is the MIN leg (2T) on both backends.
+            lc_run_c 60 "zpool create -f" zpool create -f -o altroot="$ALTROOT" "$POOL" "${spec[@]}"
+        else
+            lc_run_c 60 "zpool create" zpool create -o altroot="$ALTROOT" "$POOL" "${spec[@]}"
+        fi
         assert_rc 0 "$RC" "create $LC_VDEV pool $POOL"
     else
         case "$LC_VDEV" in
@@ -409,7 +418,11 @@ lc_op_destroy_snapshot_s2() {
 #   K6 (send/receive):           send_recv_full, send_recv_incremental,
 #                                send_recv_raw, send_recv_resume,
 #                                send_recv_force
-#   K7 (scrub/attach):           scrub_after_attach (single only)
+#   K7 (scrub/attach/add):      attach_second_leg + scrub_after_attach
+#                                (single only); add_mixed_size_vdevs
+#                                (single only); corrupt_leg / import_pool /
+#                                scrub_rebuild / add_same_layout_vdev
+#                                (redundant types)
 #
 # Reference protocols (byte-verified C-parity there):
 #   K5 — s04_holds / s06_recursive_snapshot / s07_defer_destroy / s02_clone
@@ -880,6 +893,58 @@ lc_op_scrub_after_attach() {
     ok "scrub_after_attach complete (K7: the new mirror scrubs clean)"
 }
 
+lc_op_add_mixed_size_vdevs() {
+    # single only: after attach the pool is a mirror — add TWO bare single
+    # tops of DIFFERENT sizes (the matrix's 2T "SSD" + 8T "HDD": a
+    # realistic mixed-fleet add). C-parity (P08): a bare single on a
+    # mirror pool is refused ("mismatched replication level") unless
+    # forced with -f; oxide accepts both cleanly.
+    [ "$LC_VDEV" = single ] || fail "add_mixed_size_vdevs on a $LC_VDEV pool (single only)"
+    [ ${#EXTRA_DEVS[@]} -ge 3 ] \
+        || fail "add_mixed_size_vdevs needs 3 EXTRA_DEVS (attach + 2 add legs), got ${#EXTRA_DEVS[@]}"
+    local small="${EXTRA_DEVS[1]}" big="${EXTRA_DEVS[2]}"
+    if [ "$BACKEND" = zfs ]; then
+        # The C contract, asserted: refused WITHOUT -f (P08 precedent).
+        lc_run_c 60 "zpool add (no -f)" zpool add "$POOL" "$small"
+        [ "$RC" -ne 0 ] \
+            || fail "C should refuse a bare single add on a mirror pool without -f"
+        ok "C parity: bare single add refused without -f ($(printf '%s' "$ERR" | head -n1))"
+        lc_run_c 60 "zpool add -f (SSD leg)" zpool add -f "$POOL" "$small"
+        assert_rc 0 "$RC" "zpool add -f $small (SSD leg)"
+        lc_run_c 60 "zpool add -f (HDD leg)" zpool add -f "$POOL" "$big"
+        assert_rc 0 "$RC" "zpool add -f $big (HDD leg)"
+        lc_run_c 20 "zpool status -v" zpool status -v "$POOL"
+        assert_contains "added single top (SSD) in the config tree" "$small" "$OUT"
+        assert_contains "added single top (HDD) in the config tree" "$big" "$OUT"
+    else
+        lc_opool add "$POOL" "$small"
+        assert_rc 0 "$RC" "opool add $small (SSD leg)"
+        lc_opool add "$POOL" "$big"
+        assert_rc 0 "$RC" "opool add $big (HDD leg)"
+        lc_opool status "$POOL"
+        assert_rc 0 "$RC" "status after add"
+        assert_contains "added single top (SSD) in the config tree" "$small" "$OUT"
+        assert_contains "added single top (HDD) in the config tree" "$big" "$OUT"
+        local n; n="$(printf '%s\n' "$OUT" | grep -cE '^[[:space:]]+mirror-[0-9]+[[:space:]]+ONLINE')"
+        [ "$n" = 1 ] || fail "topology: expected the mirror + 2 single tops, got $n ONLINE mirrors: $OUT"
+        ok "topology: mirror + 2 mixed-size single tops (all ONLINE)"
+    fi
+    # Data intact (the original mirror untouched).
+    if [ "$BACKEND" = zfs ]; then
+        local mp; mp="$(lc_zfs_mp)"
+        local md5; md5="$("${SUDO[@]}" md5sum "$mp/d1/file_a.txt" 2>/dev/null | cut -d' ' -f1)"
+        local want; want="$(lc_pattern lc-a 8192 | md5sum | cut -d' ' -f1)"
+        assert_eq "data intact after add" "$want" "$md5"
+    else
+        lc_ofs_read_md5 "$POOL/data" d1/file_a.txt
+        assert_rc 0 "$RC" "read d1/file_a.txt after add"
+        local md5; md5="$MD5"
+        local want; want="$(lc_pattern lc-a 8192 | md5sum | cut -d' ' -f1)"
+        assert_eq "data intact after add" "$want" "$md5"
+    fi
+    ok "add_mixed_size_vdevs complete (K7: mixed-fleet single tops added to the mirror)"
+}
+
 lc_op_attach_second_leg() {
     # single only: attach a fresh second leg — the pool becomes a mirror.
     [ "$LC_VDEV" = single ] || fail "attach_second_leg on a $LC_VDEV pool (single only)"
@@ -1079,8 +1144,15 @@ lc_op_add_same_layout_vdev() {
         raidz*) kw="$LC_VDEV" ;;   # both backends: raidz1|2|3 (parity matches the cell)
     esac
     if [ "$BACKEND" = zfs ]; then
-        lc_run_c 60 "zpool add" zpool add "$POOL" "$kw" "${legs[@]}"
-        assert_rc 0 "$RC" "zpool add $POOL $kw"
+        if [ "$LC_VDEV" = mirror ]; then
+            # C parity: a mirror of DIFFERENT-SIZED legs (the matrix's
+            # 2T + 8T fleet) is refused without -f (P08 precedent).
+            lc_run_c 60 "zpool add -f" zpool add -f "$POOL" "$kw" "${legs[@]}"
+            assert_rc 0 "$RC" "zpool add -f $POOL $kw"
+        else
+            lc_run_c 60 "zpool add" zpool add "$POOL" "$kw" "${legs[@]}"
+            assert_rc 0 "$RC" "zpool add $POOL $kw"
+        fi
         lc_run_c 20 "zpool status -v" zpool status -v "$POOL"
         assert_contains "added top vdev ($kw-1) in the config tree" "$kw-1" "$OUT"
         for d in "${legs[@]}"; do assert_contains "added leg $d in the config tree" "$d" "$OUT"; done
@@ -1120,9 +1192,11 @@ lc_op_fingerprint() {
 }
 
 # lc_wait_scan_zfs — poll `zpool status -v` until the active scan
-# (resilver) has quiesced (p09 / lib.sh convention).
+# (resilver) has quiesced (p09 / lib.sh convention). 300 s: the attach
+# leg is 64G (C's RESILVER is allocation-based so this is generous,
+# but the TB-scale legs' create/import must not race a slow first sync).
 lc_wait_scan_zfs() {
-    local pool="$1" deadline=$(( $(date +%s) + 120 ))
+    local pool="$1" deadline=$(( $(date +%s) + 300 ))
     while [ "$(date +%s)" -lt "$deadline" ]; do
         if ! "${SUDO[@]}" zpool status -v "$pool" 2>/dev/null | grep -qE 'in progress|resilvering'; then
             return 0

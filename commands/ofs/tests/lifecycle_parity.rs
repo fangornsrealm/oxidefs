@@ -58,11 +58,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 const EXE: &str = env!("CARGO_BIN_EXE_ofs");
-const LEG_BYTES: u64 = 128 * 1024 * 1024; // 128 MiB — the shell suite's leg size
+const LEG_BYTES: u64 = 128 * 1024 * 1024; // 128 MiB — the Rust mirror's base leg (the shell suite carries the TB scale)
 const SCRUB_BYTES: usize = 4 * 1024 * 1024; // zz_scrub.bin — the shell suite's size
 
 // OP_STEPS-BEGIN
 const OP_STEPS: &[&str] = &[
+    "add_mixed_size_vdevs",
     "add_same_layout_vdev",
     "attach_second_leg",
     "change_permissions",
@@ -1346,28 +1347,51 @@ fn new_cell(
         .tempdir()
         .expect("tempdir");
     let t = dir.path();
-    let mk = |name: String| {
+    // Legs are MiB-scaled (the shell suite carries the TB scale); the
+    // RATIO mirrors the shell matrix: single's add pair is 2T SSD + 8T HDD
+    // → 128 MiB + 512 MiB; the mirror cell is the 2T + 8T mixed fleet →
+    // 128 MiB + 256 MiB (C refuses both without -f; oxide accepts — the
+    // shell ops assert the C side).
+    let mk = |name: String, bytes: u64| {
         let p = t.join(name);
         let f = std::fs::File::create(&p).expect("create leg");
-        f.set_len(LEG_BYTES).expect("size leg");
+        f.set_len(bytes).expect("size leg");
         p
     };
     let (legs, add, attach) = match vdev {
         "single" => (
-            vec![mk("leg_0.img".into())],
-            vec![],
-            Some(mk("leg_attach.img".into())),
+            vec![mk("leg_0.img".into(), LEG_BYTES)],
+            // add_mixed_size_vdevs: two bare single tops of DIFFERENT sizes.
+            vec![
+                mk("leg_add_0.img".into(), LEG_BYTES),
+                mk("leg_add_1.img".into(), 4 * LEG_BYTES),
+            ],
+            Some(mk("leg_attach.img".into(), LEG_BYTES)),
         ),
+        "mirror" => {
+            let legs = vec![
+                mk("leg_0.img".into(), LEG_BYTES),
+                mk("leg_1.img".into(), 2 * LEG_BYTES),
+            ];
+            let add = vec![
+                mk("leg_add_0.img".into(), LEG_BYTES),
+                mk("leg_add_1.img".into(), 2 * LEG_BYTES),
+            ];
+            (legs, add, None)
+        }
         other => {
             let n = match other {
-                "mirror" => 2,
                 "raidz1" => 3,
                 "raidz2" => 4,
                 "raidz3" => 5,
                 _ => panic!("bad vdev {other}"),
             };
-            let legs: Vec<PathBuf> = (0..n).map(|i| mk(format!("leg_{i}.img"))).collect();
-            let add: Vec<PathBuf> = (0..n).map(|i| mk(format!("leg_add_{i}.img"))).collect();
+            let legs: Vec<PathBuf> = (0..n)
+                .map(|i| mk(format!("leg_{i}.img"), LEG_BYTES))
+                .collect();
+            let add: Vec<PathBuf> = (0..n)
+                .map(|i| mk(format!("leg_add_{i}.img"), LEG_BYTES))
+                .collect();
             (legs, add, None)
         }
     };
@@ -1381,7 +1405,7 @@ fn lifecycle_single() {
     if !opool_available() {
         return;
     }
-    let (tdir, root, legs, _add, attach) = new_cell("single");
+    let (tdir, root, legs, add, attach) = new_cell("single");
     let t = tdir.path();
     let pool = "lcrust_single";
     let fx = common_lifecycle("single", pool, t, &root, &legs);
@@ -1465,6 +1489,46 @@ fn lifecycle_single() {
         "after scrub: exactly 1 ONLINE mirror (scrubs clean):\n{st}"
     );
 
+    // add_mixed_size_vdevs (single only): the pool is a mirror now — add
+    // TWO bare single tops of DIFFERENT sizes (the shell matrix's 2T SSD
+    // + 8T HDD mixed fleet, MiB-scaled). C refuses both without -f
+    // ("mismatched replication level" — the shell op asserts the C side);
+    // oxide accepts them cleanly.
+    let small = &add[0];
+    let big = &add[1];
+    ok(
+        &run(&opool, &root, &["add", pool, small.to_str().unwrap()]),
+        "opool add (bare single top, small leg)",
+    );
+    ok(
+        &run(&opool, &root, &["add", pool, big.to_str().unwrap()]),
+        "opool add (bare single top, big leg)",
+    );
+    let st = run(&opool, &root, &["status", pool]);
+    ok(&st, "status after add");
+    let st = String::from_utf8_lossy(&st.stdout).into_owned();
+    assert!(
+        st.contains(small.to_str().unwrap()),
+        "added small single top present:\n{st}"
+    );
+    assert!(
+        st.contains(big.to_str().unwrap()),
+        "added big single top present:\n{st}"
+    );
+    let mirrors = st
+        .lines()
+        .filter(|l| {
+            let t = l.trim();
+            t.starts_with("mirror") && t.split_whitespace().nth(1) == Some("ONLINE")
+        })
+        .count();
+    assert_eq!(
+        mirrors, 1,
+        "topology: the mirror + 2 single tops (1 ONLINE mirror):\n{st}"
+    );
+    // Data intact (the original mirror untouched).
+    read_and_eq(&root, &fx.ds, "d1/file_a.txt", &lc_pattern("lc-a", 8192));
+
     // fingerprint + umount (no-op) + export_pool
     assert_final_state(&root, pool, &fx);
     ok(&run(&opool, &root, &["export", pool]), "opool export");
@@ -1523,11 +1587,11 @@ fn op_registry_shape() {
     // The op registry the driver cross-checks against the shell suite.
     assert_eq!(
         OP_STEPS.len(),
-        34,
-        "the op registry has 34 ops (the shell lc_ops_for union)"
+        35,
+        "the op registry has 35 ops (the shell lc_ops_for union)"
     );
     let set: std::collections::BTreeSet<_> = OP_STEPS.iter().copied().collect();
-    assert_eq!(set.len(), 34, "OP_STEPS is unique");
+    assert_eq!(set.len(), 35, "OP_STEPS is unique");
     let mut sorted = OP_STEPS.to_vec();
     sorted.sort_unstable();
     assert_eq!(sorted, OP_STEPS.to_vec(), "OP_STEPS is sorted");

@@ -282,7 +282,7 @@ lc_fp_walk_files_oxide() {
 lc_fp_topology() {
     local base total tops
     case "$LC_VDEV" in
-        single) base=1;  total=2; tops=1 ;;   # attach_second_leg: 1 → mirror
+        single) base=1;  total=4;  tops=3 ;;   # attach: 1→mirror; add_mixed_size_vdevs: +2 singles
         mirror) base=2;  total=4; tops=2 ;;   # add_same_layout: +mirror
         raidz1) base=3;  total=6; tops=2 ;;   # add_same_layout: +raidz1
         raidz2) base=4;  total=8; tops=2 ;;
@@ -370,10 +370,10 @@ $sb"
 # ── the scrub-corruption pattern (p07_scrub.sh, generalized) ────────────
 # The scrub-target payload (zz_scrub.bin) is incompressible (urandom), so
 # its first bytes are stored verbatim on the legs and can be located by
-# hex search (a metadata block can never match random bytes). Mirrors
-# p07 exactly (4 KiB window); the 512 B ladder + all-legs scan covers the
-# raidz stripe layout (a raidz block is distributed across its legs, so
-# the 4 KiB run may not appear contiguously on any single leg).
+# hex search (a metadata block can never match random bytes). The 512 B
+# ladder + all-legs scan covers the raidz stripe layout (a raidz block is
+# distributed across its legs, so the 4 KiB run may not appear contiguously
+# on any single leg).
 LC_LOCATED_LEG=""
 LC_LOCATED_OFF=""
 LC_CORRUPT_LEN=512
@@ -382,29 +382,64 @@ lc_locate_scrub_block() { # <ref_file> <leg1> [leg2...]
     local ref="$1"; shift
     # 2048 in the ladder: the raidz live probe located a 2048 B run (not
     # 4096) on a leg — the stripe layout splits longer runs.
-    local lens=(4096 2048 1024 512) len leg hex pos win w
-    # Search the WHOLE leg (128 MiB) in 16 MiB windows with 1 MiB overlap.
-    # The SPA label occupies the first ~4 MiB; the snapshot/clone/destroy
-    # COW sequence can relocate the data block anywhere past that (p07
-    # located it in [6,10] MiB with NO snapshot/clone — the full lifecycle
-    # can move it further out, which is why a fixed [4,16] MiB window
-    # misses it on the zfs side). The needle is at most 4096 B so it cannot
-    # straddle a 16 MiB window; a metadata block can never match the random
-    # ref, so a false hit is impossible in practice.
+    local lens=(4096 2048 1024 512) len leg hex off
+    # TB-scale legs: the data region sits past the 16 GiB metaslab boundary
+    # (bottom-up allocation — the first data block lands at ~16.004 GiB on
+    # an 8T leg, C and oxide alike), so the old 4–128 MiB windowed scan
+    # misses it. The legs are SPARSE (truncate) — iterate DATA extents only
+    # (SEEK_DATA/SEEK_HOLE; the SPA label + a few MiB of data are the only
+    # allocated regions, so the walk is O(data), not O(leg size)) and
+    # needle-search each extent. Caps: 32 MiB per extent, 2 GiB scanned per
+    # leg (the data payload is at most 4 MiB). A false hit is impossible
+    # (a metadata block can never match the random ref); the needle (≤ 4096
+    # B) cannot straddle an extent boundary (extents are contiguous data).
+    command -v python3 >/dev/null 2>&1 \
+        || fail "lc_locate_scrub_block needs python3 (the SEEK_DATA extent walk)"
     for len in "${lens[@]}"; do
         hex="$(od -An -tx1 -v -N "$len" "$ref" | tr -d ' \t\n')"
         [ -n "$hex" ] || fail "could not hex-encode the ref start"
         for leg in "$@"; do
-            for ((w = 4; w < 128; w += 15)); do
-                win="$(dd if="$leg" bs=1M skip="$w" count=16 2>/dev/null | od -An -tx1 -v | tr -d ' \t\n')"
-                pos="$(printf '%s\n' "$win" | grep -boF -- "$hex" 2>/dev/null | head -n1 | cut -d: -f1)"
-                if [ -n "$pos" ]; then
-                    LC_LOCATED_LEG="$leg"
-                    LC_LOCATED_OFF=$(( w * 1048576 + pos / 2 ))
-                    LC_CORRUPT_LEN="$len"
-                    return 0
-                fi
-            done
+            off="$(python3 - "$leg" "$hex" <<'PY'
+import os, sys
+leg, needle = sys.argv[1], bytes.fromhex(sys.argv[2])
+fd = os.open(leg, os.O_RDONLY)
+size = os.fstat(fd).st_size
+CAP_EXTENT, CAP_TOTAL = 32 * 2**20, 2 * 2**30
+pos, scanned, found = 0, 0, -1
+while pos < size and scanned < CAP_TOTAL and found < 0:
+    try:
+        start = os.lseek(fd, pos, os.SEEK_DATA)
+    except OSError:
+        break                                  # no more data extents
+    try:
+        end = os.lseek(fd, start, os.SEEK_HOLE)
+    except OSError:
+        end = size                             # data runs to EOF
+    end = min(end, start + CAP_EXTENT)
+    p, tail = start, b""
+    while p < end and found < 0 and scanned < CAP_TOTAL:
+        chunk = os.pread(fd, min(4 * 2**20, end - p), p)
+        if not chunk:
+            break
+        buf = tail + chunk
+        idx = buf.find(needle)
+        if idx >= 0:                           # needle crossing a chunk seam
+            found = p - len(tail) + idx
+        else:
+            tail = buf[-(len(needle) - 1):] if len(buf) > len(needle) else b""
+            p += len(chunk)
+            scanned += len(chunk)
+    pos = end
+os.close(fd)
+print(found)
+PY
+)"
+            if [ -n "$off" ] && [ "$off" -ge 0 ] 2>/dev/null; then
+                LC_LOCATED_LEG="$leg"
+                LC_LOCATED_OFF="$off"
+                LC_CORRUPT_LEN="$len"
+                return 0
+            fi
         done
     done
     return 1
