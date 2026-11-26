@@ -368,10 +368,23 @@ pub(super) fn fetch_space_maps(
             );
             e
         })?;
-        let body = mos.read(object, 0, txg, arc, exec).map_err(|e| {
-            crate::p07ab!("P07AB_CRS map body read obj={object} failed: {e:?}");
-            e
-        })?;
+        // The body is written in whole `dblksz` blocks and may span **several**
+        // (`Objset::read` returns one block per call — a fragmented map's
+        // entry data exceeds one block): read until `smp_length` bytes, like
+        // the log-spacemap import below. Reading block 0 alone silently
+        // truncates the entries of a multi-block map.
+        let len = phys.smp_length as usize;
+        let mut body = Vec::with_capacity(len);
+        let mut blkid = 0u64;
+        while body.len() < len {
+            let chunk = mos.read(object, blkid, txg, arc, exec).map_err(|e| {
+                crate::p07ab!("P07AB_CRS map body read obj={object} blk={blkid} failed: {e:?}");
+                e
+            })?;
+            body.extend_from_slice(&chunk);
+            blkid += 1;
+        }
+        body.truncate(len);
         fetched.insert(object, (phys, body));
     }
     let _ = mos.close();
@@ -619,10 +632,30 @@ pub(super) fn c_root_superblock(
                         crate::p07ab!("P07AB_CRS Objset::open failed: {e:?}");
                         e
                     })?;
-                let body = mos.read(array_obj, 0, txg, arc, exec).map_err(|e| {
-                    crate::p07ab!("P07AB_CRS array body read obj={array_obj} failed: {e:?}");
-                    e
-                })?;
+                // The real metaslab count (C `vdev_mscount = vdev_asize >>
+                // vdev_ms_shift`) — the body is exactly `count * 8` bytes,
+                // written in full `MIN_BLKSIZE` blocks. Past 64 metaslabs it
+                // spans **several** blocks, and `Objset::read` returns one
+                // block per call: a block-0-only read silently truncated the
+                // array at entry 64 and re-imported metaslabs 64+ as
+                // all-free, so the next sync re-handed out their allocated
+                // bytes (the 64 GiB leg double-allocation — every other
+                // call site that reads a whole body loops blocks this way).
+                let count = (vdev_size >> ms_shift).max(1) as usize;
+                let len = count * 8;
+                let mut body = Vec::with_capacity(len);
+                let mut blkid = 0u64;
+                while body.len() < len {
+                    let chunk = mos.read(array_obj, blkid, txg, arc, exec).map_err(|e| {
+                        crate::p07ab!(
+                            "P07AB_CRS array body read obj={array_obj} blk={blkid} failed: {e:?}"
+                        );
+                        e
+                    })?;
+                    body.extend_from_slice(&chunk);
+                    blkid += 1;
+                }
+                body.truncate(len);
                 let mut entries = array_from_bytes(&body).map_err(|e| {
                     crate::p07ab!(
                         "P07AB_CRS array_from_bytes body_len={} failed: {e:?}",
@@ -630,11 +663,9 @@ pub(super) fn c_root_superblock(
                     );
                     e
                 })?;
-                // The real metaslab count (C `vdev_mscount = vdev_asize >>
-                // vdev_ms_shift`); the block-padded body carries extra zero
-                // entries beyond it, so keep exactly `count` (pad if the body
-                // was somehow shorter than the geometry demands).
-                let count = (vdev_size >> ms_shift).max(1) as usize;
+                // The block-padded body may carry extra zero entries beyond
+                // `count` — keep exactly `count` (pad if the body was
+                // somehow shorter than the geometry demands).
                 if entries.len() < count {
                     entries.resize(count, 0);
                 } else {

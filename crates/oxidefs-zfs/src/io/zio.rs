@@ -839,11 +839,16 @@ impl Zio {
                 } else {
                     crate::p07ab!("[T1] cksum_fail dir={:?} alg={:?} encrypted={} bp_type={} lsize={} ref={:?} comp={:?}",
                         dir, checksum_type, encrypted, self.bp.lock().type_, self.data.lock().len(), reference, computed);
-                    cksum_dbg(&alloc::format!(
-                        "mismatch: alg={checksum_type:?} byteswap={byteswap} size={} off=0x{:x} bp_cksum={} computed={}",
-                        self.data.lock().len(), self.offset.load(AtomicOrdering::Relaxed),
-                        cksum_hex(&reference), cksum_hex(&computed)
-                    ));
+                    {
+                        let bp = self.bp.lock();
+                        let dva = &bp.blk_dva[0];
+                        cksum_dbg(&alloc::format!(
+                            "mismatch: alg={checksum_type:?} byteswap={byteswap} size={} off=0x{:x} BP[dva_off=0x{:x} vdev={} asize=0x{:x} lsize={} psize={} type={}] bp_cksum={} computed={}",
+                            self.data.lock().len(), self.offset.load(AtomicOrdering::Relaxed),
+                            dva.offset, dva.vdev, dva.asize, bp.lsize, bp.psize, bp.type_,
+                            cksum_hex(&reference), cksum_hex(&computed)
+                        ));
+                    }
                     Err(ZioError::BadChecksum)
                 }
             }
