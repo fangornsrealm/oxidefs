@@ -28,6 +28,12 @@ kernel/oxidefs-kmodule/*.o
 # sources are rust/build-libs.sh + rust/vendor + rust/shims
 kernel/oxidefs-kmodule/rust/oxlibs-*/
 !kernel/oxidefs-kmodule/rust/build-libs.sh
+!kernel/oxidefs-kmodule/rust/probe-alloc.rs
+!kernel/oxidefs-kmodule/rust/probe-alloc.sh
+!kernel/oxidefs-kmodule/rust/probe-alloc-link.rs
+!kernel/oxidefs-kmodule/rust/probe-alloc-link.sh
+!kernel/oxidefs-kmodule/rust/probe-m2.rs
+!kernel/oxidefs-kmodule/rust/probe-m2.sh
 !kernel/oxidefs-kmodule/rust/vendor
 !kernel/oxidefs-kmodule/rust/shims
 kernel/oxidefs-kmodule/*.ko

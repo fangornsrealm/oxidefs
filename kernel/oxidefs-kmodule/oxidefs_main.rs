@@ -54,6 +54,22 @@
 
 mod compat;
 
+// TEMP probe: force rustc to load the adapter's full metadata chain.
+#[allow(dead_code)]
+fn _adapter_probe() -> &'static str {
+    core::any::type_name::<oxidefs_kmod_adapter::OxidefsContext>()
+}
+
+#[allow(dead_code)]
+fn _crypto_probe() -> u8 {
+    use hmac::Mac;
+    use sha2::digest::Update;
+    type HmacSha256 = hmac::Hmac<sha2::Sha256>;
+    let mut m = HmacSha256::new_from_slice(b"key").unwrap();
+    Update::update(&mut m, b"message");
+    m.finalize().into_bytes()[0]
+}
+
 use kernel::device::Device;
 use kernel::prelude::*;
 use kernel::sync::aref::ARef;
