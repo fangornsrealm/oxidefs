@@ -21,7 +21,10 @@
 //!| `misc::register::<Ops>()`      | a `PinInit` builder for the registration       |
 //!| `uaccess::read_bytes::<N>`     | `copy_from_user` into `[u8; N]`                |
 //!| `uaccess::write_bytes::<N>`    | `copy_to_user` from `[u8; N]`                  |
+//!| `uaccess::read_dyn`            | `copy_from_user` into a byte slice (M2)        |
+//!| `uaccess::write_dyn`           | `copy_to_user` from a byte slice (M2)          |
 //!| `err::enosys`                  | `ENOSYS` (errno 38)                            |
+//!| `err::from_errno`              | a negative errno -> kernel `Error` (M2)        |
 //!| `err::{EINVAL, ENOTTY, EPERM}` | stable errno re-exports                        |
 //!| `log::{err,warn,info,debug}`   | kmsg emission at levels 3/4/6/7                |
 //!
@@ -166,6 +169,23 @@ pub mod uaccess {
         w.write(src)?;
         Ok(())
     }
+
+    /// Copy exactly `dst.len()` bytes from user-space `user` into `dst`
+    /// (dynamic length — the M2 nvlist transfer; `read_bytes::<N>` covers
+    /// only the fixed-size wire struct).
+    /// Returns `EFAULT` on a bad pointer.
+    pub fn read_dyn(dst: &mut [u8], user: usize) -> Result<(), Error> {
+        let mut r = UserSlice::new(UserPtr::from_addr(user), dst.len()).reader();
+        r.read_slice(dst)
+    }
+
+    /// Copy exactly `src.len()` bytes from kernel `src` into user-space
+    /// `user` (dynamic length — the M2 nvlist reply copy-out).
+    /// Returns `EFAULT` on a bad pointer.
+    pub fn write_dyn(user: usize, src: &[u8]) -> Result<(), Error> {
+        let mut w = UserSlice::new(UserPtr::from_addr(user), src.len()).writer();
+        w.write_slice(src)
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -182,6 +202,15 @@ pub mod err {
     /// series; the value is held here so it never drifts.
     pub fn enosys() -> Error {
         Error::from_errno(-38)
+    }
+
+    /// Map a **negative** errno (the `oxidefs_kmod_adapter::errno` /
+    /// `errno_of` convention) to the kernel `Error` the ioctl returns.
+    /// Centralised here so `oxidefs_main.rs` never names `Error::from_errno`
+    /// with a volatile value of its own (the M2 engine-path errno, e.g.
+    /// `ENOENT` / `ENOTSUP` / `ENOSPC`).
+    pub fn from_errno(e: i32) -> Error {
+        Error::from_errno(e)
     }
 
     // Re-export the stable codes so `oxidefs_main.rs` can name them through

@@ -1,17 +1,96 @@
-//! K1 dispatch-table probe: issue all 44 MVP `IocCmd` variants and assert
-//! each returns `ENOSYS`.
+//! M2 dispatch-table probe: issue all 58 `IocCmd` variants and assert the
+//! M2 errno classification against the loaded module.
 
 use anyhow::{bail, Result};
 use oxidefs_ioctl::IocCmd;
 
-/// K1 gate probe: issue **all 44** `IocCmd` variants against `dev` and
-/// assert each returns `ENOSYS` (errno 38).
-///
-/// Must be run as root (or with `CAP_SYS_ADMIN`); otherwise the K1
-/// secpolicy check returns `EPERM` before the `ENOSYS` handler stub.
-pub(crate) fn probe_dispatch(dev: &str, json: bool) -> Result<()> {
-    const EXPECTED: i32 = libc::ENOSYS; // 38
+/// The 10 `IocCmd` variants the M2 module implements (routed to the real
+/// `oxidefs-zfs` engine through `oxidefs_kmod_adapter`). A loaded M2 module
+/// must return an errno *other than* `ENOSYS` (38) for these — the engine
+/// path ran (e.g. `ENOENT` for the "probe" pool name, or `EIO` for a
+/// create with no `vdev_root`).
+const IMPLEMENTED: [IocCmd; 10] = [
+    IocCmd::PoolCreate,
+    IocCmd::PoolDestroy,
+    IocCmd::PoolImport,
+    IocCmd::PoolConfigs,
+    IocCmd::PoolStats,
+    IocCmd::DatasetListNext,
+    IocCmd::SnapshotListNext,
+    IocCmd::Create,
+    IocCmd::Destroy,
+    IocCmd::Snapshot,
+];
 
+/// The 14 `IocCmd` variants with **no** `IOC_TABLE` slot in the module (the
+/// dispatch returns `ENOTTY`, errno 25, before the engine is consulted).
+const UNREGISTERED: [IocCmd; 14] = [
+    IocCmd::PoolCheckpoint,
+    IocCmd::PoolDiscardCheckpoint,
+    IocCmd::PoolInitialize,
+    IocCmd::PoolTrim,
+    IocCmd::PoolPrefetch,
+    IocCmd::PoolReguid,
+    IocCmd::PoolReopen,
+    IocCmd::PoolSync,
+    IocCmd::PoolWait,
+    IocCmd::PoolCondense,
+    IocCmd::PoolDdtPrune,
+    IocCmd::VdevSplit,
+    IocCmd::Clear,
+    IocCmd::ErrorLog,
+];
+
+/// The M2 errno class of a command (the 10 / 34 / 14 partition).
+#[derive(Clone, Copy, PartialEq)]
+enum Class {
+    /// Registered and engine-implemented: any errno other than `ENOSYS`
+    /// proves the engine path ran.
+    Implemented,
+    /// Registered but not engine-implemented: `ENOTSUP` (95).
+    NotSupported,
+    /// No dispatch-table slot: `ENOTTY` (25).
+    Unregistered,
+}
+
+/// Classify a command (the 34 `NotSupported` commands are the complement of
+/// the other two sets).
+fn class_of(cmd: IocCmd) -> Class {
+    if IMPLEMENTED.contains(&cmd) {
+        Class::Implemented
+    } else if UNREGISTERED.contains(&cmd) {
+        Class::Unregistered
+    } else {
+        Class::NotSupported
+    }
+}
+
+/// Whether an observed errno satisfies the class's expectation.
+fn class_ok(class: Class, errno: i32) -> bool {
+    match class {
+        Class::Implemented => errno != libc::ENOSYS,
+        Class::NotSupported => errno == libc::ENOTSUP,
+        Class::Unregistered => errno == libc::ENOTTY,
+    }
+}
+
+fn class_name(class: Class) -> &'static str {
+    match class {
+        Class::Implemented => "implemented",
+        Class::NotSupported => "notsupported",
+        Class::Unregistered => "unregistered",
+    }
+}
+
+/// M2 gate probe: issue **all 58** `IocCmd` variants against `dev` and assert
+/// the M2 classification — the 10 implemented commands return an errno other
+/// than `ENOSYS` (the engine ran), the 34 registered-but-unimplemented
+/// commands return `ENOTSUP` (95), and the 14 unregistered codes return
+/// `ENOTTY` (25).
+///
+/// Must be run as root (or with `CAP_SYS_ADMIN`); otherwise the secpolicy
+/// check returns `EPERM` before any handler.
+pub(crate) fn probe_dispatch(dev: &str, json: bool) -> Result<()> {
     // Fail fast with a clear message if the device cannot be opened.
     if let Err(oxidefs_user::IoctlError::OpenFailed { path, .. }) =
         oxidefs_user::ioctl_call_on(dev, "probe", IocCmd::PoolStats, 0)
@@ -19,49 +98,65 @@ pub(crate) fn probe_dispatch(dev: &str, json: bool) -> Result<()> {
         bail!("cannot open '{path}': device missing (is the oxidefs module loaded?)");
     }
 
-    let mut rows: Vec<(IocCmd, i32)> = Vec::new();
+    let mut rows: Vec<(IocCmd, Class, i32)> = Vec::new();
     for cmd in IocCmd::ALL {
         // `zc_name` = "probe": a valid NUL-terminated name (kernel namecheck).
         let errno = match oxidefs_user::ioctl_call_on(dev, "probe", cmd, 0) {
-            Ok(_) => -1, // success is not expected in K1
+            Ok(_) => 0, // a success (a live pool op) also satisfies "engine ran"
             Err(e) => e.errno().unwrap_or(-1),
         };
-        rows.push((cmd, errno));
+        let class = class_of(cmd);
+        rows.push((cmd, class, errno));
     }
-    let all_enosys = rows.iter().all(|(_, errno)| *errno == EXPECTED);
+    let all_ok = rows
+        .iter()
+        .all(|(_, class, errno)| class_ok(*class, *errno));
 
     if json {
         let out = serde_json::json!({
             "device": dev,
-            "expected_errno": EXPECTED,
-            "result": if all_enosys { "PASS" } else { "FAIL" },
-            "commands": rows.iter().map(|(cmd, errno)| serde_json::json!({
+            "expectations": {
+                "implemented": "errno != 38 (the engine path ran)",
+                "notsupported": 95,
+                "unregistered": 25,
+            },
+            "result": if all_ok { "PASS" } else { "FAIL" },
+            "commands": rows.iter().map(|(cmd, class, errno)| serde_json::json!({
                 "command": cmd.to_string(),
                 "code": format!("0x{:06x}", cmd.to_u32()),
+                "class": class_name(*class),
                 "errno": *errno,
-                "ok": *errno == EXPECTED,
+                "ok": class_ok(*class, *errno),
             })).collect::<Vec<_>>(),
         });
         println!("{}", serde_json::to_string_pretty(&out)?);
     } else {
         println!(
-            "K1 dispatch probe against {dev} ({} commands, expecting errno {} = ENOSYS):",
-            rows.len(),
-            EXPECTED
+            "M2 dispatch probe against {dev} ({} commands; 10 implemented / 34 ENOTSUP / 14 ENOTTY):",
+            rows.len()
         );
-        for (cmd, errno) in &rows {
+        for (cmd, class, errno) in &rows {
             println!(
-                "  {:<16} 0x{:06x}  errno={:<4} {}",
+                "  {:<16} 0x{:06x}  [{:<12}] errno={:<4} {}",
                 cmd,
                 cmd.to_u32(),
+                class_name(*class),
                 errno,
-                if *errno == EXPECTED { "ok" } else { "MISMATCH" },
+                if class_ok(*class, *errno) {
+                    "ok"
+                } else {
+                    "MISMATCH"
+                },
             );
         }
     }
 
-    if !all_enosys {
-        bail!("K1 gate failed: not all commands returned ENOSYS against {dev}");
+    if !all_ok {
+        bail!(
+            "M2 gate failed: {} of {} commands returned an unexpected errno against {dev}",
+            rows.iter().filter(|(_, c, e)| !class_ok(*c, *e)).count(),
+            rows.len()
+        );
     }
     Ok(())
 }

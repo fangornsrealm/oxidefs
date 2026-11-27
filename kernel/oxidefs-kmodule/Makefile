@@ -55,7 +55,11 @@ RELEASE     ?= $(RUN_REL)
 # The (release-rewritten, writable) build tree. The parent's `prep` creates this
 # cache under `../build-$(RELEASE)`; standalone use reuses the same location.
 # Override with KDIR=<full-tree> to build against a writable full source tree.
+# `make -C` runs this Makefile with the module directory as cwd, so a
+# relative KDIR is resolved against *that* directory (pass `../build-...`
+# or an absolute path); the parent `kernel/Makefile` passes an absolute one.
 KDIR        ?= $(PWD)/../build-$(RELEASE)
+KDIR        := $(abspath $(KDIR))
 # The E0514-matched rustc: the *distro* rustc that built the tree's rmeta, not
 # a rustup toolchain (see 44_PLAN_KMOD_ENGINE.md §1.3).
 RUSTC       ?= /usr/bin/rustc
@@ -154,6 +158,13 @@ OX_ENGINE_RUSTFLAGS := \
     --extern oxidefs_kmod_adapter=$(OXLDIR)/liboxidefs_kmod_adapter.rlib \
     -L $(OXLDIR) -L $(OXLDIR)/host/target/release/deps
 
+# The closure directory's tree name (the `notdir` of the build tree),
+# transported to the Kbuild as a make variable so `oxidefs-y` can list the
+# rlibs with module-relative paths (the kernel's `cmd_mod` prepends
+# `$(obj)/` to every entry). See Kbuild for why the rlibs are link inputs
+# and for the (significant) ordering.
+OXLTREE := $(notdir $(abspath $(KDIR)))
+
 # ─────────────────────────────────────────────────────────────────────
 # Kernel out-of-tree build.
 #
@@ -173,6 +184,7 @@ oxlibs:
 all: oxlibs
 	$(MAKE) -C "$(KDIR)" M="$(PWD)" RUSTC="$(RUSTC)" \
 	    RUSTFLAGS_MODULE='$(RUSTFLAGS) $(OX_ENGINE_RUSTFLAGS)' EXTRA_CFLAGS='$(OX_CFLAGS)' \
+	    OXLTREE='$(OXLTREE)' \
 	    modules
 
 clean:

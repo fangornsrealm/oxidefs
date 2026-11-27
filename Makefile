@@ -58,7 +58,8 @@ verify:
 	cargo test --workspace
 	@echo "=== Phase 2 exit gate: PASSED ==="
 
-# K1 green gate: module loads, /dev/oxidefs dispatches all 44 codes to ENOSYS
+# K1/M2 green gate: module loads, /dev/oxidefs dispatches all 58 codes with
+# the M2 classification (10 implemented / 34 ENOTSUP / 14 ENOTTY)
 # (requires root; the script re-execs under sudo if needed)
 gate-k1:
 	bash tests/kernel/gate_k1.sh

@@ -1,14 +1,104 @@
-# Out-of-tree Kbuild for the OxideFS in-kernel Rust module.
+# Out-of-tree Kbuild for the oxidefs in-kernel Rust module.
 #
-# A single `oxidefs` module is built from two objects:
+# A single `oxidefs` module is built from four objects plus the E0.1
+# engine closure's rlibs:
 #   - oxidefs_main.o  <- oxidefs_main.rs (the in-kernel Rust module)
 #   - params.o        <- params.c         (module_param shim; the 6.18 Rust
-#                                          `module!` macro has no param support)
+#                                         `module!` macro has no param support)
+#   - backend.o       <- backend.c        (M2 engine surface: soft-float
+#                                         shims, allocator, vdev file ops —
+#                                         see the file)
+#   - ktime_shim.o    <- ktime_shim.c     (global `ktime_get_*_ns` for the
+#                                         engine closure; see the file — it
+#                                         is header-less on purpose)
+#
+# The engine closure (the OxideFS `no_std` rlibs under
+# `rust/oxlibs-<tree>/`, built by `rust/build-libs.sh` against this tree;
+# `OXLTREE` = the tree name, passed on the make command line by the
+# directory's Makefile) is listed in `oxidefs-y` for kernel-build
+# reasons:
+#
+#  1. The kernel compiles `.rs` with `--emit=obj` (scripts/Makefile.build,
+#     `cmd_rustc_o_rs`) — one relocatable object, no archive-member
+#     merging — so `oxidefs_main.o` carries undefined references into the
+#     closure, and `rustc` never pulls rlib members in.
+#  2. modpost validates the multi-object link product (`oxidefs.o`)
+#     *before* the final `.ko` link (top Makefile: `modules: modpost` then
+#     `Makefile.modfinal`; modpost reads the `%.o`, see
+#     scripts/mod/modpost.c `read_symbols`), so the rlib members must be
+#     linked into `oxidefs.o` itself. Listing the rlibs in `oxidefs-y`
+#     puts them in the `oxidefs.mod` response file that `ld_multi_m`
+#     consumes (`cmd_mod` in scripts/Makefile.build) — the kernel's own
+#     mechanism for composite-module link inputs.
+#
+#  3. They are listed under **`.a` names**, not `.rlib`: with
+#     CONFIG_MODULE_SRCVERSION_ALL=y, modpost's srcversion pass
+#     (scripts/mod/sumversion.c `get_src_version`) walks every entry of
+#     this module's `oxidefs.mod` and, for every entry that is *not* a
+#     static library — `is_static_library()`, i.e. a name ending in `.a` —
+#     reads the kernel-build `.cmd` file for it (`.<name>.cmd`) and dies
+#     (`perror` + exit) if it is missing. The rlibs are not kernel build
+#     targets and have no `.cmd` files, so the listing must use `.a`
+#     names. BFD `ld` links an ar archive by content, not by extension,
+#     so the link is identical; the `.a` names are symlinks to the real
+#     rlibs, built on demand by the rule below (the kernel's own pattern
+#     for linking static libraries into composite modules).
+#
+#     NOTE: this relies on CONFIG_MODVERSIONS being unset in the target
+#     tree (both trees here): with MODVERSIONS, modpost's
+#     `mod_set_crcs` would read `.<name>.cmd` for *every* `oxidefs.mod`
+#     entry, including `.a` ones.
+#
+# The rlib order is significant: the module link uses BFD `ld` with
+# single-pass archive semantics (a member is pulled in only if it resolves
+# a symbol already undefined when the archive is scanned), so each rlib
+# must follow all of its referrers. The order below was derived
+# empirically against the actual link: start from the four objects,
+# iteratively resolve the undefined closure symbols, each round appending
+# the defining rlibs, until only vmlinux-exported symbols (the `core` /
+# `kernel` Rust crates, resolved against vmlinux like any Rust module) and
+# kernel C exports remain. Reordering risks unresolved symbols; re-derive
+# with a scratch `ld -r` + `nm -u` loop before changing it.
+#
+# `backend.c` carries SSE inline-asm soft-float shims (`divsd` / `mulsd` /
+# `ucomisd` / `cvtsi2sd`). The kernel's x86-64 CFLAGS disable SSE
+# (`-mno-sse` …), so that file alone is compiled with `-msse2` appended:
+# `CFLAGS_backend.o` is folded in *after* `KBUILD_CFLAGS`, so the later
+# flag wins and only this file assembles SSE (its other functions keep the
+# plain integer ABI, so linking against the rest of the module is
+# unaffected). The other C objects (`params.c`, `ktime_shim.c`) never use
+# XMM state.
 #
 # NOTE on `obj-m` (not `obj-$(CONFIG_RUST)`): out-of-tree, CONFIG_* symbols are
 # empty, and there is no `oxidefs-y := oxidefs.o` (single-object) rule for the
 # `.rs` -> `.o` build. The build-tree pattern rule is `$(obj)/%.o: $(obj)/%.rs`
 # (scripts/Makefile.build), so we name the Rust source `oxidefs_main.rs` and
-# compose the `oxidefs.o` module object from it plus the C param object.
+# compose the `oxidefs.o` module object from it plus the C objects and the
+# closure rlibs.
 obj-m += oxidefs.o
-oxidefs-y := oxidefs_main.o params.o
+
+OXR := rust/oxlibs-$(OXLTREE)
+
+oxidefs-y := oxidefs_main.o params.o backend.o ktime_shim.o \
+    $(OXR)/liboxidefs_nvpair.a \
+    $(OXR)/liboxidefs_kmod_adapter.a \
+    $(OXR)/liballoc.a \
+    $(OXR)/liboxidefs_zfs.a \
+    $(OXR)/liboxidefs_core.a \
+    $(OXR)/liblog.a \
+    $(OXR)/libpolyval.a \
+    $(OXR)/liboxidefs_kernel.a \
+    $(OXR)/libsha2.a \
+    $(OXR)/libaes.a \
+    $(OXR)/liblz4_flex.a \
+    $(OXR)/libaead.a
+
+# Expose each closure rlib under its `.a` name (see reason 3 above). The
+# symlink lives in the *same directory* as the rlib, so its target is the
+# bare filename. The symlink is (re)built whenever the rlib is newer, so a
+# closure rebuild also triggers the module relink through the normal
+# prerequisite chain.
+$(OXR)/%.a: $(OXR)/%.rlib
+	ln -sf $(notdir $<) $@
+
+CFLAGS_backend.o += -msse2

@@ -25,9 +25,10 @@ pub(crate) fn cmd_status(
     // `-v` only changes the `errors:` section when data errors exist.
     let _ = verbose;
 
-    // K1 gate (PLAN_K1 §2.3): `--dev` runs the dispatch-table probe — issue
-    // all 44 MVP `IocCmd` variants against the device and assert each
-    // returns `ENOSYS`, proving the `ZFS_IOC_*` → handler map is complete.
+    // M2 gate: `--dev` runs the dispatch-table probe — issue all 58 `IocCmd`
+    // variants against the device and assert the M2 classification (10
+    // implemented → errno != ENOSYS; 34 registered-not-implemented →
+    // ENOTSUP 95; 14 unregistered → ENOTTY 25).
     if let Some(dev) = dev {
         return probe_dispatch(dev, json);
     }
