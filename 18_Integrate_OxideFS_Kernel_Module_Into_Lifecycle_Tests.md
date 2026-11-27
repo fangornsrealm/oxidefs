@@ -16,10 +16,10 @@ Both must build and load on the running **6.18.50-1-lts** tree.
 
 | Component | File | State |
 |---|---|---|
-| In-kernel module (K1 skeleton) | `kernel/oxidefs-kmodule/oxidefs_main.rs` | `/dev/oxidefs` misc device + 43-slot `IOC_TABLE` + secpolicy + errno precedence. **`dispatch()` (L207–253) ends with `Err(compat::err::enosys())` (L252)** — every command is an `ENOSYS` stub. |
+| In-kernel module (M2) | `kernel/oxidefs-kmodule/oxidefs_main.rs` | `/dev/oxidefs` misc device + sparse `IOC_TABLE` (57 codes) + secpolicy + errno precedence. **M2 done:** `dispatch()` routes through the adapter's `dispatch(ctx, backend, cmd, wire, txg)` over a **heap-resident** `ZfsCmdWire` (the 13,744 B `zfs_cmd_t` never touches the kernel stack — `wire_heap()` + `as_bytes(_mut)`; max module frame 184 B); `OxidefsContext`/`OxidefsKernelBackend` live in module-lifetime slots (ctx dropped **before** backend on unload). **V1/V2 green (2026-11-27, `gate_k1.sh` 58/58).** |
 | Version-isolation shim | `…/compat.rs` | Isolates the volatile `kernel`-crate APIs: `misc` (device), `uaccess` (`read_bytes`/`write_bytes`), `err` (errno), `log`, `cstr`, `KBox`. |
 | C shim | `…/params.c` | `module_param` (`log_level`, `enforce_secpolicy`) + `capable()` wrapper. |
-| In-kernel adapter | `crates/oxidefs-kmod-adapter/` | `no_std`-clean. `OxidefsContext` (pool registry + open-files + `abort`/`is_aborted`), `PoolBackend` trait (`create_pool`/`open_pool`), `dispatch(ctx, backend, cmd, wire, txg)` (**11 of 43 cmds implemented**, rest → `ENOTSUP`), `ZfsCmdWire` (nvlist in/out over `oxidefs_core::cabi::ZfsCmd`), `errno` table. **Not linked into the module**; only exercised by a host `FileBlockIo` `TestPoolBackend`. |
+| In-kernel adapter | `crates/oxidefs-kmod-adapter/` | `no_std`-clean. `OxidefsContext` (pool registry + open-files + `abort`/`is_aborted`), `PoolBackend` trait (`create_pool`/`open_pool`), `dispatch(ctx, backend, cmd, wire, txg)` (**10 of 58 `IocCmd` variants implemented** — pool stats/configs, dataset create/destroy/snapshot, dataset+snapshot list, pool create/destroy/import; 34 → `ENOTSUP`, 14 → `ENOTTY`), `ZfsCmdWire` (nvlist in/out over `oxidefs_core::cabi::ZfsCmd`, incl. host-safe `as_bytes(_mut)`), `errno` table. **Linked into the module** (closure rlib); also exercised by a host `FileBlockIo` `TestPoolBackend`. |
 | Engine | `crates/oxidefs-zfs/` | 9 layers, `no_std`-clean, `Send+Sync`. Deps: `oxidefs-core/kernelsafe/nvpair/safe/zstd` + `log, sha2, lz4_flex, aes, aes-gcm, hmac, hkdf` (all `default-features=false`, no_std-capable). |
 | Server core (std) | `crates/oxidefs-server/` | `context/control/engine/spa_engine/tunables`. The FUSE front-end + CLI dispatch through `control::dispatch_control`. |
 | FUSE front-end | `crates/oxidefs-fuse/` | `run()` opens `/dev/fuse`; data-plane handlers. |
@@ -28,7 +28,7 @@ Both must build and load on the running **6.18.50-1-lts** tree.
 | Lifecycle suite | `tests/parity/lifecycle/` | `lifecycle_run.sh` (driver) + `lifecycle_lib.sh` (`lc_opool`/`lc_ofs` run the CLI with `OFS_ROOT` = **engine mode**, in-process) + `lifecycle_ops.sh` (35-op registry) + `lifecycle_features.sh`. Drives OxideFS via CLI vs live OpenZFS. **No FUSE mount, no kernel module.** |
 | CLI | `commands/opool`, `commands/ofs` | `common.rs::dispatch_via_fuse` (FUSE/control dispatch); K1 gate already uses `opool status --dev /dev/oxidefs`. |
 
-**Environment:** kernel `6.18.50-1-lts`; FUSE **available** (`/dev/fuse` + `fusermount3`); build tree `kernel/build-6.18.50-1-lts` present; `rustc 1.98.1` (matches `CONFIG_RUSTC_VERSION`); `oxidefs.ko` built (K1); module not currently loaded.
+**Environment:** kernel `6.18.50-1-lts`; FUSE **available** (`/dev/fuse` + `fusermount3`); build trees `kernel/build-6.18.50-1-lts` (primary) + `kernel/build-7.2.4-arch1-2` (secondary) present; `rustc 1.98.1` (matches `CONFIG_RUSTC_VERSION`); `oxidefs.ko` built (M2, **both trees**); module loaded, **V1/V2 green (2026-11-27)**. `CONFIG_VMAP_STACK=y`, `THREAD_SIZE = 16 KiB` — the kernel task stack is the hard budget for every frame in the module *and* the linked engine closure.
 
 ---
 
@@ -125,12 +125,12 @@ The state-parity / interop assertions compare OxideFS-leg vs C-leg output. When 
 
 | Gate | Command | Bar |
 |---|---|---|
-| **V0** closure builds | `make -C kernel/oxidefs-kmodule oxlibs` | every new rlib emits; dependant smoke rlib loads the full chain (no E0463). |
-| **V1** module builds+loads | `make -C kernel/oxidefs-kmodule insmod` | `insmod` OK; `/dev/oxidefs` present; `dmesg` clean. |
-| **V2** engine live | `opool status --dev /dev/oxidefs` (and the 11 implemented cmds) | real responses, not `ENOSYS`; the 32 unimplemented still `ENOTSUP` (distinct errno — the K1-vs-adapter discriminator the plan relies on). |
-| **V3** lifecycle, kernel leg | `make parity-lifecycle LC_VDEV=single` with `--driver=kernel` | implemented ops PASS or documented SKIP; **refcnt 0 at exit**. |
-| **V4** lifecycle, FUSE default | `make parity-lifecycle LC_VDEV=single` (auto → FUSE) | current behavior still green (regression check). |
-| **V5** host unit tests | `cargo test -p oxidefs-kmod-adapter -p oxidefs-fuse --test userspace` | unchanged, green (adapter tests still drive the real engine over `FileBlockIo`). |
+| **V0** closure builds | `make -C kernel/oxidefs-kmodule oxlibs` | every new rlib emits; dependant smoke rlib loads the full chain (no E0463). — **green (2026-11-26).** |
+| **V1** module builds+loads | `make -C kernel/oxidefs-kmodule insmod` | `insmod` OK; `/dev/oxidefs` present; `dmesg` clean. — **green (2026-11-27, gate_k1.sh).** |
+| **V2** engine live | `opool status --dev /dev/oxidefs` (and the implemented cmds) | real responses, not `ENOSYS`; unimplemented → `ENOTSUP`/`ENOTTY` (distinct errno — the K1-vs-adapter discriminator the plan relies on). — **green (2026-11-27): 58/58 (10 implemented / 34 `ENOTSUP` / 14 `ENOTTY`).** |
+| **V3** lifecycle, kernel leg | `make parity-lifecycle LC_VDEV=single` with `--driver=kernel` | implemented ops PASS or documented SKIP; **refcnt 0 at exit**. — *pending (M3).* |
+| **V4** lifecycle, FUSE default | `make parity-lifecycle LC_VDEV=single` (auto → FUSE) | current behavior still green (regression check). — *pending (M3).* |
+| **V5** host unit tests | `cargo test -p oxidefs-kmod-adapter -p oxidefs-fuse --test userspace` | unchanged, green (adapter tests still drive the real engine over `FileBlockIo`). — **green (2026-11-27): adapter 33/33 + 1 doctest; `cargo build -p opool` clean.** |
 
 I run V0–V2 and V5 myself. **V3/V4 need root** (`insmod`, and the zfs backend) — I'll stage them and hand you the exact commands if you want me to run them with elevation.
 
@@ -144,8 +144,9 @@ I run V0–V2 and V5 myself. **V3/V4 need root** (`insmod`, and the zfs backend)
 | A proc-macro (`thiserror-impl`) won't load in the kernel build | Medium | Reuse the offline-cargo host proc-macro pattern already used for `serde_derive`; or swap `thiserror` for manual `Error` impls in the thin adapter path only. |
 | In-kernel file/block I/O shim (greenfield) | Medium | Keep it to one file-backed leg; `filp_open`+`kernel_read/write`+`vfs_fsync` C shim; errno → `BlockIoError`. |
 | `kmalloc` global allocator + `alloc` in the engine | Low-Medium | Standard for out-of-tree Rust modules; the allocator is small and testable via the smoke rlib. |
-| Adapter only covers 11/43 cmds vs 35-op registry | Known | Scope the kernel leg to the 11 (Q1); classify the rest as SKIP, not FAIL. |
+| Adapter only covers 11/43 cmds vs 35-op registry | Known | Scope the kernel leg to the implemented set (Q1); classify the rest as SKIP, not FAIL. |
 | Freeze-and-stop can't override kernel panic handler | Known | Drive it from error paths via `OxidefsContext::abort` (already wired into `dispatch`), not a custom `#[panic_handler]`. |
+| **Kernel task stack (16 KiB) vs engine stack frames** | **Known — M3 blocker** | Two fixes landed in M2: the 13,744 B `zfs_cmd_t` is now heap-resident (max module frame 184 B), and the backend fails early (`Io`) when `vdev_root` is empty so the probe's empty-spec `pool create` can't open `/probe.vdev` on the host rootfs and run the engine create path. **Outstanding:** the engine's deep pool paths have stack frames up to **768 KiB** (`vdev_label_init` 768 KiB; `spa::sync`, `vdev_detach`, `vdev_remove`, `CreateRollback::drop`, `Spa::destroy`, `vdev_label_clear` ~261 KiB; plus 10–16 KiB frames in `DslPool::open_impl`, `create_with_config`, `ZfsCmd::new`, `lz4_compress`) — all over budget. **Real in-kernel pool create/destroy/attach/detach will oops until these buffers are heap-allocated** (host/FUSE builds unaffected — 16 KiB only bites in-kernel). Verify with `objdump -d oxidefs.ko | grep ',%rsp'` after any engine change. |
 
 ---
 
@@ -168,7 +169,7 @@ I run V0–V2 and V5 myself. **V3/V4 need root** (`insmod`, and the zfs backend)
 ## 8. Sequencing / milestones
 
 1. **M1 (Part 1 build):** extend `build-libs.sh` + `Makefile` closure → green **V0**. *(the risk spike; do this first, alone.)* — **DONE (2026-11-26):** full 34-crate closure + smoke build green; `make all` links `oxidefs.ko`. Notable fixes: `generic_array` needed `feature="more_lengths"` (N>32 `From` impls, e.g. HMAC-SHA512's `[u8; 64]`); `aes`/`polyval` need the soft backends (`aes_force_soft`/`polyval_force_soft`) — this kernel LLVM can't lower AESIMC/PCLMULQDQ; upstream-aware `stale()` rebuilds (a rebuilt upstream rlib invalidates dependants).
-2. **M2 (Part 1 wire):** allocator + `OxidefsContext`/`PoolBackend` globals + `backend.c` I/O shim + `dispatch()` swap → **V1, V2**.
+2. **M2 (Part 1 wire):** allocator + `OxidefsContext`/`PoolBackend` globals + `backend.c` I/O shim + `dispatch()` swap → **V1, V2**. — **DONE (2026-11-27):** 10 of 58 `IocCmd` variants implemented (pool stats/configs, dataset create/destroy/snapshot, dataset+snapshot list, pool create/destroy/import); the rest classify 34 `ENOTSUP` / 14 `ENOTTY`. `bash tests/kernel/gate_k1.sh` → **58/58 green** on 6.18.50-1-lts; 7.2.4 secondary tree builds clean with all `___rustc` canaries intact (same `s19qJvbSQqYX_` disambiguator). Two kernel-stack-overflow fixes were required (16 KiB `THREAD_SIZE` budget): (a) the 13,744 B `zfs_cmd_t` wire must never be a kernel-stack value — the original `ioctl` frame was 41,384 B; now heap-resident via `wire_heap()` + `ZfsCmdWire::as_bytes(_mut)` (max module frame 184 B); (b) the backend's empty-`vdev_root` contract now actually fails early with `Io` (it was documented but unimplemented — without it the probe's `pool create` would `filp_open("/probe.vdev", O_CREAT)` on the writable host rootfs and run the engine create path). **Discovered (see §6):** the engine's deep pool paths carry 10–768 KiB stack frames — in-kernel pool create/destroy/attach/detach is blocked until those are heap-allocated; M3 scope, do not paper over. |
 3. **M3 (Part 2 driver):** CLI `driver()` auto-detect + `--driver` + harness `--driver` + kernel-leg preflight/teardown/refcount → **V3, V4**.
 4. **M4 (regression + docs):** V5 host tests green; update `13.04_PLAN_KMOD_ENGINE.md` status (E1 landed), the lifecycle `README.md`, and the Makefile targets' comments.
 

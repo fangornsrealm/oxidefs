@@ -168,7 +168,17 @@ impl PoolBackend for OxidefsKernelBackend {
         // The vdev path: the explicit `path` key wins, else `{root}/{pool}.vdev`.
         let path = match vdev_spec.get_string("path") {
             Some(p) => p.to_string(),
-            None => format!("{}/{}.vdev", self.root, name),
+            None => {
+                // No `vdev_root` and no explicit path: fail early (the
+                // documented contract). Proceeding would open `/{pool}.vdev`
+                // on the host rootfs and run the full engine create path —
+                // whose label-init frame (768 KiB) exceeds the kernel
+                // 16 KiB task stack and would oops.
+                if self.root.is_empty() {
+                    return Err(EngineError::Io);
+                }
+                format!("{}/{}.vdev", self.root, name)
+            }
         };
         let vdev_size = vdev_spec.get_u64("size").unwrap_or(128 << 20);
 
@@ -196,7 +206,13 @@ impl PoolBackend for OxidefsKernelBackend {
     fn open_pool(&self, name: &str, vdev_spec: &Nvlist, txg: Txg) -> OxideResult<DslPool> {
         let path = match vdev_spec.get_string("path") {
             Some(p) => p.to_string(),
-            None => format!("{}/{}.vdev", self.root, name),
+            None => {
+                // Same early-fail contract as `create_pool` (see there).
+                if self.root.is_empty() {
+                    return Err(EngineError::Io);
+                }
+                format!("{}/{}.vdev", self.root, name)
+            }
         };
 
         let file = unsafe { oxidefs_vdev_open(path.as_ptr() as *const core::ffi::c_char, 0) };

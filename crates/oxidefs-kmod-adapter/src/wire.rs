@@ -117,6 +117,30 @@ impl ZfsCmdWire {
         self.0
     }
 
+    /// The whole struct viewed as an immutable byte slice — the exact
+    /// 13744 bytes of the underlying `zfs_cmd_t` (`#[repr(transparent)]` over
+    /// the `#[repr(C)]` `ZfsCmd`, so this is the same memory, no copy).
+    ///
+    /// This is the in-kernel copy-out surface: a `zfs_cmd_t` is larger than the
+    /// kernel task stack budget, so the module keeps it heap-resident (a
+    /// `Box<ZfsCmdWire>` built from a `Layout::new::<ZfsCmdWire>()` allocation)
+    /// and copies it to user space through this slice via `uaccess::write_dyn`,
+    /// instead of materialising a 13744-byte value on the stack.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        let start = core::ptr::addr_of!(self.0).cast::<u8>();
+        unsafe { core::slice::from_raw_parts(start, core::mem::size_of::<ZfsCmd>()) }
+    }
+
+    /// The whole struct viewed as a mutable byte slice (see [`as_bytes`](Self::as_bytes)).
+    ///
+    /// This is the in-kernel copy-in surface: `uaccess::read_dyn` writes the
+    /// user's `zfs_cmd_t` straight into the heap-resident `Box<ZfsCmdWire>`.
+    pub fn as_bytes_mut(&mut self) -> &mut [u8] {
+        let start = core::ptr::addr_of_mut!(self.0).cast::<u8>();
+        unsafe { core::slice::from_raw_parts_mut(start, core::mem::size_of::<ZfsCmd>()) }
+    }
+
     // -- zc_name ----------------------------------------------------------
 
     /// `zc_name` as a UTF-8 string, truncated at the first NUL byte.
