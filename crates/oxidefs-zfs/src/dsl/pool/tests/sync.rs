@@ -318,7 +318,7 @@ pub(super) fn dsl_crash_before_sync_replays_on_reset() {
     // ZIL header are persisted — a crash before the pool's txg sync.
     // (Disjoint field borrows, staged first: the kernel `MutexGuard`
     // keeps its borrow live across the drop that ends the record work.)
-    let mut sb = pool.sb.clone();
+    let mut sb = (*pool.sb).clone();
     {
         let ds = pool.datasets.get_mut(&root).expect("root");
         let mut zil = ds.zil.lock();
@@ -326,7 +326,7 @@ pub(super) fn dsl_crash_before_sync_replays_on_reset() {
         zil.commit(&mut sb, &pool.exec, TXG.to_u64(), 0, true)
             .expect("commit");
     }
-    pool.sb = sb;
+    (*pool.sb) = sb;
     pool.write_dataset(root, TXG).expect("persist header");
     assert!(applied.lock().is_empty(), "no replay before the crash");
     drop(pool); // crash — the ZIL is unsynced, `ZIL_REPLAY_NEEDED` set
@@ -391,7 +391,7 @@ pub(super) fn dsl_sync_reclaims_lwb_and_remount_is_a_noop() {
         .set_replay(Box::new(RecordingReplay {
             applied: applied.clone(),
         }));
-    let mut sb = pool.sb.clone();
+    let mut sb = (*pool.sb).clone();
     {
         let ds = pool.datasets.get_mut(&root).expect("root");
         let mut zil = ds.zil.lock();
@@ -399,7 +399,7 @@ pub(super) fn dsl_sync_reclaims_lwb_and_remount_is_a_noop() {
         zil.commit(&mut sb, &pool.exec, TXG.to_u64(), 0, true)
             .expect("commit");
     }
-    pool.sb = sb;
+    (*pool.sb) = sb;
     pool.write_dataset(root, TXG).expect("persist header");
     let free_after_commit = pool.free_space();
     pool.sync(TXG).expect("sync");
@@ -516,7 +516,7 @@ pub(super) fn sync_neutralizes_replayed_logs_and_reimport_is_stable() {
     // The log object's bonus now carries `smp_length == 0`.
     let bonus = {
         let mut mos = Objset::open(
-            replay.sb.clone(),
+            (*replay.sb).clone(),
             &replay.arc,
             MOS_OBJSET_ID,
             TXG,
@@ -526,7 +526,7 @@ pub(super) fn sync_neutralizes_replayed_logs_and_reimport_is_stable() {
         let b = mos
             .bonus(log_obj, &replay.arc, TXG, &replay.exec)
             .expect("read the log bonus");
-        replay.sb = mos.close();
+        (*replay.sb) = *mos.close();
         b
     };
     let phys = SpaceMapPhys::from_bytes(&bonus).expect("parse the log bonus");

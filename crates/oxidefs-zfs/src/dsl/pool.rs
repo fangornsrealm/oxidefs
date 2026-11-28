@@ -298,8 +298,11 @@ pub(super) struct TopSpaceMaps {
 /// durable on return (write-through, in the crash-consistent order the
 /// DMU layer defines).
 pub struct DslPool {
-    /// The pool superblock (C: `dp_spa`'s durable state).
-    sb: DmuSuperblock,
+    /// The pool superblock (C: `dp_spa`'s durable state). Heap-boxed (M3
+    /// kernel-stack budget): `DmuSuperblock` is 208 B by value; a `DslPool`
+    /// held by value on the open / dispatch frames otherwise carries the
+    /// whole superblock inline in the struct.
+    sb: Box<DmuSuperblock>,
     /// The pool name (C `dp_name` — the root dataset's name).
     name: String,
     /// The root dataset's dsobj (C: the pool's root `dsl_dataset_t`).
@@ -332,7 +335,7 @@ pub struct DslPool {
     /// a corruption).
     origin_datasets: BTreeSet<u64>,
     /// The datasets: `dsobj → dataset` (C `dp_map`).
-    datasets: BTreeMap<u64, DslDataset>,
+    datasets: BTreeMap<u64, Box<DslDataset>>,
     /// The on-disk layout (OLD name-ZAP vs NEW C-importable dir-tree);
     /// drives the dataset create / free dispatch and the open reconstruction.
     layout: DslLayout,

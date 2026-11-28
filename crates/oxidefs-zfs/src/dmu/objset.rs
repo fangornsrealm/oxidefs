@@ -35,6 +35,7 @@
 //! `no_std`-clean: `alloc` for the dnode map, `core::sync::atomic` for the
 //! hold refcount — no `RefCell`, no `std`.
 
+use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -59,7 +60,10 @@ pub struct Objset {
     /// The objset id (C `os_id`).
     id: u64,
     /// The pool superblock (single source of truth for the record + space).
-    sb: DmuSuperblock,
+    /// Heap-boxed (M3 kernel-stack budget): `DmuSuperblock` is 208 B by value;
+    /// an `Objset` held by value on the open / destroy frames (a `mos` local,
+    /// an `Objset::open` sret) otherwise carries the whole superblock inline.
+    sb: Box<DmuSuperblock>,
     /// The in-memory dnodes: `objid → Arc<Dnode>` (C `os_dnodes`; the shared
     /// dnode every dbuf / tx of the object names — audit §3).
     dnodes: BTreeMap<u64, Arc<Dnode>>,
@@ -116,7 +120,7 @@ impl Objset {
         sb.objsets.insert(id, ObjsetRecord::new(blocksize));
         Ok(Self {
             id,
-            sb,
+            sb: Box::new(sb),
             dnodes: BTreeMap::new(),
             claimed: BTreeSet::new(),
             holds: AtomicUsize::new(0),
@@ -156,7 +160,7 @@ impl Objset {
         sb.objsets.insert(id, ObjsetRecord::new(blocksize));
         Ok(Self {
             id,
-            sb,
+            sb: Box::new(sb),
             dnodes: BTreeMap::new(),
             claimed: BTreeSet::new(),
             holds: AtomicUsize::new(0),
@@ -171,6 +175,11 @@ impl Objset {
     ///
     /// - [`Error::NotFound`] — no objset with `id` in the pool;
     /// - the mapped ZIO / load error on a read failure.
+    ///
+    /// Kept as its own stack frame (M3 blocker): inlined into the open-path
+    /// callers its dnode-record / block-map temporaries would push the
+    /// caller's frame past the 16 KiB kernel task stack.
+    #[inline(never)]
     pub fn open(
         sb: DmuSuperblock,
         arc: &ArcCache,
@@ -183,7 +192,7 @@ impl Objset {
         }
         let mut os = Self {
             id,
-            sb,
+            sb: Box::new(sb),
             dnodes: BTreeMap::new(),
             claimed: BTreeSet::new(),
             holds: AtomicUsize::new(0),
@@ -215,7 +224,11 @@ impl Objset {
     /// Close the objset (C `dmu_objset_close`): drop the in-memory dnodes and
     /// return the pool superblock (for a later reopen or hand-off). The durable
     /// state (record + dnode records + data) is unchanged.
-    pub fn close(self) -> DmuSuperblock {
+    ///
+    /// Heap-boxed (M3 kernel-stack budget): the 208-B `DmuSuperblock` is
+    /// already held boxed here — returning it by value would put the sret
+    /// heap slot (~208 B) in every caller's frame; the `Box` is a free hand-off.
+    pub fn close(self) -> Box<DmuSuperblock> {
         self.sb
     }
 
@@ -403,7 +416,7 @@ impl Objset {
 
         // Reserve the block slot (C `dnode_alloc_block`), then make it durable.
         dn.alloc_block(0, blkid).map_err(|e| e)?;
-        dn.sync_block(0, blkid, &data, &mut self.sb, arc, txg, executor)
+        dn.sync_block(0, blkid, &data, &mut *self.sb, arc, txg, executor)
             .map_err(|e| e)?;
 
         // The dirty set (the C `dn_dirty_records`): the data block, and its
@@ -414,7 +427,7 @@ impl Objset {
         for anc in dn.ancestor_chain(0, blkid) {
             dirty.insert(anc);
         }
-        dn.dnode_sync(&dirty, &mut self.sb, arc, txg, executor)
+        dn.dnode_sync(&dirty, &mut *self.sb, arc, txg, executor)
             .map_err(|e| e)?;
         crate::recv_dbg!(
             "TRC write phys obj={} blkid={} type={} blksz={} bonuslen={} nlvl={} nblk={} maxblkid={} used={} space={} top={} maxblk0={} bp0(lvl={}/off={}/lsize={}/hole={}) bp(0,0)(off={}/lsize={}/hole={})",
@@ -474,7 +487,7 @@ impl Objset {
             .get(&objid)
             .expect("object present in the registry")
             .clone();
-        dn.block_remapped(0, blkid, &mut self.sb, arc, txg, executor)
+        dn.block_remapped(0, blkid, &mut *self.sb, arc, txg, executor)
     }
 
     /// Read block `blkid` of object `objid` (C `dmu_read`): a **staged**
@@ -868,7 +881,7 @@ impl Objset {
         // block (the claim allocates none): pure bookkeeping, no data movement.
         if claimed > 0 {
             let empty: BTreeSet<(u64, u64)> = BTreeSet::new();
-            dn.dnode_sync(&empty, &mut self.sb, arc, txg, executor)?;
+            dn.dnode_sync(&empty, &mut *self.sb, arc, txg, executor)?;
             self.commit_dnode(objid, txg, arc, executor)?;
         }
         Ok(claimed)
@@ -989,7 +1002,7 @@ impl Objset {
                 }
             }
         }
-        dn.dnode_sync(&dirty, &mut self.sb, arc, txg, executor)
+        dn.dnode_sync(&dirty, &mut *self.sb, arc, txg, executor)
             .map_err(|e| e)?;
         crate::recv_dbg!(
             "TRC free_range phys obj={} type={} blksz={} bonuslen={} nlvl={} nblk={} maxblkid={} used={} space={} top={} maxblk0={} bp0(lvl={}/off={}/lsize={}/hole={}) bp(0,0)(off={}/lsize={}/hole={})",
@@ -1029,7 +1042,7 @@ impl Objset {
         executor: &impl ZioExecutor,
     ) -> OxideResult<()> {
         let dn = self.dnodes.get(&objid).cloned().ok_or(Error::NotFound)?;
-        dn.sync_spill(blksz, data, &mut self.sb, arc, txg, executor)?;
+        dn.sync_spill(blksz, data, &mut *self.sb, arc, txg, executor)?;
         self.refresh_used();
         let dnode_bytes = dn.phys().to_bytes();
         let offset = dn.dnode_offset;
@@ -1225,7 +1238,7 @@ impl Objset {
         for anc in dn.ancestor_chain(0, blkid) {
             dirty.insert(anc);
         }
-        dn.dnode_sync(&dirty, &mut self.sb, arc, txg, executor)?;
+        dn.dnode_sync(&dirty, &mut *self.sb, arc, txg, executor)?;
 
         let dnode_bytes = dn.phys().to_bytes();
         let offset_rec = dn.dnode_offset;
@@ -1513,7 +1526,7 @@ impl Objset {
         executor: &impl ZioExecutor,
     ) -> OxideResult<()> {
         let dn = self.dnodes.get(&objid).cloned().ok_or(Error::NotFound)?;
-        dn.dnode_sync(dirty, &mut self.sb, arc, txg, executor)?;
+        dn.dnode_sync(dirty, &mut *self.sb, arc, txg, executor)?;
         self.refresh_used();
         let dnode_bytes = dn.phys().to_bytes();
         let offset = dn.dnode_offset;
@@ -1650,12 +1663,15 @@ impl Objset {
     /// run (C `dump_dnode` with `dnp == NULL`).
     #[must_use]
     pub fn object_ids(&self) -> Vec<u64> {
-        let mut used = self
-            .record()
-            .objects
-            .keys()
-            .copied()
-            .collect::<BTreeSet<_>>();
+        // Insert-per-element (not `.collect()`): the std `FromIterator`
+        // fast path stable-sorts a drained `Vec` (a 4 KiB `driftsort_main`
+        // stack frame past 20 elements) — the kernel's 16 KiB task stack
+        // cannot absorb that (M3 blocker). `record().objects` is a
+        // `BTreeMap`, so its keys already arrive in ascending order.
+        let mut used: BTreeSet<u64> = BTreeSet::new();
+        for objid in self.record().objects.keys() {
+            used.insert(*objid);
+        }
         used.extend(self.dnodes.keys().copied());
         used.extend(self.claimed.iter().copied());
         used.into_iter().collect()
@@ -1916,7 +1932,7 @@ impl Objset {
         // to the fresh checksum (not just this object), or a later cache-miss
         // read of a sibling verifies against the stale pre-rewrite checksum.
         self.sb
-            .refresh_c_view_block(self.id, objid / DNODES_PER_ARRAY_BLOCK, final_bp);
+            .refresh_c_view_block(self.id, objid / DNODES_PER_ARRAY_BLOCK, *final_bp);
         Ok(())
     }
 
@@ -1995,11 +2011,14 @@ impl Objset {
             // dn_extra_slots + 1`, `dmu::geometry`).
             return Err(Error::NotSupported);
         }
-        let dn = Dnode::from_phys(self.id, objid, offset, phys);
+        // Heap-boxed (M3 kernel-stack budget): a by-value `Dnode` (712 B)
+        // would put the sret slot + local (~1.4 K) in this frame; the
+        // `Box<Dnode>` return keeps both out.
+        let dn = Dnode::from_phys(self.id, objid, offset, &phys);
         if let Err(e) = dn.load_blocks(arc, txg, executor) {
             return Err(e);
         }
-        self.dnodes.insert(objid, Arc::new(dn));
+        self.dnodes.insert(objid, Arc::new(*dn));
         Ok(())
     }
 }
@@ -2137,7 +2156,7 @@ mod tests {
 
         // A fresh ARC: the read must come from the device, not the cache.
         let a2 = arc();
-        let mut os2 = Objset::open(sb, &a2, id, TXG, &dev).expect("open");
+        let mut os2 = Objset::open(*sb, &a2, id, TXG, &dev).expect("open");
         let back = os2.read(101, 0, TXG, &a2, &dev).expect("read");
         assert_eq!(back, data);
     }
@@ -2160,7 +2179,7 @@ mod tests {
         let sb = os.close();
 
         let a2 = arc();
-        let mut os2 = Objset::open(sb, &a2, id, TXG, &dev).expect("open");
+        let mut os2 = Objset::open(*sb, &a2, id, TXG, &dev).expect("open");
         for blk in 0..100u64 {
             let want = vec![blk as u8 ^ 0x80; DBLKSZ as usize];
             let back = os2.read(101, blk, TXG, &a2, &dev).expect("read");
@@ -2206,7 +2225,7 @@ mod tests {
         let id = os.id();
         let sb = os.close();
         let a2 = arc();
-        let os2 = Objset::open(sb, &a2, id, TXG, &dev).expect("open");
+        let os2 = Objset::open(*sb, &a2, id, TXG, &dev).expect("open");
         let dn2 = os2.dnodes.get(&300).expect("object durable");
         assert_eq!(dn2.dblksz(), 128 << 10);
         assert_eq!(dn2.phys().dn_type, ot::ZVOL);
@@ -2254,7 +2273,7 @@ mod tests {
         // A fresh open (dnode reloaded from disk) + bonus read: the guard
         // must reject the record as corrupt, not panic.
         let a2 = arc();
-        let mut os2 = Objset::open(sb, &a2, id, TXG, &dev).expect("open");
+        let mut os2 = Objset::open(*sb, &a2, id, TXG, &dev).expect("open");
         assert_eq!(
             os2.bonus(300, &a2, TXG, &dev),
             Err(Error::Corrupt),
@@ -2375,7 +2394,7 @@ mod tests {
         let id = os.id();
         let sb = os.close();
         let a2 = arc();
-        let os2 = Objset::open(sb, &a2, id, TXG, &dev).expect("open");
+        let os2 = Objset::open(*sb, &a2, id, TXG, &dev).expect("open");
         let dn2 = os2.dnodes.get(&303).expect("object durable");
         assert_eq!(dn2.phys().dn_used, 0, "the refreshed record survives");
         assert_eq!(dn2.phys().dn_bonuslen as usize, 320);
@@ -2440,7 +2459,7 @@ mod tests {
         let id = os.id();
         let sb = os.close();
         let a2 = arc();
-        let os2 = Objset::open(sb, &a2, id, TXG, &dev).expect("open");
+        let os2 = Objset::open(*sb, &a2, id, TXG, &dev).expect("open");
         let dn2 = os2.dnodes.get(&304).expect("object durable");
         assert_eq!(
             dn2.phys().to_bytes(),
@@ -2509,7 +2528,7 @@ mod tests {
         let id = os.id();
         let sb = os.close();
         let a2 = arc();
-        let os2 = Objset::open(sb, &a2, id, TXG, &dev).expect("open");
+        let os2 = Objset::open(*sb, &a2, id, TXG, &dev).expect("open");
         let dn2 = os2.dnodes.get(&305).expect("object durable");
         assert_eq!(dn2.spill(), None, "the flag stays cleared");
         assert_eq!(dn2.phys().dn_bonuslen as usize, 256, "the bonus survives");
@@ -2820,7 +2839,7 @@ mod tests {
         // Register the C-view (the record now lives in the array slot).
         os.sb
             .c_views
-            .insert((os.id(), objid), (final_bp, slot as u64));
+            .insert((os.id(), objid), (*final_bp, slot as u64));
 
         // Free the object — the C-view branch must zero the slot in place.
         os.free_object(objid, TXG, &a, &dev)

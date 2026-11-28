@@ -106,11 +106,11 @@ pub(super) fn c_layout_read_translation() {
 
     // The dir entry `file → 4` (the ZAP lives at obj 2, the dir znode).
     let io = ZapIo::new(TXG, &arc, &exec);
-    let mut zap = Zap::open(sb.clone(), 1, 2, &io).expect("dir ZAP");
+    let mut zap = Zap::open(*sb.clone(), 1, 2, &io).expect("dir ZAP");
     zap.add(b"file", 4, &io).expect("add entry");
     let sb = zap.close();
 
-    let mut zfs = Zfs::mount_c(arc, exec, sb, 1, TXG).expect("mount_c");
+    let mut zfs = Zfs::mount_c(arc, exec, *sb, 1, TXG).expect("mount_c");
 
     // The dir translates from its bonus: mode / times / owner / links.
     let st = zfs.getattr(2, TXG).expect("getattr dir");
@@ -219,11 +219,11 @@ pub(super) fn c_dirent_type_bits_are_stripped_on_lookup() {
     // was `0x8000000000000002`: type `0x8` | object `2`).
     const C_DIRENT: u64 = 0x8000_0000_0000_0004;
     let io = ZapIo::new(TXG, &arc, &exec);
-    let mut zap = Zap::open(sb.clone(), 1, 2, &io).expect("dir ZAP");
+    let mut zap = Zap::open(*sb.clone(), 1, 2, &io).expect("dir ZAP");
     zap.add(b"file", C_DIRENT, &io).expect("add C-style entry");
     let sb = zap.close();
 
-    let zfs = Zfs::mount_c(arc, exec, sb, 1, TXG).expect("mount_c");
+    let zfs = Zfs::mount_c(arc, exec, *sb, 1, TXG).expect("mount_c");
 
     // Both the lookup and the readdir projection strip the type bits,
     // returning the child's object id (4), so the read path resolves the
@@ -288,7 +288,7 @@ pub(super) fn c_layout_write_translation() {
     )
     .expect("root ZAP block 0");
     let sb = os.close();
-    let mut zfs = Zfs::mount_c(arc, exec, sb, 1, TXG).expect("mount_c");
+    let mut zfs = Zfs::mount_c(arc, exec, *sb, 1, TXG).expect("mount_c");
 
     // `create` in the root: allocates zoid 3 (one above the highest
     // in-use object — the reserved master node + root), writes its
@@ -419,7 +419,7 @@ pub(super) fn c_layout_znode_dnode_type_and_gen() {
     )
     .expect("root ZAP block 0");
     let sb = os.close();
-    let mut zfs = Zfs::mount_c(arc, exec, sb, 1, TXG).expect("mount_c");
+    let mut zfs = Zfs::mount_c(arc, exec, *sb, 1, TXG).expect("mount_c");
 
     // One file, one dir — both records written by
     // `write_c_znode_record`.
@@ -548,14 +548,14 @@ pub(super) fn mount_c_discovers_root_from_master_node() {
 
     // The root's ZAP: `file → 35`; the master node's micro-ZAP: `ROOT → 34`.
     let io = ZapIo::new(TXG, &arc, &exec);
-    let mut zap = Zap::open(sb.clone(), 1, ROOT, &io).expect("root ZAP");
+    let mut zap = Zap::open(*sb.clone(), 1, ROOT, &io).expect("root ZAP");
     zap.add(b"file", FILE, &io).expect("add file entry");
     let sb = zap.close();
-    let mut zap = Zap::open(sb.clone(), 1, 1, &io).expect("master node ZAP");
+    let mut zap = Zap::open(*sb.clone(), 1, 1, &io).expect("master node ZAP");
     zap.add(b"ROOT", ROOT, &io).expect("add ROOT entry");
     let sb = zap.close();
 
-    let mut zfs = Zfs::mount_c(arc, exec, sb, 1, TXG).expect("mount_c");
+    let mut zfs = Zfs::mount_c(arc, exec, *sb, 1, TXG).expect("mount_c");
 
     // The root is discovered from the master node, *not* the zfsfs
     // convention (object 2 does not even exist in this dataset).
@@ -701,10 +701,10 @@ pub(super) fn c_layout_encrypted_reads_back_on_fresh_arc() {
 
     // The root's ZAP: `file → 35`; the master node's micro-ZAP: `ROOT → 34`.
     let io = ZapIo::new(TXG, &arc, &exec);
-    let mut zap = Zap::open(sb.clone(), 2, ROOT, &io).expect("root ZAP");
+    let mut zap = Zap::open(*sb.clone(), 2, ROOT, &io).expect("root ZAP");
     zap.add(b"file", FILE, &io).expect("add file entry");
     let sb = zap.close();
-    let mut zap = Zap::open(sb.clone(), 2, MASTER, &io).expect("master node ZAP");
+    let mut zap = Zap::open(*sb.clone(), 2, MASTER, &io).expect("master node ZAP");
     zap.add(b"ROOT", ROOT, &io).expect("add ROOT entry");
     let sb = zap.close();
 
@@ -713,7 +713,7 @@ pub(super) fn c_layout_encrypted_reads_back_on_fresh_arc() {
     // file data block (PLAIN_FILE_CONTENTS) and the ZAP block
     // (OBJECT_DIRECTORY) both carry `bp.crypt`.
     {
-        let os = Objset::open(sb.clone(), &arc, 2, TXG, &exec).expect("reopen for bp check");
+        let os = Objset::open(*sb.clone(), &arc, 2, TXG, &exec).expect("reopen for bp check");
         let bp = os
             .dnode(FILE)
             .expect("file dnode")
@@ -728,7 +728,7 @@ pub(super) fn c_layout_encrypted_reads_back_on_fresh_arc() {
     let arc2 = ArcCache::new(64 << 20);
     arc2.set_dataset_key(2, ZioCrypt::Aes256Gcm, KEY.to_vec(), SALT);
     let exec2 = MockExecutor::with_memory(mem.clone());
-    let zfs = Zfs::mount_c(arc2, exec2, sb, 2, TXG).expect("mount_c (encrypted)");
+    let zfs = Zfs::mount_c(arc2, exec2, *sb, 2, TXG).expect("mount_c (encrypted)");
 
     // The root is discovered from the master node (the micro-ZAP block is
     // decrypted), and the read path resolves through it.
@@ -805,7 +805,7 @@ pub(super) fn c_layout_encrypted_sa_bonus_span_decrypts_on_fresh_arc() {
     let arc2 = ArcCache::new(64 << 20);
     arc2.set_dataset_key(DS, ZioCrypt::Aes256Gcm, KEY.to_vec(), SALT);
     let exec2 = MockExecutor::with_memory(mem.clone());
-    let mut os2 = Objset::open(sb, &arc2, DS, TXG, &exec2).expect("reopen (encrypted bonus)");
+    let mut os2 = Objset::open(*sb, &arc2, DS, TXG, &exec2).expect("reopen (encrypted bonus)");
     let got = os2.bonus(OBJ, &arc2, TXG, &exec2).expect("bonus");
     assert_eq!(got, bonus, "the encrypted bonus span decrypts byte-exact");
 }
@@ -876,11 +876,11 @@ pub(super) fn c_layout_empty_readdir_returns_empty_listing() {
 
     // The master node's micro-ZAP: `ROOT → 34`.
     let io = ZapIo::new(TXG, &arc, &exec);
-    let mut zap = Zap::open(sb.clone(), 1, MASTER, &io).expect("master node ZAP");
+    let mut zap = Zap::open(*sb.clone(), 1, MASTER, &io).expect("master node ZAP");
     zap.add(b"ROOT", ROOT, &io).expect("add ROOT entry");
     let sb = zap.close();
 
-    let zfs = Zfs::mount_c(arc, exec, sb, 1, TXG).expect("mount_c");
+    let zfs = Zfs::mount_c(arc, exec, *sb, 1, TXG).expect("mount_c");
     assert_eq!(zfs.root(), ROOT, "root from the master node's ROOT entry");
 
     // The root resolves from its bonus (a present, readable directory).
@@ -1010,11 +1010,11 @@ pub(super) fn c_layout_encrypted_readdir_lists_all_entries_on_fresh_arc() {
     // The root's ZAP: both entries, inserted **reverse-alphabetical**
     // (`world.txt` first) — the listing must not depend on insertion order.
     let io = ZapIo::new(TXG, &arc, &exec);
-    let mut zap = Zap::open(sb.clone(), 2, ROOT, &io).expect("root ZAP");
+    let mut zap = Zap::open(*sb.clone(), 2, ROOT, &io).expect("root ZAP");
     zap.add(b"world.txt", WORLD, &io).expect("add world entry");
     zap.add(b"hello.txt", HELLO, &io).expect("add hello entry");
     let sb = zap.close();
-    let mut zap = Zap::open(sb.clone(), 2, MASTER, &io).expect("master node ZAP");
+    let mut zap = Zap::open(*sb.clone(), 2, MASTER, &io).expect("master node ZAP");
     zap.add(b"ROOT", ROOT, &io).expect("add ROOT entry");
     let sb = zap.close();
 
@@ -1023,7 +1023,7 @@ pub(super) fn c_layout_encrypted_readdir_lists_all_entries_on_fresh_arc() {
     let arc2 = ArcCache::new(64 << 20);
     arc2.set_dataset_key(2, ZioCrypt::Aes256Gcm, KEY.to_vec(), SALT);
     let exec2 = MockExecutor::with_memory(mem.clone());
-    let zfs = Zfs::mount_c(arc2, exec2, sb, 2, TXG).expect("mount_c (encrypted)");
+    let zfs = Zfs::mount_c(arc2, exec2, *sb, 2, TXG).expect("mount_c (encrypted)");
 
     assert_eq!(zfs.root(), ROOT, "root from the master node's ROOT entry");
     let st = zfs.getattr(ROOT, TXG).expect("getattr root");
@@ -1156,17 +1156,17 @@ pub(super) fn c_layout_encrypted_multiblock_file_reads_back_on_fresh_arc() {
     let sb = os.close();
 
     let io = ZapIo::new(TXG, &arc, &exec);
-    let mut zap = Zap::open(sb.clone(), 2, ROOT, &io).expect("root ZAP");
+    let mut zap = Zap::open(*sb.clone(), 2, ROOT, &io).expect("root ZAP");
     zap.add(b"file", FILE, &io).expect("add file entry");
     let sb = zap.close();
-    let mut zap = Zap::open(sb.clone(), 2, MASTER, &io).expect("master node ZAP");
+    let mut zap = Zap::open(*sb.clone(), 2, MASTER, &io).expect("master node ZAP");
     zap.add(b"ROOT", ROOT, &io).expect("add ROOT entry");
     let sb = zap.close();
 
     let arc2 = ArcCache::new(64 << 20);
     arc2.set_dataset_key(2, ZioCrypt::Aes256Gcm, KEY.to_vec(), SALT);
     let exec2 = MockExecutor::with_memory(mem.clone());
-    let zfs = Zfs::mount_c(arc2, exec2, sb, 2, TXG).expect("mount_c (multiblock encrypted)");
+    let zfs = Zfs::mount_c(arc2, exec2, *sb, 2, TXG).expect("mount_c (multiblock encrypted)");
     assert_eq!(zfs.root(), ROOT, "root from the master node's ROOT entry");
     assert_eq!(zfs.lookup(ROOT, b"file", TXG).expect("lookup"), FILE);
     let got = zfs

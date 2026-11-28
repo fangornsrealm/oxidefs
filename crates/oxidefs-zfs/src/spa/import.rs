@@ -74,7 +74,7 @@ impl Spa {
             candidates.entry(guid).or_insert_with(|| config.clone());
         }
         let mut out: Vec<Nvlist> = candidates.into_values().collect();
-        out.sort_by(|a, b| {
+        out.sort_unstable_by(|a, b| {
             a.get_string("name")
                 .unwrap_or("")
                 .cmp(b.get_string("name").unwrap_or(""))

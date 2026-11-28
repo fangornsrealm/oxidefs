@@ -27,6 +27,7 @@
 //!
 //! BLAKE3 is **little-endian**; all word loads/stores are plain LE.
 
+use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -288,12 +289,20 @@ struct ChunkState {
 }
 
 /// `BLAKE3_CTX` (from `sys/blake3.h`).
+///
+/// `cv_stack` is heap-boxed (M3 kernel-stack budget): the 55-CV array is
+/// 1,760 B; as a `[u8; N]` field it rides on the stack of every frame that
+/// materializes a `Blake3Ctx` (even `Box::new(ctx)` — the literal is built
+/// in a stack temporary first). A `Box<[u8]>` allocates straight on the
+/// heap, leaving the struct ~160 B. All `cv_stack` uses are index / slice /
+/// `copy_from_slice` through `&mut Blake3Ctx`, which the box supports
+/// unchanged.
 #[derive(Clone)]
 struct Blake3Ctx {
     key: [u32; 8],
     chunk: ChunkState,
     cv_stack_len: u8,
-    cv_stack: [u8; (MAX_DEPTH + 1) * OUT_LEN],
+    cv_stack: Box<[u8]>,
 }
 
 /// `output_t` (internal, from `blake3.c`).
@@ -937,7 +946,13 @@ fn blake3_final_seek(ctx: &Blake3Ctx, seek: u64, out: &mut [u8], out_len: usize)
 /// (`module/zfs/blake3_zfs.c` + `module/icp/algs/blake3/*`).
 #[must_use]
 pub fn blake3_compute(salt: &[u8; 32], data: &[u8]) -> [u8; 32] {
-    let mut ctx = Blake3Ctx {
+    // Heap-boxed (M3 kernel-stack budget): `Blake3Ctx` carries a 1,760 B
+    // `cv_stack` — a by-value local in this frame would cost the whole pool
+    // open / dispatch worst path ~2 KiB of stack (all helpers below already
+    // take `&mut Blake3Ctx`, so the box is invisible to them). The CV array
+    // itself allocates straight on the heap (`vec!` zero-fills the heap
+    // buffer — no stack temporary).
+    let mut ctx = Box::new(Blake3Ctx {
         key: [0u32; 8],
         chunk: ChunkState {
             cv: [0u32; 8],
@@ -948,8 +963,8 @@ pub fn blake3_compute(salt: &[u8; 32], data: &[u8]) -> [u8; 32] {
             flags: 0,
         },
         cv_stack_len: 0,
-        cv_stack: [0u8; (MAX_DEPTH + 1) * OUT_LEN],
-    };
+        cv_stack: vec![0u8; (MAX_DEPTH + 1) * OUT_LEN].into_boxed_slice(),
+    });
     blake3_init_keyed(&mut ctx, salt);
     blake3_update(&mut ctx, data);
     let mut out = [0u8; 32];

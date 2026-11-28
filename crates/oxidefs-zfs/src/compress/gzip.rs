@@ -2,6 +2,7 @@
 //! gzip codec (pure-Rust port of `module/zfs/gzip.c`, rule #10).
 
 use super::*;
+use alloc::boxed::Box;
 use alloc::vec;
 
 //
@@ -129,7 +130,9 @@ pub fn gzip_decompress(block: &[u8], out_len: usize) -> Result<Vec<u8>, GzipErro
     // length 8 and occupy code slots, which pushes the 9-bit literals (144..
     // 255) to the base-400 codes that C `zlib`/OpenZFS emit. (Omitting them
     // would shift those 112 codes to base 396 and misdecode every byte 144+.
-    let mut lit_sizes = [0u8; 288];
+    // (M3: the 288-entry table is a `Vec`, not a value-local — see
+    // `HuffmanTable` above.)
+    let mut lit_sizes = vec![0u8; 288];
     for i in 0..144 {
         lit_sizes[i] = 8;
     }
@@ -807,18 +810,22 @@ const CLCD_ORDER: [usize; 19] = [
 /// order), decoded bit-by-bit (puff-style). The symbol array holds the 288
 /// symbols of the fixed literal/length table (largest possible);
 /// distance (≤ 30) and code-length (19) tables are smaller.
+///
+/// `symbols` lives on the heap (M3 blocker: a `[u16; 288]` value-local is
+/// 576 B, and `gzip_decompress` carries up to eight of these in one frame —
+/// 5,368 B total, past the kernel's 16 KiB task stack budget).
 #[derive(Clone)]
 struct HuffmanTable {
     counts: [u16; 16],
-    symbols: [u16; 288],
+    symbols: Box<[u16]>,
     nsymbols: usize,
 }
 
 impl HuffmanTable {
-    const fn new() -> Self {
+    fn new() -> Self {
         Self {
             counts: [0u16; 16],
-            symbols: [0u16; 288],
+            symbols: Box::new([0u16; 288]),
             nsymbols: 0,
         }
     }

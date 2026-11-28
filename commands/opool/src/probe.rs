@@ -4,22 +4,31 @@
 use anyhow::{bail, Result};
 use oxidefs_ioctl::IocCmd;
 
-/// The 10 `IocCmd` variants the M2 module implements (routed to the real
-/// `oxidefs-zfs` engine through `oxidefs_kmod_adapter`). A loaded M2 module
+/// The 16 `IocCmd` variants the M2 module implements (routed to the real
+/// `oxidefs-zfs` engine through `oxidefs_kmod_adapter`): the original 10
+/// (pool lifecycle + dataset/snapshot ops) plus M2.5 Group 1 (Clone /
+/// DestroySnaps / TmpSnapshot) and Group 2 (PoolExport / PoolTryImport /
+/// PoolScrub). A loaded M2 module
 /// must return an errno *other than* `ENOSYS` (38) for these — the engine
 /// path ran (e.g. `ENOENT` for the "probe" pool name, or `EIO` for a
 /// create with no `vdev_root`).
-const IMPLEMENTED: [IocCmd; 10] = [
+const IMPLEMENTED: [IocCmd; 16] = [
     IocCmd::PoolCreate,
     IocCmd::PoolDestroy,
     IocCmd::PoolImport,
+    IocCmd::PoolExport,
+    IocCmd::PoolTryImport,
     IocCmd::PoolConfigs,
     IocCmd::PoolStats,
+    IocCmd::PoolScrub,
     IocCmd::DatasetListNext,
     IocCmd::SnapshotListNext,
     IocCmd::Create,
     IocCmd::Destroy,
     IocCmd::Snapshot,
+    IocCmd::Clone,
+    IocCmd::DestroySnaps,
+    IocCmd::TmpSnapshot,
 ];
 
 /// The 14 `IocCmd` variants with **no** `IOC_TABLE` slot in the module (the
@@ -41,7 +50,7 @@ const UNREGISTERED: [IocCmd; 14] = [
     IocCmd::ErrorLog,
 ];
 
-/// The M2 errno class of a command (the 10 / 34 / 14 partition).
+/// The M2 errno class of a command (the 16 / 28 / 14 partition).
 #[derive(Clone, Copy, PartialEq)]
 enum Class {
     /// Registered and engine-implemented: any errno other than `ENOSYS`
@@ -53,7 +62,7 @@ enum Class {
     Unregistered,
 }
 
-/// Classify a command (the 34 `NotSupported` commands are the complement of
+/// Classify a command (the 28 `NotSupported` commands are the complement of
 /// the other two sets).
 fn class_of(cmd: IocCmd) -> Class {
     if IMPLEMENTED.contains(&cmd) {
@@ -83,8 +92,8 @@ fn class_name(class: Class) -> &'static str {
 }
 
 /// M2 gate probe: issue **all 58** `IocCmd` variants against `dev` and assert
-/// the M2 classification — the 10 implemented commands return an errno other
-/// than `ENOSYS` (the engine ran), the 34 registered-but-unimplemented
+/// the M2 classification — the 16 implemented commands return an errno other
+/// than `ENOSYS` (the engine ran), the 28 registered-but-unimplemented
 /// commands return `ENOTSUP` (95), and the 14 unregistered codes return
 /// `ENOTTY` (25).
 ///
@@ -132,7 +141,7 @@ pub(crate) fn probe_dispatch(dev: &str, json: bool) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&out)?);
     } else {
         println!(
-            "M2 dispatch probe against {dev} ({} commands; 10 implemented / 34 ENOTSUP / 14 ENOTTY):",
+            "M2 dispatch probe against {dev} ({} commands; 16 implemented / 28 ENOTSUP / 14 ENOTTY):",
             rows.len()
         );
         for (cmd, class, errno) in &rows {

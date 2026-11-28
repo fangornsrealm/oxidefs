@@ -46,20 +46,20 @@ impl DslPool {
 
     /// All datasets: `dsobj → dataset` (C `dp_map`).
     #[must_use]
-    pub fn datasets(&self) -> &BTreeMap<u64, DslDataset> {
+    pub fn datasets(&self) -> &BTreeMap<u64, Box<DslDataset>> {
         &self.datasets
     }
 
     /// The dataset `dsobj`, if any (C `dsl_dataset_hold_obj`'s lookup half).
     #[must_use]
     pub fn dataset(&self, dsobj: u64) -> Option<&DslDataset> {
-        self.datasets.get(&dsobj)
+        self.datasets.get(&dsobj).map(|d| &**d)
     }
 
     /// Mutable access to `dsobj` (the sync-phase mutators ride on this).
     #[must_use]
     pub fn dataset_mut(&mut self, dsobj: u64) -> Option<&mut DslDataset> {
-        self.datasets.get_mut(&dsobj)
+        self.datasets.get_mut(&dsobj).map(|d| &mut **d)
     }
 
     /// K5 §8 — the head `name` plus every nested descendant **filesystem** in
@@ -91,7 +91,7 @@ impl DslPool {
             .filter(|d| !d.name.contains('@'))
             .map(|d| d.name.clone())
             .collect();
-        children.sort();
+        children.sort_unstable();
         children.insert(0, head);
         Ok(children)
     }
@@ -105,14 +105,14 @@ impl DslPool {
     #[must_use]
     pub fn dataset_by_name(&self, name: &str) -> Option<&DslDataset> {
         if let Some(ds) = self.datasets.values().find(|d| d.name == name) {
-            return Some(ds);
+            return Some(&**ds);
         }
         // `head@tag` fallback: `name` is `.../head@tag`, and the head is in
         // the map (with its snapshot record) under its own dsobj.
         let (head_name, tag) = name.rsplit_once('@')?;
         let head = self.datasets.values().find(|d| d.name == head_name)?;
         let snap_obj = head.snap_lookup(tag)?;
-        self.datasets.get(&snap_obj)
+        self.datasets.get(&snap_obj).map(|d| &**d)
     }
 
     /// Whether `dsobj` is a **clone** (C `dsl_dir_is_clone`, dsl_dir.c:994):
@@ -149,7 +149,7 @@ impl DslPool {
     /// path runs the same open→use→close dance over the pool's MOS).
     #[must_use]
     pub(crate) const fn sb(&self) -> &DmuSuperblock {
-        &self.sb
+        &*self.sb
     }
 
     /// The ARC (crate-internal, see [`Self::sb`]).
@@ -425,7 +425,10 @@ impl DslPool {
         if dir_obj == 0 {
             return None;
         }
-        self.datasets.values().find(|d| d.ds.ds_dir_obj == dir_obj)
+        self.datasets
+            .values()
+            .find(|d| d.ds.ds_dir_obj == dir_obj)
+            .map(|d| &**d)
     }
 
     /// `ds`'s parent dataset, resolved against **both** `dd_parent_obj`
@@ -440,7 +443,10 @@ impl DslPool {
         if p == 0 {
             return None;
         }
-        self.datasets.get(&p).or_else(|| self.dataset_by_dir(p))
+        self.datasets
+            .get(&p)
+            .map(|d| &**d)
+            .or_else(|| self.dataset_by_dir(p))
     }
 
     /// `dsobj` and its ancestors, self first (each via

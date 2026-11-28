@@ -51,7 +51,7 @@ impl Zfs {
         let micro = micro_zap_block0(blocksize)?;
         os.write(ZFS_ROOT_OBJECT, 0, micro, txg, &arc, &exec)?;
 
-        let sb = os.close();
+        let sb = *os.close();
 
         let shared = Arc::new(Shared {
             arc,
@@ -182,7 +182,7 @@ impl Zfs {
         });
         Ok(Zfs {
             inner: Inner {
-                sb,
+                sb: *sb,
                 os_id,
                 root,
                 // Dummies: a C dataset has no header object / ZIL; the C
@@ -223,7 +223,7 @@ impl Zfs {
         // The header (object 3, block 0).
         let mut os = Objset::open(sb.clone(), &arc, os_id, txg, &exec)?;
         let block = os.read(ZFS_HEADER_OBJECT, 0, txg, &arc, &exec)?;
-        sb = os.close();
+        sb = *os.close();
         if block.len() < ZfsHeader::SIZE {
             return Err(Error::Corrupt);
         }

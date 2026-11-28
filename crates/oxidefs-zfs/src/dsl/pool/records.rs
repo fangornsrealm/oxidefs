@@ -127,7 +127,7 @@ impl DslPool {
             ZioCompress::Lz4 => lz4_stored_size(data).unwrap_or(size as usize) as u64,
             _ => size,
         };
-        arc_write_replicas(
+        let bp = arc_write_replicas(
             zb,
             size,
             &dvas,
@@ -140,7 +140,8 @@ impl DslPool {
             &self.arc,
             &self.exec,
             self.sb.reserved_bytes(stored),
-        )
+        )?;
+        Ok(*bp)
     }
 
     /// The next dataset `ds_guid` (C `random_get_pseudo_bytes(&guid, 8)`,
@@ -182,7 +183,7 @@ impl DslPool {
         f: impl FnOnce(&mut Zap, &ZapIo<DslExecutor>) -> OxideResult<R>,
     ) -> OxideResult<R> {
         let io = ZapIo::new(txg, &self.arc, &self.exec);
-        let mut zap = Zap::open(self.sb.clone(), MOS_OBJSET_ID, NAME_ZAP_OBJ, &io)?;
+        let mut zap = Zap::open((*self.sb).clone(), MOS_OBJSET_ID, NAME_ZAP_OBJ, &io)?;
         let r = f(&mut zap, &io)?;
         self.sb = zap.close();
         Ok(r)
@@ -198,7 +199,7 @@ impl DslPool {
         f: impl FnOnce(&mut Zap, &ZapIo<DslExecutor>) -> OxideResult<R>,
     ) -> OxideResult<R> {
         let io = ZapIo::new(txg, &self.arc, &self.exec);
-        let mut zap = Zap::open(self.sb.clone(), MOS_OBJSET_ID, zap_obj, &io)?;
+        let mut zap = Zap::open((*self.sb).clone(), MOS_OBJSET_ID, zap_obj, &io)?;
         let r = f(&mut zap, &io)?;
         self.sb = zap.close();
         Ok(r)
@@ -356,7 +357,13 @@ impl DslPool {
             // (type 41, micro-ZAP block 0) and the userref entry object
             // (type 41, `dr_time` bonus) — C `dsl_dataset_user_hold_sync`'s
             // `zap_create(dp_mos, ...)` + the userref dnode alloc.
-            let mut mos = Objset::open(self.sb.clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
+            let mut mos = Objset::open(
+                (*self.sb).clone(),
+                &self.arc,
+                MOS_OBJSET_ID,
+                txg,
+                &self.exec,
+            )?;
             let zapobj = mos.next_object();
             mos.create_object(
                 zapobj,
@@ -395,8 +402,13 @@ impl DslPool {
                 .ds
                 .ds_userrefs_obj;
             let userref = {
-                let mut mos =
-                    Objset::open(self.sb.clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
+                let mut mos = Objset::open(
+                    (*self.sb).clone(),
+                    &self.arc,
+                    MOS_OBJSET_ID,
+                    txg,
+                    &self.exec,
+                )?;
                 let userref = mos.next_object();
                 mos.create_object(
                     userref,
@@ -472,7 +484,13 @@ impl DslPool {
         })?;
         // Free the userref entry dnode (C `dmu_object_free`). The dnode
         // array changes: refresh the C-visible MOS at the next sync (K4).
-        let mut mos = Objset::open(self.sb.clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
+        let mut mos = Objset::open(
+            (*self.sb).clone(),
+            &self.arc,
+            MOS_OBJSET_ID,
+            txg,
+            &self.exec,
+        )?;
         mos.free_object(userref, txg, &self.arc, &self.exec)?;
         self.sb = mos.close();
         self.mos_dirty = true;
@@ -538,7 +556,13 @@ impl DslPool {
                         .map(crate::resume::ResumeToken::encode),
                 )
             };
-            let mut mos = Objset::open(self.sb.clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
+            let mut mos = Objset::open(
+                (*self.sb).clone(),
+                &self.arc,
+                MOS_OBJSET_ID,
+                txg,
+                &self.exec,
+            )?;
             mos.set_bonus(dsobj, &ds_bytes, &self.arc, txg, &self.exec)?;
             mos.set_bonus(dir_obj, &dd_bytes, &self.arc, txg, &self.exec)?;
             // The dnode array carries the bonus: refresh the C-visible MOS at
@@ -561,7 +585,13 @@ impl DslPool {
             let ds = self.datasets.get(&dsobj).ok_or(Error::DatasetNotFound)?;
             ds.header_bytes()
         };
-        let mut mos = Objset::open(self.sb.clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
+        let mut mos = Objset::open(
+            (*self.sb).clone(),
+            &self.arc,
+            MOS_OBJSET_ID,
+            txg,
+            &self.exec,
+        )?;
         mos.write(dsobj, 0, block, txg, &self.arc, &self.exec)?;
         self.sb = mos.close();
         Ok(())

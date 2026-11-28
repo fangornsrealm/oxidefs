@@ -387,7 +387,7 @@ pub(super) fn add_log_state(
 ) -> Vec<u64> {
     // The log space-map objects (body + `SpaceMapPhys` bonus).
     let log_objs: Vec<u64> = {
-        let mut mos = Objset::open(pool.sb.clone(), &pool.arc, MOS_OBJSET_ID, TXG, &pool.exec)
+        let mut mos = Objset::open((*pool.sb).clone(), &pool.arc, MOS_OBJSET_ID, TXG, &pool.exec)
             .expect("open the MOS (log objects)");
         let mut objs = Vec::new();
         for &(_txg, ref entries) in logs {
@@ -430,14 +430,14 @@ pub(super) fn add_log_state(
             .expect("write the log body");
             objs.push(id);
         }
-        pool.sb = mos.close();
+        (*pool.sb) = *mos.close();
         objs
     };
     // The log ZAP: `{hex txg -> log object}` (C `zap_add_int_key`).
     {
         let io = ZapIo::new(TXG, &pool.arc, &pool.exec);
         let mut zap = Zap::open(
-            pool.sb.clone(),
+            (*pool.sb).clone(),
             MOS_OBJSET_ID,
             test_zaps().log_spacemap_zap,
             &io,
@@ -447,12 +447,12 @@ pub(super) fn add_log_state(
             zap.update(format!("{:x}", log_txg).as_bytes(), log_objs[i], &io)
                 .expect("add the log ZAP entry");
         }
-        pool.sb = zap.close();
+        (*pool.sb) = *zap.close();
     }
     // The `ms_unflushed` array: metaslab 0's txg = `unflushed_txg` (C
     // `metaslab_update_ondisk_flush_data` — one LE u64 per metaslab).
     {
-        let mut mos = Objset::open(pool.sb.clone(), &pool.arc, MOS_OBJSET_ID, TXG, &pool.exec)
+        let mut mos = Objset::open((*pool.sb).clone(), &pool.arc, MOS_OBJSET_ID, TXG, &pool.exec)
             .expect("open the MOS (unflushed array)");
         let mut body = vec![0u8; OLD_MAXBLOCKSIZE as usize];
         body[0..8].copy_from_slice(&unflushed_txg.to_le_bytes());
@@ -465,7 +465,7 @@ pub(super) fn add_log_state(
             &pool.exec,
         )
         .expect("write the unflushed array");
-        pool.sb = mos.close();
+        (*pool.sb) = *mos.close();
     }
     log_objs
 }

@@ -122,7 +122,8 @@ impl Dnode {
         // allocates a fresh one and installs the new blkptr with the write's
         // birth (the C `dnode_block_remapped` new-bp install).
         self.set_block(level, blkid, BlkPtr::ZERO);
-        self.sync_block(level, blkid, &data, sb, arc, txg, executor)
+        let bp = self.sync_block(level, blkid, &data, sb, arc, txg, executor)?;
+        Ok(*bp)
     }
 
     /// Adopt a shared block (C `dnode_block_claim`, the `promote` path): the

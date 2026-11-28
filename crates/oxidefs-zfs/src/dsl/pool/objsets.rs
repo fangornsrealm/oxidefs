@@ -36,7 +36,7 @@ impl DslPool {
             self.sb.c_views.extend(c_views);
             self.data_offs.insert(dsobj, offs);
         }
-        Objset::open(self.sb.clone(), &self.arc, dsobj, txg, &self.exec)
+        Objset::open((*self.sb).clone(), &self.arc, dsobj, txg, &self.exec)
     }
 
     /// The read-only twin of [`Self::open_dataset_objset`] for a `&self`
@@ -50,7 +50,7 @@ impl DslPool {
     ///
     /// As [`Self::open_dataset_objset`].
     pub(crate) fn open_objset_for_scan(&self, id: u64, txg: Txg) -> OxideResult<Objset> {
-        let mut sb = self.sb.clone();
+        let mut sb = (*self.sb).clone();
         if sb.objsets.get(&id).is_none() {
             let ds = self.datasets.get(&id).ok_or(Error::DatasetNotFound)?;
             let bp = BlkPtr::from_raw(ds.ds.ds_bp);
@@ -98,7 +98,7 @@ impl DslPool {
         Zfs::mount_c(
             self.arc.clone(),
             self.exec.clone(),
-            self.sb.clone(),
+            (*self.sb).clone(),
             dsobj,
             txg,
         )
@@ -109,7 +109,7 @@ impl DslPool {
     /// closed sb), marking the dataset dirty so the next [`Self::sync`] re-
     /// packs its records into the C-visible dnode array.
     pub fn adopt_dataset_objset_sb(&mut self, dsobj: u64, sb: DmuSuperblock) {
-        self.sb = sb;
+        self.sb = Box::new(sb);
         self.data_dirty.insert(dsobj);
     }
 

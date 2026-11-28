@@ -277,7 +277,7 @@ pub(super) fn write_znode_record(
         &c.shared.arc,
         c.shared.exec.as_ref(),
     )?;
-    c.sb = os.close();
+    c.sb = *os.close();
     Ok(())
 }
 
@@ -378,7 +378,7 @@ pub(super) fn write_c_znode_record(
             c.shared.exec.as_ref(),
         )?;
     }
-    c.sb = os.close();
+    c.sb = *os.close();
     Ok(())
 }
 
@@ -453,7 +453,7 @@ pub(super) fn init_dir_zap(c: &mut Inner, zoid: u64, txg: Txg) -> OxideResult<()
         &c.shared.arc,
         c.shared.exec.as_ref(),
     )?;
-    c.sb = os.close();
+    c.sb = *os.close();
     Ok(())
 }
 
@@ -469,7 +469,7 @@ pub(super) fn micro_zap_block0(blocksize: u64) -> OxideResult<Vec<u8>> {
     let arc = ArcCache::new(4096);
     let io = ZapIo::new(Txg::MINIMUM, &arc, &discard);
     let zap = Zap::create(vdev_size, blocksize, ZFS_ZAP_SALT, 0, 0, &io)?;
-    let sb = zap.close();
+    let sb = *zap.close();
     let mut os = Objset::open(sb, &arc, 1, Txg::MINIMUM, &discard)?;
     os.read(1, 0, Txg::MINIMUM, &arc, &discard)
 }
@@ -519,7 +519,7 @@ pub(super) fn free_zoid(c: &mut Inner, zoid: u64, txg: Txg) -> OxideResult<()> {
             c.shared.exec.as_ref(),
         )?;
     }
-    c.sb = os.close();
+    c.sb = *os.close();
     if freed_data > 0 {
         if let Some(sink) = c.space_sink.as_ref() {
             sink.unduse_space(freed_data);

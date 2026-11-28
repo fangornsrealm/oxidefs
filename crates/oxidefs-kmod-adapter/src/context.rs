@@ -50,7 +50,7 @@ use std::collections::BTreeMap;
 use std::string::{String, ToString};
 
 use oxidefs_core::{Error, OxideResult};
-use oxidefs_zfs::DslPool;
+use oxidefs_zfs::Spa;
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -59,14 +59,18 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 // ─────────────────────────────────────────────────────────────────────
 
 /// One registered pool: its name plus a per-pool mutex around the live
-/// [`DslPool`].
+/// [`Spa`] (the Storage Pool Abstraction — the vdev tree, the labels,
+/// and the dataset layer [`oxidefs_zfs::DslPool`] at `spa.dsl`).
 ///
-/// This is the *inner* lock of the §2.6 hierarchy. Because the engine's
+/// The handle owns the whole pool, not just the dataset layer: the pool-level
+/// verbs (export / scrub / vdev ops) mutate the `Spa`'s vdevs and labels, and
+/// the dataset verbs run on `spa.dsl` — one lock serializes both, matching C's
+/// single `spa` lock (C `zfsvfs` / `dsl_pool` lock). Because the engine's
 /// mutating methods take `&mut self`, holding this `Mutex` is what serializes
-/// every dataset / pool operation on this pool (C `zfsvfs` / `dsl_pool` lock).
-/// Readers (status, dataset listing) also take it — the engine's getters are
-/// `&self`, but a single `Mutex` is simpler and deadlock-free, matching the
-/// FUSE front-end which locks the pool for every operation.
+/// every operation on this pool. Readers (status, dataset listing) also take
+/// it — the engine's getters are `&self`, but a single `Mutex` is simpler and
+/// deadlock-free, matching the FUSE front-end which locks the pool for every
+/// operation.
 ///
 /// The handle is shared with open files via [`Arc`] so an open file can hold
 /// its pool alive after the pool is removed from the registry (C keeps the
@@ -75,16 +79,17 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 pub struct PoolHandle {
     /// The pool name (the registry key).
     pub name: String,
-    /// The live engine dataset layer, serialized by this `Mutex`.
-    pub pool: Mutex<DslPool>,
+    /// The live engine pool (`Spa`: vdevs + labels + the `DslPool` dataset
+    /// layer at [`Spa::dsl`]), serialized by this `Mutex`.
+    pub spa: Mutex<Spa>,
 }
 
 impl PoolHandle {
     /// Wrap a live pool under its per-pool lock.
-    pub fn new(name: String, pool: DslPool) -> Self {
+    pub fn new(name: String, spa: Spa) -> Self {
         Self {
             name,
-            pool: Mutex::new(pool),
+            spa: Mutex::new(spa),
         }
     }
 
@@ -92,33 +97,33 @@ impl PoolHandle {
     /// lock (C `zfs_ioc_pool_stats`).
     #[must_use]
     pub fn free_space(&self) -> u64 {
-        self.pool.lock().free_space()
+        self.spa.lock().dsl.free_space()
     }
 
     /// The pool's used space (C `dsl_pool_space_used`).
     #[must_use]
     pub fn used_space(&self) -> u64 {
-        self.pool.lock().used_space()
+        self.spa.lock().dsl.used_space()
     }
 
     /// The allocatable space (C `dsl_pool_space_available`).
     #[must_use]
     pub fn space_available(&self) -> u64 {
-        self.pool.lock().space_available()
+        self.spa.lock().dsl.space_available()
     }
 
     /// The number of datasets in the pool (C `dp_map`).
     #[must_use]
     pub fn dataset_count(&self) -> usize {
-        self.pool.lock().datasets().len()
+        self.spa.lock().dsl.datasets().len()
     }
 
     /// Resolve a caller name (`pool/...` or relative) to its dataset object id
     /// (C `dsl_dataset_head` + `dp_map` lookup).
     pub fn dataset_dsobj(&self, name: &str) -> OxideResult<u64> {
-        let p = self.pool.lock();
-        let full = p.resolve_name(name)?;
-        p.dataset_by_name(&full)
+        let dsl = &self.spa.lock().dsl;
+        let full = dsl.resolve_name(name)?;
+        dsl.dataset_by_name(&full)
             .map(|d| d.dsobj)
             .ok_or(Error::DatasetNotFound)
     }
@@ -221,12 +226,12 @@ impl OxidefsContext {
     ///
     /// [`Error::AlreadyExists`] if the pool is already registered (C
     /// `zfs_ioc_pool_create` → `already exists`).
-    pub fn register_pool(&self, name: &str, pool: DslPool) -> OxideResult<Arc<PoolHandle>> {
+    pub fn register_pool(&self, name: &str, spa: Spa) -> OxideResult<Arc<PoolHandle>> {
         let mut pools = self.pools.lock();
         if pools.contains_key(name) {
             return Err(Error::AlreadyExists);
         }
-        let handle = Arc::new(PoolHandle::new(name.to_string(), pool));
+        let handle = Arc::new(PoolHandle::new(name.to_string(), spa));
         pools.insert(name.to_string(), handle.clone());
         Ok(handle)
     }
@@ -393,20 +398,32 @@ const _POOL_IS_SEND_SYNC: () = _assert_send_sync::<PoolHandle>();
 mod tests {
     use super::*;
 
-    /// Build a real pool over a fresh temp vdev, mirroring
-    /// `oxidefs-fuse::engine::Pool::create`'s setup exactly (pre-size the vdev
-    /// file, wrap it in `FileBlockIo` → `BlockIoExecutor` → `DslExecutor`, then
-    /// `DslPool::create`). 128 MiB is plenty for the MOS + name ZAP + root
-    /// dataset.
+    /// Build a real pool over a fresh temp vdev (pre-size the vdev file, wrap
+    /// it in `FileBlockIo`, then `Spa::create` — the same chain the
+    /// `SpaPool::create` control plane uses). 128 MiB is plenty for the
+    /// labels + MOS + name ZAP + root dataset.
     ///
     /// Returns the pool plus the `TempDir` that keeps the vdev file alive —
     /// callers must keep the returned `TempDir` in scope for the pool's
     /// lifetime.
-    fn make_pool(name: &str) -> (DslPool, tempfile::TempDir) {
-        use oxidefs_core::Txg;
+    fn make_pool(name: &str) -> (Spa, tempfile::TempDir) {
+        use oxidefs_kernel::sync::Arc;
+        use oxidefs_kernel::time::TimeSource;
         use oxidefs_kernel::FileBlockIo;
-        use oxidefs_zfs::io::BlockIoExecutor;
-        use oxidefs_zfs::{ArcCache, DslExecutor};
+        use oxidefs_zfs::vdev::VdevKind;
+
+        struct StdTime;
+        impl TimeSource for StdTime {
+            fn monotonic_ns(&self) -> u64 {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(0)
+            }
+            fn wallclock_ns(&self) -> u64 {
+                self.monotonic_ns()
+            }
+        }
 
         let dir = tempfile::tempdir().expect("tempdir");
         let vdev = dir.path().join(format!("{name}.vdev"));
@@ -416,20 +433,20 @@ mod tests {
             .set_len(vdev_size)
             .expect("pre-size vdev");
         let io = FileBlockIo::open(&vdev, 4096).expect("open blockio");
-        let exec = DslExecutor::new(BlockIoExecutor::new(Box::new(io)));
-        let pool = DslPool::create(
+        let dev = Arc::from_concrete(Arc::new(io));
+        let path = vdev.display().to_string();
+        let leaves = vec![(path, VdevKind::File, dev, vdev_size)];
+        let spa = Spa::create(
             name,
-            vdev_size,
-            ArcCache::new(1 << 20),
-            exec,
+            leaves,
+            &StdTime,
             // The tests' entropy source (Component 4): the deterministic
             // `SplitMixEntropy` fixture (C draws from `random_get_pseudo_bytes`;
             // the oracle masks the values).
             oxidefs_kernel::entropy_arc(oxidefs_kernel::SplitMixEntropy::default()),
-            Txg::MINIMUM,
         )
         .expect("create pool");
-        (pool, dir)
+        (spa, dir)
     }
 
     /// `OxidefsContext` is `Send + Sync` (required for a module-static behind

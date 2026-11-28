@@ -2,6 +2,7 @@
 //! Clone bookkeeping, clone create / destroy and promote (C `dsl_clone_*`).
 
 use super::*;
+use alloc::boxed::Box;
 
 impl DslPool {
     /// Whether `origin_dsobj`'s clone bookkeeping uses the **D5**
@@ -70,7 +71,7 @@ impl DslPool {
             return Ok((next_clones_zap, clones_zap));
         }
         {
-            let mut mos = Objset::open(self.sb.clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
+            let mut mos = Objset::open((*self.sb).clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
             if next_clones_zap == 0 {
                 let z = mos.next_object();
                 mos.create_object(
@@ -281,7 +282,7 @@ impl DslPool {
             self.free_snapshot_new(&snap_name, snap_dsobj, txg)?;
         } else {
             self.name_remove(&snap_name, txg)?;
-            let mut mos = Objset::open(self.sb.clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
+            let mut mos = Objset::open((*self.sb).clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
             mos.free_object(snap_dsobj, txg, &self.arc, &self.exec)?;
             self.sb = mos.close();
             self.datasets.remove(&snap_dsobj);
@@ -512,7 +513,7 @@ impl DslPool {
         // parent, crash-consistent), exactly as `create_dataset_new` does —
         // but the dir carries the origin (the 6th `dsl_dir_bonus` arg).
         let (dir, dsobj, childmap, props, snapmap, deadlist, dl_bpobj) = {
-            let mut mos = Objset::open(self.sb.clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
+            let mut mos = Objset::open((*self.sb).clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
             let dir = mos.next_object();
             let dsobj = mos.next_object();
             let childmap = mos.next_object();
@@ -628,7 +629,7 @@ impl DslPool {
             txg,
             guid,
         );
-        clone.ds = DslDatasetPhys {
+        clone.ds = Box::new(DslDatasetPhys {
             ds_dir_obj: dir,
             ds_prev_snap_obj: snap_dsobj,
             ds_prev_snap_txg: origin_creation_txg,
@@ -641,8 +642,8 @@ impl DslPool {
             ds_flags: DS_FLAG_UNIQUE_ACCURATE,
             ds_bp: origin_bp, // C-parity: the clone shares the origin's data objset
             ..DslDatasetPhys::zeroed()
-        };
-        clone.dd = DslDirPhys {
+        });
+        clone.dd = Box::new(DslDirPhys {
             dd_head_dataset_obj: dsobj,
             dd_parent_obj: parent_dir,
             dd_child_dir_zapobj: childmap,
@@ -650,7 +651,7 @@ impl DslPool {
             dd_flags: DD_FLAG_USED_BREAKDOWN,
             dd_origin_obj: snap_dsobj,
             ..DslDirPhys::zeroed()
-        };
+        });
         clone.origin_name = snap_name.to_string();
         self.datasets.insert(dsobj, clone);
         // The origin snapshot gains a clone. Protocol-dispatched on
@@ -728,7 +729,7 @@ impl DslPool {
         clone.origin_name = snap_name.to_string();
         // Durability: the record object, then the name-map entry.
         {
-            let mut mos = Objset::open(self.sb.clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
+            let mut mos = Objset::open((*self.sb).clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
             mos.write(dsobj, 0, clone.header_bytes(), txg, &self.arc, &self.exec)?;
             self.sb = mos.close();
         }
@@ -911,7 +912,7 @@ impl DslPool {
         //     and swap the clone bookkeeping onto the old head.
         let (clone_dir, clone_dd) = self
             .dataset(clone_dsobj)
-            .map(|c| (c.ds.ds_dir_obj, c.dd))
+            .map(|c| (c.ds.ds_dir_obj, (*c.dd).clone()))
             .unwrap_or((0, DslDirPhys::zeroed()));
         if self.layout == DslLayout::New {
             // The clone bookkeeping swap (count-neutral — one clone out, the
@@ -959,7 +960,7 @@ impl DslPool {
                 .expect("the snapshot");
             snap.name = new_snap_name.clone();
             snap.ds.ds_dir_obj = clone_dir;
-            snap.dd = clone_dd;
+            snap.dd = Box::new(clone_dd);
         } else {
             let snap = self
                 .datasets

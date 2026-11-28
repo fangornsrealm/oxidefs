@@ -1015,9 +1015,9 @@ pub(super) fn c_props_zap_loads_mountpoint_refquota_and_sources() {
         "a NEW-layout dataset allocates a props ZAP"
     );
     let refquota: u64 = 1u64 << 20; // 1 MiB — comfortably below the pool's free space
-    pool.sb = {
+    (*pool.sb) = {
         let io = ZapIo::new(TXG, &pool.arc, &pool.exec);
-        let mut zap = Zap::open(pool.sb.clone(), MOS_OBJSET_ID, props_zapobj, &io).expect("open");
+        let mut zap = Zap::open((*pool.sb).clone(), MOS_OBJSET_ID, props_zapobj, &io).expect("open");
         // A local `mountpoint` (byte string, C's string-prop shape).
         zap.update_raw(b"mountpoint", b"/mnt/data", 1, 9, &io)
             .expect("local mountpoint");
@@ -1030,7 +1030,7 @@ pub(super) fn c_props_zap_loads_mountpoint_refquota_and_sources() {
         // The `$hasrecvd` sentinel (a throwaway 8-byte 0, C `zfs receive`).
         zap.update_raw(b"$hasrecvd", &[0u8; 8], 8, 1, &io)
             .expect("$hasrecvd");
-        zap.close()
+        *zap.close()
     };
     pool.sync(TXG).expect("sync (persist the props ZAP)");
     let new_root = pool.last_mos_root().expect("a refreshed MOS root");
@@ -1132,19 +1132,19 @@ pub(super) fn gate_refuses_an_unmodeled_active_feature() {
     // modeled active set (`com.delphix:bookmarks`: modeled-table, refcount
     // 0 at create) — the P3.1 feature-half violation (99.08 §2 P3.1):
     // a known GUID active (refcount > 0) outside the modeled set.
-    pool.sb = {
+    (*pool.sb) = {
         let io = ZapIo::new(TXG, &pool.arc, &pool.exec);
         let mut dir =
-            Zap::open(pool.sb.clone(), MOS_OBJSET_ID, NAME_ZAP_OBJ, &io).expect("the pool dir");
+            Zap::open((*pool.sb).clone(), MOS_OBJSET_ID, NAME_ZAP_OBJ, &io).expect("the pool dir");
         let for_write = dir
             .lookup(b"features_for_write", &io)
             .expect("features_for_write");
         dir.close();
         let mut zap =
-            Zap::open(pool.sb.clone(), MOS_OBJSET_ID, for_write, &io).expect("the feature ZAP");
+            Zap::open((*pool.sb).clone(), MOS_OBJSET_ID, for_write, &io).expect("the feature ZAP");
         zap.update(b"com.delphix:bookmarks", 1, &io)
             .expect("activate bookmarks (refcount 1)");
-        zap.close()
+        *zap.close()
     };
     // The ZAP update rewrote the MOS dnode array in place (`sync_c_view_in_place`):
     // the durable root's meta-dnode blkptr is stale relative to the fresh
@@ -1224,14 +1224,14 @@ pub(super) fn gate_refuses_a_deduped_dataset() {
         props_zapobj, 0,
         "a NEW-layout dataset allocates a props ZAP"
     );
-    pool.sb = {
+    (*pool.sb) = {
         let io = ZapIo::new(TXG, &pool.arc, &pool.exec);
         let mut zap =
-            Zap::open(pool.sb.clone(), MOS_OBJSET_ID, props_zapobj, &io).expect("open the ZAP");
+            Zap::open((*pool.sb).clone(), MOS_OBJSET_ID, props_zapobj, &io).expect("open the ZAP");
         // `dedup` is a string property (intsz=1, NUL-terminated C string).
         zap.update_raw(b"dedup", b"on\0", 1, 3, &io)
             .expect("dedup=on");
-        zap.close()
+        *zap.close()
     };
     pool.sync(TXG).expect("sync (persist the props ZAP)");
     let new_root = pool.last_mos_root().expect("a refreshed MOS root");

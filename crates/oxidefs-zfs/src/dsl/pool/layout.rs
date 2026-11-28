@@ -131,7 +131,13 @@ pub(super) fn dsl_userref_bonus(time: u64) -> [u8; DSL_USERREF_PHYS_SIZE] {
 /// `creation_time` is the dir's `dd_creation_time` (C `dsl_dir.c:974`
 /// `ddphys->dd_creation_time = gethrestime_sec()`): the wall-clock seconds
 /// at creation (Finding #3 — C pools carry the per-run create time, not 0).
+///
+/// Returns a heap buffer: the record is a 256 B value, and the create path
+/// calls this ~5× in one function — by-value `[u8; 256]` returns gave the
+/// `create_with_config` frame a per-call-site ~512 B stack cost (the
+/// 16 KiB kernel stack budget, M3 blocker).
 #[must_use]
+#[inline(never)]
 pub(super) fn dsl_dir_bonus(
     creation_time: u64,
     head: u64,
@@ -141,8 +147,8 @@ pub(super) fn dsl_dir_bonus(
     flags: u64,
     origin: u64,
     clones: u64,
-) -> [u8; DSL_DIR_PHYS_SIZE] {
-    DslDirPhys {
+) -> Vec<u8> {
+    let rec = DslDirPhys {
         dd_creation_time: creation_time,
         dd_head_dataset_obj: head,
         dd_parent_obj: parent,
@@ -152,8 +158,10 @@ pub(super) fn dsl_dir_bonus(
         dd_origin_obj: origin,
         dd_clones: clones,
         ..DslDirPhys::zeroed()
-    }
-    .to_bytes()
+    };
+    let mut out = vec![0u8; DSL_DIR_PHYS_SIZE];
+    out[..DSL_DIR_PHYS_SIZE].copy_from_slice(&rec.to_bytes());
+    out
 }
 
 /// C `UNIQUE_MASK` (include/sys/unique.h, `UNIQUE_BITS 56`): the
@@ -222,7 +230,13 @@ pub(super) fn draw_bytes(entropy: &Arc<dyn EntropySource>, n: usize) -> OxideRes
 /// dsl_dataset.c:1256-1266): the origin snapshot's `next_clones` ZAP
 /// (`DMU_OT_NEXT_CLONES`, type 37, seeded with each clone's dsobj — C
 /// `zap_add_int`).
+///
+/// Returns a heap buffer: the record is a 336 B value, and the create path
+/// calls this ~6× in one function — by-value `[u8; 336]` returns gave the
+/// `create_with_config` frame a per-call-site ~672 B stack cost (the
+/// 16 KiB kernel stack budget, M3 blocker).
 #[must_use]
+#[inline(never)]
 pub(super) fn dsl_dataset_bonus(
     dir: u64,
     prev: u64,
@@ -238,8 +252,8 @@ pub(super) fn dsl_dataset_bonus(
     guid: u64,
     flags: u64,
     bp: BlkPtrRaw,
-) -> [u8; DSL_DATASET_PHYS_SIZE] {
-    DslDatasetPhys {
+) -> Vec<u8> {
+    let rec = DslDatasetPhys {
         ds_dir_obj: dir,
         ds_prev_snap_obj: prev,
         ds_prev_snap_txg: prev_txg,
@@ -255,8 +269,10 @@ pub(super) fn dsl_dataset_bonus(
         ds_flags: flags,
         ds_bp: bp,
         ..DslDatasetPhys::zeroed()
-    }
-    .to_bytes()
+    };
+    let mut out = vec![0u8; DSL_DATASET_PHYS_SIZE];
+    out[..DSL_DATASET_PHYS_SIZE].copy_from_slice(&rec.to_bytes());
+    out
 }
 
 /// A ZAP's block 0: a fresh (entry-less) micro header (with salt `salt`)
@@ -309,7 +325,9 @@ pub(super) const EMPTY_BPOBJ_GUID: &[u8] = b"com.delphix:empty_bpobj";
 /// `head = 0`, `tail = 1`, `length = 1`; minutes and days stay all-zero.
 #[must_use]
 pub(super) fn txg_log_time_table(now: u64, txg: u64, months: bool) -> Vec<u8> {
-    let mut words = [0u64; 515];
+    // Heap words (the 515-word record is a 4 KiB value — never on the kernel
+    // task stack, the M3 blocker).
+    let mut words = vec![0u64; 515];
     if months {
         words[0] = 0; // head
         words[1] = 1; // tail

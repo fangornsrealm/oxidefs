@@ -54,6 +54,7 @@ pub mod vdev;
 pub mod zap;
 pub mod zfsfs;
 pub mod zil;
+pub mod zzz_size_probe; // TEMPORARY — M3 size probe, delete
 pub use oxidefs_zstd as zstd;
 pub mod zvol;
 

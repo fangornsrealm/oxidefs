@@ -80,7 +80,7 @@ pub(super) fn write_data(
         pos += slice_len;
         in_block = 0;
     }
-    c.sb = os.close();
+    c.sb = *os.close();
     if new_bytes > 0 {
         if let Some(sink) = c.space_sink.as_ref() {
             sink.diduse_space(new_bytes);

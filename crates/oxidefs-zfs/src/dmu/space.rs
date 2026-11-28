@@ -807,7 +807,9 @@ impl DmuSuperblock {
             return;
         }
         let mut groups = groups;
-        groups.sort_by_key(|(id, _)| *id);
+        // Vdev ids are unique — total order, unstable avoids the stable path's
+        // 4K stack scratch (kernel 16 KiB task stack).
+        groups.sort_unstable_by_key(|(id, _)| *id);
         let (first_id, first) = groups.remove(0);
         let space = SpaSpace::new_single(first_id, first);
         for (id, g) in groups {

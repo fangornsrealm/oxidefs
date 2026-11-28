@@ -1014,7 +1014,9 @@ fn convert_range(
         offset: start,
         run: end - start,
     });
-    out.sort_by_key(|e| e.offset);
+    // Offsets are unique per entry, so ordering is total — unstable avoids
+    // the 4K stack scratch of the stable path (kernel 16 KiB task stack).
+    out.sort_unstable_by_key(|e| e.offset);
     coalesce(out)
 }
 

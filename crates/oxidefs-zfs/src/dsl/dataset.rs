@@ -32,6 +32,7 @@
 //!
 //! `no_std`-clean: `alloc` for the maps and the name, `core` otherwise.
 
+use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -75,16 +76,24 @@ pub struct DslDataset {
     /// The full dataset name (C `ds_name`).
     pub name: String,
     /// The dataset record (C `ds_phys`, `dsl_dataset_phys_t`).
-    pub ds: DslDatasetPhys,
+    ///
+    /// Heap-boxed (C `dsl_dataset_t` is a heap object): the record is a 320
+    /// B value, and `DslDataset` is constructed / moved / inserted by value
+    /// across the pool paths — keeping it inline gave the open / create
+    /// frames their ~1.8 K-per-dataset stack cost (the 16 KiB kernel stack
+    /// budget, M3 blocker).
+    pub ds: Box<DslDatasetPhys>,
     /// The dir record (C `dd_phys`, `dsl_dir_phys_t` — the same MOS object).
-    pub dd: DslDirPhys,
+    /// Heap-boxed for the same kernel-stack reason as [`Self::ds`].
+    pub dd: Box<DslDirPhys>,
     /// The dataset's ZIL (C `ds_zil`, `zilog_t`; the K5/K6 seam). Locked:
     /// a [`Zilog`] is `Send` but intentionally **not** `Sync` (raw
     /// pointers + `FnOnce` callbacks, see `zil::zlog`), and PLAN §0.2
     /// requires the pool (and its datasets) to be `Send + Sync` — the lock
     /// is the §0.2 way to make that hold (one thread at a time, safe to
-    /// share).
-    pub zil: Mutex<Zilog>,
+    /// share). The `Zilog` itself (816 B, the biggest field) is heap-boxed
+    /// for the same kernel-stack reason as [`Self::ds`].
+    pub zil: Mutex<Box<Zilog>>,
     /// The stored properties (C: the props ZAP; MVP: the header extras).
     pub props: DslProps,
     /// Named user holds: `tag → hold time (seconds)` (C `dsl_userhold`;
@@ -149,20 +158,32 @@ impl DslDataset {
     /// A fresh dataset (C `dsl_dataset_create_sync_dd` + `zero_zil`): zeroed
     /// phys with the identity / creation fields filled, a zeroed ZIL header
     /// (C `dsl_dataset_zero_zil`), no props / holds / snapshots yet.
+    ///
+    /// Heap-boxed return (M3 kernel-stack budget): the 480-B `DslDataset`
+    /// returned by value put the sret slot + local copy (~1 K) in every
+    /// caller's frame (the open / create dataset-walk paths); the `Box`
+    /// moves that cost into this (I/O-free) frame — callers insert it
+    /// directly into the pool's `Box`-keyed maps.
     #[must_use]
-    pub fn new(dsobj: u64, name: String, creation_time: u64, creation_txg: Txg, guid: u64) -> Self {
+    pub fn new(
+        dsobj: u64,
+        name: String,
+        creation_time: u64,
+        creation_txg: Txg,
+        guid: u64,
+    ) -> Box<Self> {
         let mut ds = DslDatasetPhys::zeroed();
         ds.ds_guid = guid;
         ds.ds_creation_time = creation_time;
         ds.ds_creation_txg = creation_txg.to_u64();
         let mut dd = DslDirPhys::zeroed();
         dd.dd_head_dataset_obj = dsobj;
-        Self {
+        Box::new(Self {
             dsobj,
             name,
-            ds,
-            dd,
-            zil: Mutex::new(Zilog::new(dsobj, DSL_DATASET_BLOCKSIZE)),
+            ds: Box::new(ds),
+            dd: Box::new(dd),
+            zil: Mutex::new(Box::new(Zilog::new(dsobj, DSL_DATASET_BLOCKSIZE))),
             props: DslProps::new(),
             userholds: BTreeMap::new(),
             snapnames: BTreeMap::new(),
@@ -179,7 +200,7 @@ impl DslDataset {
             blocks_born: 0,
             blocks_killed: 0,
             blocks_remapped: 0,
-        }
+        })
     }
 
     /// The dataset name bytes (C `ds_name`, NUL-less in the MVP).
@@ -612,8 +633,8 @@ impl DslDataset {
     #[must_use]
     pub fn header_bytes(&self) -> Vec<u8> {
         let header = DslDatasetHeader {
-            ds: self.ds,
-            dd: self.dd,
+            ds: *self.ds,
+            dd: *self.dd,
             zil: self.zil.lock().header,
         };
         let mut v: Vec<u8> = Vec::with_capacity(DSL_DATASET_BLOCKSIZE as usize);
@@ -713,7 +734,7 @@ impl DslDataset {
     ///
     /// [`Error::Corrupt`] on a short block or a truncated / malformed extras
     /// section.
-    pub fn from_block(dsobj: u64, name: String, block: &[u8]) -> OxideResult<Self> {
+    pub fn from_block(dsobj: u64, name: String, block: &[u8]) -> OxideResult<Box<Self>> {
         if block.len() < DSL_DATASET_HEADER_SIZE {
             return Err(Error::Corrupt);
         }
@@ -721,9 +742,13 @@ impl DslDataset {
         let mut ds = Self {
             dsobj,
             name,
-            ds: header.ds,
-            dd: header.dd,
-            zil: Mutex::new(Zilog::with_header(dsobj, DSL_DATASET_BLOCKSIZE, header.zil)),
+            ds: Box::new(header.ds),
+            dd: Box::new(header.dd),
+            zil: Mutex::new(Box::new(Zilog::with_header(
+                dsobj,
+                DSL_DATASET_BLOCKSIZE,
+                header.zil,
+            ))),
             props: DslProps::new(),
             userholds: BTreeMap::new(),
             snapnames: BTreeMap::new(),
@@ -742,7 +767,7 @@ impl DslDataset {
             blocks_remapped: 0,
         };
         ds.deserialize_extras(&block[DSL_DATASET_HEADER_SIZE..])?;
-        Ok(ds)
+        Ok(Box::new(ds))
     }
 
     // -- resumable receive state (K6-7b) -----------------------------------
@@ -959,7 +984,7 @@ mod tests {
     const TXG: Txg = Txg::MINIMUM;
 
     fn ds(name: &str) -> DslDataset {
-        DslDataset::new(7, name.to_string(), 1_700_000_000, TXG, 42)
+        *DslDataset::new(7, name.to_string(), 1_700_000_000, TXG, 42)
     }
 
     #[test]

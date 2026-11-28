@@ -71,7 +71,7 @@ pub(super) fn parity_o4_d2_child_creation_time_is_the_pool_clock() {
     // The on-disk bonus, byte-for-byte at the C offsets (the 320-byte
     // shape is pinned by the L1 layout diff; `ds_creation_txg` at 56).
     let mut mos =
-        Objset::open(pool.sb.clone(), &pool.arc, MOS_OBJSET_ID, TXG, &pool.exec).expect("the MOS");
+        Objset::open((*pool.sb).clone(), &pool.arc, MOS_OBJSET_ID, TXG, &pool.exec).expect("the MOS");
     let bonus = mos
         .bonus(child.dsobj, &pool.arc, TXG, &pool.exec)
         .expect("the bonus");
@@ -107,7 +107,7 @@ pub(super) fn parity_o4_d3_fsid_guid_independent_from_guid() {
     // The on-disk bonus, byte-for-byte at the C offsets (fsid 104 / guid
     // 112) — the two values are distinct on disk, not just in memory.
     let mut mos =
-        Objset::open(pool.sb.clone(), &pool.arc, MOS_OBJSET_ID, TXG, &pool.exec).expect("the MOS");
+        Objset::open((*pool.sb).clone(), &pool.arc, MOS_OBJSET_ID, TXG, &pool.exec).expect("the MOS");
     let bonus = mos
         .bonus(child.dsobj, &pool.arc, TXG, &pool.exec)
         .expect("the bonus");
@@ -152,7 +152,7 @@ pub(super) fn parity_o1_d1_history_object_shape_and_record() {
     use crate::vdev::label::HISTORY_OBJECT;
     let pool = create_tank();
     let mut mos =
-        Objset::open(pool.sb.clone(), &pool.arc, MOS_OBJSET_ID, TXG, &pool.exec).expect("the MOS");
+        Objset::open((*pool.sb).clone(), &pool.arc, MOS_OBJSET_ID, TXG, &pool.exec).expect("the MOS");
 
     // The dnode shape (the L1 type histogram pins this): data type 29
     // (`DMU_OT_SPA_HISTORY`), bonus type 30 (`DMU_OT_SPA_HISTORY_`
@@ -242,7 +242,7 @@ pub(super) fn parity_o1_d1_pool_dir_salt_and_crrd() {
     // `has_per_vdev_zaps` sentinel couples to.
     let io = ZapIo::new(TXG, &pool.arc, &pool.exec);
     let mut zap =
-        Zap::open(pool.sb.clone(), MOS_OBJSET_ID, NAME_ZAP_OBJ, &io).expect("the pool dir");
+        Zap::open((*pool.sb).clone(), MOS_OBJSET_ID, NAME_ZAP_OBJ, &io).expect("the pool dir");
     assert_eq!(
         zap.lookup(b"history", &io).expect("the history entry"),
         crate::vdev::label::HISTORY_OBJECT,
@@ -303,7 +303,7 @@ pub(super) fn parity_o1_d1_pool_dir_salt_and_crrd() {
     // `SPA_MINBLOCKSIZE` (C `dnode_allocate`, `dnode.c:733`), not the
     // objset's 4 KiB default).
     let mos =
-        Objset::open(pool.sb.clone(), &pool.arc, MOS_OBJSET_ID, TXG, &pool.exec).expect("the MOS");
+        Objset::open((*pool.sb).clone(), &pool.arc, MOS_OBJSET_ID, TXG, &pool.exec).expect("the MOS");
     for obj in [zaps.vdev_zap_map, zaps.log_spacemap_zap] {
         assert_eq!(
             mos.object_type(obj),
@@ -334,7 +334,7 @@ pub(super) fn parity_o1_d2_per_vdev_zaps() {
     // `metaslab_update_ondisk_flush_data`: `DMU_OTN_UINT64_METADATA`, the
     // 128 KiB `SPA_OLD_MAXBLOCKSIZE` block).
     let mos =
-        Objset::open(pool.sb.clone(), &pool.arc, MOS_OBJSET_ID, TXG, &pool.exec).expect("the MOS");
+        Objset::open((*pool.sb).clone(), &pool.arc, MOS_OBJSET_ID, TXG, &pool.exec).expect("the MOS");
     for obj in [zaps.root_zap, zaps.top_zap]
         .into_iter()
         .chain(zaps.leaf_zaps.iter().copied())
@@ -368,7 +368,7 @@ pub(super) fn parity_o1_d2_per_vdev_zaps() {
     // other entries on a fresh pool).
     let io = ZapIo::new(TXG, &pool.arc, &pool.exec);
     let mut zap =
-        Zap::open(pool.sb.clone(), MOS_OBJSET_ID, zaps.top_zap, &io).expect("the top ZAP");
+        Zap::open((*pool.sb).clone(), MOS_OBJSET_ID, zaps.top_zap, &io).expect("the top ZAP");
     let mut cursor = zap.cursor_init(&io).expect("the cursor");
     let mut top_entries: Vec<(Vec<u8>, u64)> = Vec::new();
     while let Some(attr) = cursor.next() {
@@ -390,7 +390,7 @@ pub(super) fn parity_o1_d2_per_vdev_zaps() {
     );
     drop(zap);
     for obj in core::iter::once(zaps.root_zap).chain(zaps.leaf_zaps.iter().copied()) {
-        let mut zap = Zap::open(pool.sb.clone(), MOS_OBJSET_ID, obj, &io).expect("the ZAP");
+        let mut zap = Zap::open((*pool.sb).clone(), MOS_OBJSET_ID, obj, &io).expect("the ZAP");
         let mut cursor = zap.cursor_init(&io).expect("the cursor");
         assert!(
             cursor.next().is_none(),
@@ -403,7 +403,7 @@ pub(super) fn parity_o1_d2_per_vdev_zaps() {
     // string C's `snprintf(name, "%llx", zapobj)` + `zap_add(..., 8,`
     // `...)` produces) — exactly the root + top + one-per-leaf set (count
     // = 2 + nleaf).
-    let mut zap = Zap::open(pool.sb.clone(), MOS_OBJSET_ID, zaps.vdev_zap_map, &io)
+    let mut zap = Zap::open((*pool.sb).clone(), MOS_OBJSET_ID, zaps.vdev_zap_map, &io)
         .expect("the vdev_zap_map");
     let mut cursor = zap.cursor_init(&io).expect("the cursor");
     let mut entries: Vec<(Vec<u8>, u64)> = Vec::new();
@@ -491,14 +491,14 @@ pub(super) fn parity_o1_d2_config_sentinel_and_per_vdev_keys() {
     .expect("create_with_config");
 
     let mut mos =
-        Objset::open(pool.sb.clone(), &pool.arc, MOS_OBJSET_ID, TXG, &pool.exec).expect("the MOS");
+        Objset::open((*pool.sb).clone(), &pool.arc, MOS_OBJSET_ID, TXG, &pool.exec).expect("the MOS");
 
     // The config object's id is allocated at create (the chunk-model order,
     // obj 53 here), not a fixed constant — resolve it from the pool dir
     // (MOS obj 1, the `config` key) the way C does.
     let config_obj = {
         let io = ZapIo::new(TXG, &pool.arc, &pool.exec);
-        let mut dir = Zap::open(pool.sb.clone(), MOS_OBJSET_ID, 1, &io).expect("the pool dir");
+        let mut dir = Zap::open((*pool.sb).clone(), MOS_OBJSET_ID, 1, &io).expect("the pool dir");
         dir.lookup(b"config", &io).expect("the config key")
     };
 
@@ -862,7 +862,7 @@ pub(super) fn parity_o1_d5_root_ds_zapified() {
     // `zap_create` → `blocksize == 0` → `SPA_MINBLOCKSIZE`,
     // `dnode.c:733`) — not the objset's 4 KiB default.
     let mos =
-        Objset::open(pool.sb.clone(), &pool.arc, MOS_OBJSET_ID, TXG, &pool.exec).expect("the MOS");
+        Objset::open((*pool.sb).clone(), &pool.arc, MOS_OBJSET_ID, TXG, &pool.exec).expect("the MOS");
     assert_eq!(
         mos.object_blocksize(root_ds),
         Some(MIN_BLKSIZE),
@@ -875,7 +875,7 @@ pub(super) fn parity_o1_d5_root_ds_zapified() {
     // inactive on a fresh unencrypted pool, so it is absent.
     let io = ZapIo::new(TXG, &pool.arc, &pool.exec);
     let mut zap =
-        Zap::open(pool.sb.clone(), MOS_OBJSET_ID, root_ds, &io).expect("the root ds ZAP opens");
+        Zap::open((*pool.sb).clone(), MOS_OBJSET_ID, root_ds, &io).expect("the root ds ZAP opens");
     assert_eq!(
         zap.lookup(b"org.zfsonlinux:userobj_accounting", &io)
             .expect("userobj_accounting"),
@@ -922,7 +922,7 @@ pub(super) fn parity_o1_d5_clone_zaps_seeded() {
     // dir's bonus names the DSL_CLONES ZAP, and the root dir's bonus names
     // the origin snap as its origin.
     let mut mos =
-        Objset::open(pool.sb.clone(), &pool.arc, MOS_OBJSET_ID, TXG, &pool.exec).expect("the MOS");
+        Objset::open((*pool.sb).clone(), &pool.arc, MOS_OBJSET_ID, TXG, &pool.exec).expect("the MOS");
     let snap_phys = DslDatasetPhys::from_bytes(
         &mos.bonus(origin_snap, &pool.arc, TXG, &pool.exec)
             .expect("origin snap bonus"),
@@ -973,7 +973,7 @@ pub(super) fn parity_o1_d5_clone_zaps_seeded() {
     let io = ZapIo::new(TXG, &pool.arc, &pool.exec);
     for zobj in [next_clones, clones] {
         let mut zap =
-            Zap::open(pool.sb.clone(), MOS_OBJSET_ID, zobj, &io).expect("the clone ZAP opens");
+            Zap::open((*pool.sb).clone(), MOS_OBJSET_ID, zobj, &io).expect("the clone ZAP opens");
         assert_eq!(
             zap.count(&io).expect("count"),
             1,
@@ -1051,7 +1051,7 @@ pub(super) fn create_with_config_seeds_the_deadlists() {
     let io = ZapIo::new(TXG, &pool.arc, &pool.exec);
     for (dlist, dlbp) in [(56u64, 57u64), (49u64, 50u64)] {
         let mut zap =
-            Zap::open(pool.sb.clone(), MOS_OBJSET_ID, dlist, &io).expect("the deadlist ZAP opens");
+            Zap::open((*pool.sb).clone(), MOS_OBJSET_ID, dlist, &io).expect("the deadlist ZAP opens");
         let key = deadlist_key(0);
         let value = zap
             .lookup(&key, &io)
@@ -1060,7 +1060,7 @@ pub(super) fn create_with_config_seeds_the_deadlists() {
             value, dlbp,
             "deadlist {dlist}'s seed key names its empty bpobj"
         );
-        let mut mos = Objset::open(pool.sb.clone(), &pool.arc, MOS_OBJSET_ID, TXG, &pool.exec)
+        let mut mos = Objset::open((*pool.sb).clone(), &pool.arc, MOS_OBJSET_ID, TXG, &pool.exec)
             .expect("the MOS");
         assert_eq!(
             mos.bonus(dlbp, &pool.arc, TXG, &pool.exec)
@@ -1076,7 +1076,7 @@ pub(super) fn create_with_config_seeds_the_deadlists() {
     // no seed entry at all (the snapshot inherits the head's
     // pre-snapshot, empty, deadlist — C allocates no bpobj for it).
     let mut zap =
-        Zap::open(pool.sb.clone(), MOS_OBJSET_ID, 47, &io).expect("the snap deadlist ZAP opens");
+        Zap::open((*pool.sb).clone(), MOS_OBJSET_ID, 47, &io).expect("the snap deadlist ZAP opens");
     assert!(
         zap.lookup(&deadlist_key(0), &io).is_err(),
         "the origin snap's deadlist stays empty (no seeded key)"

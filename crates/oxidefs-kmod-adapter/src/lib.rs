@@ -77,8 +77,10 @@ pub use errno::{enosys, errno_of, EINVAL, ENOSYS, ENOTTY, EPERM};
 pub use wire::{ZfsCmdWire, ZFS_CMD_T_SIZE};
 
 // The engine types the adapter exposes (re-exported so the kernel module names
-// them through one crate).
-pub use oxidefs_zfs::{ArcCache, DslExecutor, DslPool, Volume, ZVOL_DEFAULT_VOLBLOCKSIZE};
+// them through one crate). `Spa` is the pool-level type the backends build and
+// the registry stores; `DslPool` is still the dataset-layer surface reached
+// through `spa.dsl`.
+pub use oxidefs_zfs::{ArcCache, DslExecutor, DslPool, Spa, Volume, ZVOL_DEFAULT_VOLBLOCKSIZE};
 
 pub use oxidefs_core::{Error, OxideResult, Txg};
 

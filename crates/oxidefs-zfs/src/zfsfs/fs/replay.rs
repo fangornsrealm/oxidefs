@@ -95,13 +95,13 @@ impl ZfsReplay {
                             shared.exec.as_ref(),
                         )?;
                     }
-                    sb = os.close();
+                    sb = *os.close();
                 }
                 let io = ZapIo::new(txg, &shared.arc, shared.exec.as_ref());
                 let mut zap = Zap::open(sb.clone(), shared.os_id, lr_create.lr_doid, &io)?;
                 // add-or-overwrite: idempotent
                 zap.update(&name, lr_create.lr_foid, &io)?;
-                sb = zap.close();
+                sb = *zap.close();
                 write_superblock(&sb, txg, shared.exec.as_ref())?;
             }
             TX_REMOVE | TX_RMDIR => {
@@ -118,7 +118,7 @@ impl ZfsReplay {
                 } else {
                     None
                 };
-                sb = zap.close();
+                sb = *zap.close();
                 // Free the object (idempotent). Without this, a `TX_CREATE`
                 // replayed earlier in the chain resurrects a record the
                 // original op had already freed, and the name-less record
@@ -143,7 +143,7 @@ impl ZfsReplay {
                         &shared.arc,
                         shared.exec.as_ref(),
                     )?;
-                    sb = os.close();
+                    sb = *os.close();
                 }
                 write_superblock(&sb, txg, shared.exec.as_ref())?;
             }
@@ -158,10 +158,10 @@ impl ZfsReplay {
                     return Ok(()); // already gone: idempotent no-op
                 };
                 zap_s.remove(&sname, &io)?;
-                sb = zap_s.close();
+                sb = *zap_s.close();
                 let mut zap_t = Zap::open(sb.clone(), shared.os_id, lr_rename.lr_tdoid, &io)?;
                 zap_t.update(&tname, zoid, &io)?; // idempotent
-                sb = zap_t.close();
+                sb = *zap_t.close();
                 write_superblock(&sb, txg, shared.exec.as_ref())?;
             }
             TX_LINK => {
@@ -178,7 +178,7 @@ impl ZfsReplay {
                     rec.bump_link();
                     write_znode_record_shared(shared, &mut sb, lr_link.lr_link_obj, &rec, txg)?;
                 }
-                sb = zap.close();
+                sb = *zap.close();
                 write_superblock(&sb, txg, shared.exec.as_ref())?;
             }
             TX_WRITE => {
@@ -392,7 +392,7 @@ pub(super) fn write_znode_record_shared(
         &shared.arc,
         shared.exec.as_ref(),
     )?;
-    *sb = os.close();
+    *sb = *os.close();
     Ok(())
 }
 
@@ -432,7 +432,7 @@ pub(super) fn replay_write(
         pos += slice_len;
         in_block = 0;
     }
-    *sb = os.close();
+    *sb = *os.close();
     // A torn write may have made the data durable before the size update
     // (`Zfs::write` writes the data block, then the record): restore the
     // size idempotently (it only ever grows). A missing record (a write
@@ -472,6 +472,6 @@ pub(super) fn ensure_dir_zap(
         }
         Err(e) => return Err(e),
     }
-    *sb = os.close();
+    *sb = *os.close();
     Ok(())
 }

@@ -233,7 +233,7 @@ impl Zfs {
             &c.shared.arc,
             c.shared.exec.as_ref(),
         )?;
-        c.sb = os.close();
+        c.sb = *os.close();
         self.persist_header_and_sb(txg)
     }
 

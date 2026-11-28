@@ -1402,7 +1402,7 @@ impl MetaslabGroup {
                 (i, class, weight, g.metaslabs[i].start)
             })
             .collect();
-        order.sort_by(|a, b| {
+        order.sort_unstable_by(|a, b| {
             a.1.cmp(&b.1)
                 .then_with(|| b.2.cmp(&a.2))
                 .then_with(|| a.3.cmp(&b.3))

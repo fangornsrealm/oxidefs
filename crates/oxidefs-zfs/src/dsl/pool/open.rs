@@ -178,6 +178,10 @@ impl DslPool {
         // A C pool has no OxideFS superblock at `SUPERBLOCK_OFFSET` (its magic
         // check fails), so the legacy read falls through to the C path.
         let (mut sb, top_space_maps, log_sm_objs) = match read_superblock(&exec, txg) {
+            // Heap-boxed (M3 kernel-stack budget): `DmuSuperblock` is 208 B by
+            // value, and this frame already carries the 848 B `Self` local —
+            // every `sb` use below goes through a clone (sret slot), so the
+            // by-value local buys nothing but ~400 B of stack.
             Ok(sb) => (sb, Vec::new(), Vec::new()),
             Err(_) => {
                 let c_state = c_state.ok_or(Error::PoolNotFound)?;
@@ -190,7 +194,7 @@ impl DslPool {
                     c_state.top_zap,
                 );
                 match r {
-                    Ok(v) => v,
+                    Ok(v) => (v.0, v.1, v.2),
                     Err(e) => return Err(e),
                 }
             }
@@ -202,10 +206,11 @@ impl DslPool {
         // name-map reconstruction.
         let is_new = {
             let io = ZapIo::new(txg, &arc, &exec);
-            let mut zap = Zap::open(sb.clone(), MOS_OBJSET_ID, NAME_ZAP_OBJ, &io).map_err(|e| {
-                crate::p07ab!("P07AB_OI Zap::open failed: {e:?}");
-                e
-            })?;
+            let mut zap =
+                Zap::open(*sb.clone(), MOS_OBJSET_ID, NAME_ZAP_OBJ, &io).map_err(|e| {
+                    crate::p07ab!("P07AB_OI Zap::open failed: {e:?}");
+                    e
+                })?;
             let present = matches!(zap.lookup(b"root_dataset", &io), Ok(_));
             sb = zap.close();
             present
@@ -233,10 +238,15 @@ impl DslPool {
         // pool's name map at open — `origin_name` is not a wire field (see
         // [`DslDataset::origin_name`]), so it does not survive a reopen unless
         // resolved here.
-        let obj_to_name: BTreeMap<u64, String> = datasets
-            .iter()
-            .map(|(obj, d)| (*obj, d.name.clone()))
-            .collect();
+        // Insert-per-element (not `.collect()`): the std `FromIterator`
+        // fast path stable-sorts a drained `Vec` (a 4 KiB `driftsort_main`
+        // stack frame past 20 datasets) — the kernel's 16 KiB task stack
+        // cannot absorb that on the open path (M3 blocker). `datasets`
+        // iterates in key order, so the inserts are already sorted.
+        let mut obj_to_name: BTreeMap<u64, String> = BTreeMap::new();
+        for (obj, d) in &datasets {
+            obj_to_name.insert(*obj, d.name.clone());
+        }
         // The pool's `$ORIGIN` origin snap (C `dp_origin_snap`): a dataset whose
         // `dd_origin_obj` is this snap is NOT a clone (C `dsl_dir_is_clone`,
         // dsl_dir.c:994), so its `origin` property is empty (`-` in the
@@ -311,10 +321,15 @@ impl DslPool {
         // restore in `open_new_layout` did) is the sync's persistence
         // baseline: a later change (a receive setting / clearing the
         // `INCONSISTENT` flag or the resume state) forces the rewrite.
-        let persisted = datasets
-            .iter()
-            .map(|(obj, d)| (*obj, (d.ds.is_inconsistent(), d.resume_state.clone())))
-            .collect();
+        // Insert-per-element (not `.collect()`): the std `FromIterator`
+        // fast path stable-sorts a drained `Vec` (a 4 KiB `driftsort_main`
+        // stack frame past 20 datasets) — the kernel's 16 KiB task stack
+        // cannot absorb that on the open path (M3 blocker).
+        let mut persisted: BTreeMap<u64, (bool, Option<crate::resume::ResumeToken>)> =
+            BTreeMap::new();
+        for (obj, d) in &datasets {
+            persisted.insert(*obj, (d.ds.is_inconsistent(), d.resume_state.clone()));
+        }
         let mut pool = Self {
             sb,
             name: name.to_string(),
@@ -428,7 +443,7 @@ impl DslPool {
     /// hand-off, not a flush.
     #[must_use]
     pub fn close(self) -> DmuSuperblock {
-        self.sb
+        *self.sb
     }
 
     // -- accessors ---------------------------------------------------------
@@ -511,11 +526,11 @@ impl DslPool {
         // did) name it the same object.
         let io = ZapIo::new(txg, &self.arc, &self.exec);
         let (config_obj, sb) = {
-            let mut dir = Zap::open(self.sb.clone(), MOS_OBJSET_ID, 1, &io)?;
+            let mut dir = Zap::open((*self.sb).clone(), MOS_OBJSET_ID, 1, &io)?;
             let obj = dir.lookup(b"config", &io)?;
             (obj, dir.close())
         };
-        let mut mos = Objset::open(sb, &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
+        let mut mos = Objset::open(*sb, &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
         let mut config_block = vec![0u8; SPA_CONFIG_BLOCKSIZE as usize];
         config_block[..config.len()].copy_from_slice(config);
         mos.write(config_obj, 0, config_block, txg, &self.arc, &self.exec)?;
@@ -558,11 +573,17 @@ impl DslPool {
         // import's [`crate::vdev::label::VdevZapLayout`].
         let io = ZapIo::new(txg, &self.arc, &self.exec);
         let cfg_obj = {
-            let mut dir = Zap::open(self.sb.clone(), MOS_OBJSET_ID, 1, &io).ok()?;
+            let mut dir = Zap::open((*self.sb).clone(), MOS_OBJSET_ID, 1, &io).ok()?;
             dir.lookup(b"config", &io).ok()?
         };
-        let mut mos =
-            Objset::open(self.sb.clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec).ok()?;
+        let mut mos = Objset::open(
+            (*self.sb).clone(),
+            &self.arc,
+            MOS_OBJSET_ID,
+            txg,
+            &self.exec,
+        )
+        .ok()?;
         let buf = {
             let dn = mos.dnode(cfg_obj)?;
             let maxblkid = dn.phys().dn_maxblkid;
@@ -671,8 +692,7 @@ impl DslPool {
         if root_bytes.len() != OBJSET_PHYS_SIZE_V3 {
             return Err(Error::Corrupt);
         }
-        let os = ObjsetPhys::from_bytes(&root_bytes);
-        let mdn = os.os_meta_dnode;
+        let mdn = ObjsetPhys::meta_dnode_at(&root_bytes);
         if (mdn.dn_nlevels as usize) <= 1 {
             // One level: the level-0 blocks are the meta-dnode tail. Restore
             // every real reservation (a compressed dnode-array block's `asize`
@@ -757,7 +777,7 @@ impl DslPool {
     /// (the advanced allocator cursor) back through this so the pool's space
     /// accounting stays in step with the durable state.
     pub(crate) fn adopt_superblock(&mut self, sb: DmuSuperblock) {
-        self.sb = sb;
+        self.sb = Box::new(sb);
     }
 }
 
@@ -854,7 +874,7 @@ fn feature_gate_reason(pool: &DslPool, txg: Txg) -> Option<String> {
 /// `compression` violation, or `None`. The values are the stored records as
 /// loaded by `c_props_zap_entry` (C's props-ZAP shapes: a string property
 /// its NUL-stripped C string, an integer property its u64).
-fn props_gate_reason(datasets: &BTreeMap<u64, DslDataset>) -> Option<String> {
+fn props_gate_reason(datasets: &BTreeMap<u64, Box<DslDataset>>) -> Option<String> {
     for (dsobj, ds) in datasets {
         if let Some(rec) = ds.props.record("dedup") {
             if !gate_is_off(&rec.value) {

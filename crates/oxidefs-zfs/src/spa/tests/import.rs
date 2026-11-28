@@ -636,10 +636,10 @@ pub(super) fn import_ignores_unknown_feature_tables() {
             (obj, dir.close())
         };
         let mut zap =
-            crate::zap::core::Zap::open(sb, crate::dsl::pool::MOS_OBJSET_ID, feat_read, &io)
+            crate::zap::core::Zap::open(*sb, crate::dsl::pool::MOS_OBJSET_ID, feat_read, &io)
                 .unwrap();
         zap.update(b"com.parity:unknown_probe", 1, &io).unwrap();
-        spa.dsl_mut().adopt_superblock(zap.close());
+        spa.dsl_mut().adopt_superblock(*zap.close());
     }
 
     spa.txg.lock().open();

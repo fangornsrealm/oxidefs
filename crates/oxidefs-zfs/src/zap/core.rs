@@ -725,6 +725,11 @@ impl Zap {
     ///
     /// - [`Error::NotFound`] — no objset / object with the given ids;
     /// - [`Error::Corrupt`] — block 0 is not a valid micro / fat header.
+    ///
+    /// Kept as its own stack frame (M3 blocker): inlined into the open-path
+    /// callers its ZAP-block temporaries would push the caller's frame past
+    /// the 16 KiB kernel task stack.
+    #[inline(never)]
     pub fn open<E: ZioExecutor>(
         sb: DmuSuperblock,
         os_id: u64,
@@ -774,7 +779,11 @@ impl Zap {
     }
 
     /// Close the ZAP, returning the pool superblock for a later reopen.
-    pub fn close(self) -> DmuSuperblock {
+    ///
+    /// Heap-boxed (M3 kernel-stack budget): the 208-B `DmuSuperblock` is
+    /// already held boxed in the owning objset — returning it by value would
+    /// put the sret slot (~208 B) in every caller's frame.
+    pub fn close(self) -> Box<DmuSuperblock> {
         self.os.close()
     }
 
@@ -1182,7 +1191,7 @@ impl Zap {
                 }
             }
         }
-        attrs.sort_by(|a, b| (a.hash, a.cd).cmp(&(b.hash, b.cd)));
+        attrs.sort_unstable_by(|a, b| (a.hash, a.cd).cmp(&(b.hash, b.cd)));
         Ok(attrs)
     }
 
@@ -1970,7 +1979,7 @@ mod tests {
         let sb = z.close();
         let a2 = arc();
         let i2 = ctx(&a2, &d);
-        let mut z2 = Zap::open(sb, 1, 1, &i2).unwrap();
+        let mut z2 = Zap::open(*sb, 1, 1, &i2).unwrap();
         assert_eq!(z2.blocksize, 2048, "the block size survives reopen");
         assert_eq!(z2.count(&i2), Ok(24));
         assert_eq!(z2.lookup(b"k23", &i2), Ok(23));
@@ -2028,7 +2037,7 @@ mod tests {
         // blocks (flag included) from the device, not the cache.
         let a2 = arc();
         let i2 = ctx(&a2, &d);
-        let mut z2 = Zap::open(sb, 1, 1, &i2).unwrap();
+        let mut z2 = Zap::open(*sb, 1, 1, &i2).unwrap();
         assert_eq!(
             z2.flags() & ZAP_FLAG_TYPE_LINK,
             ZAP_FLAG_TYPE_LINK,
@@ -2047,7 +2056,7 @@ mod tests {
         let d = dev();
         let i = ctx(&a, &d);
         let sb = Objset::create(VDEV, 1024).unwrap().close();
-        let mut z = Zap::create_claim(sb, 1, 7, SALT, 0, 0, &i).unwrap();
+        let mut z = Zap::create_claim(*sb, 1, 7, SALT, 0, 0, &i).unwrap();
         assert_eq!(z.add(b"a", 1, &i), Ok(()));
         assert_eq!(z.lookup(b"a", &i), Ok(1));
         assert_eq!(z.count(&i), Ok(1));
@@ -2057,10 +2066,10 @@ mod tests {
         let a2 = arc();
         let i2 = ctx(&a2, &d);
         assert!(
-            Zap::open(sb.clone(), 1, 1, &i2).is_err(),
+            Zap::open(*sb.clone(), 1, 1, &i2).is_err(),
             "no table at the un-claimed next free id"
         );
-        let mut z2 = Zap::open(sb, 1, 7, &i2).unwrap();
+        let mut z2 = Zap::open(*sb, 1, 7, &i2).unwrap();
         assert_eq!(z2.lookup(b"a", &i2), Ok(1));
     }
 
@@ -2072,13 +2081,13 @@ mod tests {
         let d = dev();
         let i = ctx(&a, &d);
         let sb = Objset::create(VDEV, 1024).unwrap().close();
-        let z = Zap::create_claim(sb, 1, 7, SALT, 0, 0, &i).unwrap();
+        let z = Zap::create_claim(*sb, 1, 7, SALT, 0, 0, &i).unwrap();
         let sb = z.close();
         let a2 = arc();
         let i2 = ctx(&a2, &d);
         assert!(
             matches!(
-                Zap::create_claim(sb, 1, 7, SALT, 0, 0, &i2),
+                Zap::create_claim(*sb, 1, 7, SALT, 0, 0, &i2),
                 Err(Error::AlreadyExists)
             ),
             "the id is already taken in the pool"
@@ -2101,7 +2110,7 @@ mod tests {
         let i3 = ctx(&a3, &d);
         assert!(
             matches!(
-                Zap::create_claim(sb, 1, 5, SALT, 0, 0, &i3),
+                Zap::create_claim(*sb, 1, 5, SALT, 0, 0, &i3),
                 Err(Error::AlreadyExists)
             ),
             "a DMU-owned id is equally taken"
@@ -2135,7 +2144,7 @@ mod tests {
         // The object is gone for a later reader.
         let sb = z.close();
         let a2 = arc();
-        let mut os = Objset::open(sb, &a2, 1, TXG, &d).unwrap();
+        let mut os = Objset::open(*sb, &a2, 1, TXG, &d).unwrap();
         assert_eq!(os.read(1, 0, TXG, &a2, &d), Err(Error::NotFound));
     }
 
@@ -2465,7 +2474,7 @@ mod tests {
         let sb = z.close();
         let a2 = arc();
         let i2 = ctx(&a2, &d);
-        let mut z2 = Zap::open(sb, 1, 1, &i2).unwrap();
+        let mut z2 = Zap::open(*sb, 1, 1, &i2).unwrap();
         assert_eq!(z2.lookup_bytes(b"multi", &i2).unwrap(), v);
         assert_eq!(z2.length(&i2), Ok(12));
     }
@@ -2593,7 +2602,7 @@ mod tests {
         let a2 = arc();
         let i2 = ctx(&a2, &d);
         let obj = 1; // the first object in a fresh pool
-        let mut z2 = Zap::open(sb, os_id, obj, &i2).unwrap();
+        let mut z2 = Zap::open(*sb, os_id, obj, &i2).unwrap();
         assert_eq!(z2.count(&i2).unwrap(), 40);
         for k in 0..40u64 {
             assert_eq!(z2.lookup_int_key(k, &i2).unwrap(), k * 2);
@@ -2714,7 +2723,7 @@ mod tests {
         let i = ctx(&a, &d);
         assert!(Zap::create(VDEV, 1024, SALT, NFC as u64, ZAP_FLAG_UINT64_KEY, &i).is_err());
         let sb = Objset::create(VDEV, 1024).unwrap().close();
-        assert!(Zap::create_claim(sb, 1, 1, SALT, NFC as u64, ZAP_FLAG_UINT64_KEY, &i).is_err());
+        assert!(Zap::create_claim(*sb, 1, 1, SALT, NFC as u64, ZAP_FLAG_UINT64_KEY, &i).is_err());
     }
 
     /// `normflags` is durable and entries resolve under the alternate form
@@ -2730,7 +2739,7 @@ mod tests {
         let sb = z.close();
         let a2 = arc();
         let i2 = ctx(&a2, &d);
-        let mut z2 = Zap::open(sb, 1, 1, &i2).unwrap();
+        let mut z2 = Zap::open(*sb, 1, 1, &i2).unwrap();
         assert_eq!(z2.normflags(), nf, "normflags survive reopen");
         assert_eq!(
             z2.lookup(b"cafe\xcc\x81", &i2),

@@ -13,7 +13,11 @@ pub(super) const SUPERBLOCK_READ_SIZE: u64 = 256 * 1024;
 
 /// Read + parse the pool superblock (C `dsl_pool_open`'s preread — the MVP's
 /// superblock is a self-terminating blob at offset 0).
-pub(super) fn read_superblock(exec: &DslExecutor, txg: Txg) -> OxideResult<DmuSuperblock> {
+///
+/// Heap-boxed (M3 kernel-stack budget): the 208-B `DmuSuperblock` sret slot
+/// otherwise sits in every caller's frame (the open path); the `Box` moves
+/// it into this (I/O) frame.
+pub(super) fn read_superblock(exec: &DslExecutor, txg: Txg) -> OxideResult<Box<DmuSuperblock>> {
     let zio = zio_read_phys(
         txg,
         ZioPriority::SyncRead,
@@ -24,7 +28,7 @@ pub(super) fn read_superblock(exec: &DslExecutor, txg: Txg) -> OxideResult<DmuSu
     if !err.is_ok() {
         return Err(zio_err(err));
     }
-    DmuSuperblock::deserialize(&zio.data_slice())
+    DmuSuperblock::deserialize(&zio.data_slice()).map(Box::new)
 }
 
 /// The C-visible block offsets of one dataset's **data objset**, recorded at
@@ -117,14 +121,14 @@ pub(super) fn c_data_objset(
     if root_bytes.len() != OBJSET_PHYS_SIZE_V3 {
         return Err(Error::Corrupt);
     }
-    let os = ObjsetPhys::from_bytes(&root_bytes);
+    let os_type = ObjsetPhys::os_type_at(&root_bytes);
     // C `dmu_objset_open_impl` accepts a ZFS dataset objset here (the MOS,
     // type 1, is the pool's meta objset — not a dataset; zvols, type 3,
     // arrive with the data-plane work).
-    if os.os_type != 2 {
+    if os_type != 2 {
         return Err(Error::NotSupported);
     }
-    let meta = os.os_meta_dnode;
+    let meta = ObjsetPhys::meta_dnode_at(&root_bytes);
     if meta.dn_nlevels == 0 || meta.dn_nblkptr == 0 {
         return Err(Error::Corrupt);
     }
@@ -387,10 +391,13 @@ pub(super) fn fetch_space_maps(
         body.truncate(len);
         fetched.insert(object, (phys, body));
     }
-    let _ = mos.close();
     Ok(fetched)
 }
 
+/// Kept as its own stack frame (see [`open_old_layout`]): inlined into
+/// [`open_impl`] its inlined space-map decode + sort temporaries pushed
+/// that frame past the 16 KiB kernel task stack (M3 blocker).
+#[inline(never)]
 pub(super) fn c_root_superblock(
     arc: &ArcCache,
     exec: &DslExecutor,
@@ -398,7 +405,7 @@ pub(super) fn c_root_superblock(
     root: BlkPtr,
     tops: &[TopSpaceImport],
     top_zap: Option<u64>,
-) -> OxideResult<(DmuSuperblock, Vec<TopSpaceMaps>, Vec<u64>)> {
+) -> OxideResult<(Box<DmuSuperblock>, Vec<TopSpaceMaps>, Vec<u64>)> {
     if tops.is_empty() {
         return Err(Error::InvalidArgument);
     }
@@ -427,13 +434,17 @@ pub(super) fn c_root_superblock(
         );
         return Err(Error::Corrupt);
     }
-    let os_phys = ObjsetPhys::from_bytes(&root_bytes);
+    let os_type = ObjsetPhys::os_type_at(&root_bytes);
     // C `dmu_objset_open_impl` requires the MOS to be a meta objset.
-    if os_phys.os_type != 1 {
-        crate::p07ab!("P07AB_CRS os_type={}", os_phys.os_type);
+    if os_type != 1 {
+        crate::p07ab!("P07AB_CRS os_type={}", os_type);
         return Err(Error::Corrupt);
     }
-    let meta = os_phys.os_meta_dnode;
+    // `Box` (M3 blocker): a 512-byte `DnodePhys` value-local kept alive
+    // across the dnode-array walk would sit on the kernel's 16 KiB task
+    // stack; the box moves it to the heap (kmalloc) instead. All field /
+    // method uses below deref through the box unchanged.
+    let meta = Box::new(ObjsetPhys::meta_dnode_at(&root_bytes));
     if meta.dn_nblkptr == 0 {
         crate::p07ab!("P07AB_CRS meta dn_nblkptr=0 nlevels={}", meta.dn_nlevels);
         return Err(Error::Corrupt);
@@ -522,15 +533,16 @@ pub(super) fn c_root_superblock(
         while s < n_slots {
             let off = (s as usize) * DNODE_MIN_SIZE;
             let rec = &block[off..off + DNODE_MIN_SIZE];
-            let phys = DnodePhys::from_bytes(rec);
-            if phys.dn_type == 0 {
+            // Header fields only — no per-slot 512-byte `DnodePhys`
+            // value-local (M3 blocker: the kernel's 16 KiB task stack).
+            if DnodePhys::dn_type_at(rec) == 0 {
                 s += 1; // a free slot (no record)
                 continue;
             }
             let objid = (bi as u64) * SLOTS_PER_BLOCK + s;
             objects.insert(objid, base + s * DNODE_MIN_SIZE as u64);
             c_views.insert((MOS_OBJSET_ID, objid), (*bp, s));
-            s += 1 + phys.dn_extra_slots as u64;
+            s += 1 + DnodePhys::dn_extra_slots_at(rec) as u64;
         }
     }
     if objects.is_empty() {
@@ -545,7 +557,14 @@ pub(super) fn c_root_superblock(
     // hole left by a freed object, or one past the highest used id when the
     // low range is contiguous (G4 — a `max + 1` seed is C-parity only in the
     // contiguous case, and would skip a reuseable hole otherwise).
-    let used_ids: alloc::collections::BTreeSet<u64> = objects.keys().copied().collect();
+    // Insert-per-element (not `.collect()`): the std `FromIterator` fast
+    // path stable-sorts a drained `Vec` (a 4 KiB `driftsort_main` stack frame
+    // past 20 elements) — the kernel's 16 KiB task stack cannot absorb that
+    // on the open path (M3 blocker).
+    let mut used_ids: alloc::collections::BTreeSet<u64> = alloc::collections::BTreeSet::new();
+    for id in objects.keys() {
+        used_ids.insert(*id);
+    }
     let next_objset_id = crate::dmu::space::next_free_id(&used_ids);
 
     let mut rec = crate::dmu::space::ObjsetRecord::new(MOS_BLOCKSIZE);
@@ -923,7 +942,7 @@ pub(super) fn c_root_superblock(
     // unit — C's space map may legitimately leave it free (the O9 D2 pool)
     // and OX may legitimately allocate it.
     sb.set_c_space_multi(groups);
-    Ok((sb, top_space_maps, log_sm_objs))
+    Ok((Box::new(sb), top_space_maps, log_sm_objs))
 }
 
 /// P3.2 (99.08): one decoded space map's C-replay verification (the
@@ -1041,7 +1060,7 @@ pub(super) fn verify_c_replay_map(
     // construction (the P3.2 "new FREE entries sorted + non-overlapping"
     // invariant's canonical form).
     let mut merged = free_runs;
-    merged.sort();
+    merged.sort_unstable();
     let mut co: Vec<(u64, u64)> = Vec::new();
     for (a, b) in merged {
         if let Some(last) = co.last_mut() {

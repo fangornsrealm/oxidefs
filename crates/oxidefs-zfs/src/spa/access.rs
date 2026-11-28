@@ -2,6 +2,7 @@
 //! Pool accessors + dataset operations.
 
 use super::*;
+use alloc::boxed::Box;
 
 impl Spa {
     /// Pool status: the current pool config (C `spa_get_stats` /
@@ -114,7 +115,7 @@ impl Spa {
 
     /// The pool's datasets: `dsobj → dataset` (C `dp_map`).
     #[must_use]
-    pub fn datasets(&self) -> &BTreeMap<u64, DslDataset> {
+    pub fn datasets(&self) -> &BTreeMap<u64, Box<DslDataset>> {
         self.dsl.datasets()
     }
 

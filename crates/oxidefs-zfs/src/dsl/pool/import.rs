@@ -2,6 +2,7 @@
 //! Opening OX-created pools (the new-layout walk).
 
 use super::*;
+use alloc::boxed::Box;
 
 /// The valid C `metaslab_shift` range: `zfs_vdev_min_ms_shift` ..
 /// `zfs_vdev_max_ms_shift` (16 .. 34 — see [`metaslab_shift_for`]).
@@ -52,16 +53,22 @@ pub(super) fn resolve_ashift(hint: Option<u64>, maps: &[&(SpaceMapPhys, Vec<u8>)
 
 /// Reconstruct a pool from the OLD name-ZAP layout (the K2 MVP): full name →
 /// dsobj, each dataset from its block 0 (the combined header).
+///
+/// Kept as its own stack frame (the C `dsl_pool_open` helpers are separate
+/// functions): inlined into `open_impl` its ~5 K of inlined Zap / Objset /
+/// dataset temporaries pushed that frame past the 16 KiB kernel task stack
+/// (M3 blocker).
+#[inline(never)]
 pub(super) fn open_old_layout(
-    mut sb: DmuSuperblock,
+    mut sb: Box<DmuSuperblock>,
     arc: &ArcCache,
     exec: &DslExecutor,
     txg: Txg,
     name: &str,
-) -> OxideResult<(BTreeMap<u64, DslDataset>, u64)> {
+) -> OxideResult<(BTreeMap<u64, Box<DslDataset>>, u64)> {
     let io = ZapIo::new(txg, arc, exec);
     // The name map (C `dp_names`): full name → dsobj.
-    let mut zap = Zap::open(sb.clone(), MOS_OBJSET_ID, NAME_ZAP_OBJ, &io)?;
+    let mut zap = Zap::open(*sb, MOS_OBJSET_ID, NAME_ZAP_OBJ, &io)?;
     let mut cursor = zap.cursor_init(&io)?;
     let mut entries: Vec<(String, u64)> = Vec::new();
     while let Some(attr) = cursor.next() {
@@ -72,11 +79,11 @@ pub(super) fn open_old_layout(
         entries.push((dsname.to_string(), attr.value));
     }
     sb = zap.close();
-    entries.sort(); // the cursor yields HCD order; normalize by name
+    entries.sort_unstable(); // the cursor yields HCD order; normalize by name
 
     // Every dataset, from its block 0 (C `dsl_dataset_hold_obj`'s restore).
     let mut datasets = BTreeMap::new();
-    let mut mos = Objset::open(sb.clone(), arc, MOS_OBJSET_ID, txg, exec)?;
+    let mut mos = Objset::open(*sb, arc, MOS_OBJSET_ID, txg, exec)?;
     for (dsname, dsobj) in entries {
         let block = mos.read(dsobj, 0, txg, arc, exec)?;
         datasets.insert(dsobj, DslDataset::from_block(dsobj, dsname, &block)?);
@@ -412,18 +419,18 @@ pub(super) fn c_props_zap_value(base: &str, value: &[u8]) -> OxideResult<DslProp
 /// `dd->dd_props_zapobj`, a snapshot's `ds->ds_props_obj`). A `0` object
 /// id is an empty map (C: no props ZAP → every property at its default).
 pub(super) fn load_dataset_props_zap(
-    sb: DmuSuperblock,
+    sb: Box<DmuSuperblock>,
     arc: &ArcCache,
     exec: &DslExecutor,
     txg: Txg,
     zapobj: u64,
-) -> OxideResult<(DmuSuperblock, DslProps)> {
+) -> OxideResult<(Box<DmuSuperblock>, DslProps)> {
     let mut props = DslProps::new();
     if zapobj == 0 {
         return Ok((sb, props));
     }
     let io = ZapIo::new(txg, arc, exec);
-    let mut zap = Zap::open(sb, MOS_OBJSET_ID, zapobj, &io)?;
+    let mut zap = Zap::open(*sb, MOS_OBJSET_ID, zapobj, &io)?;
     let mut cursor = zap.cursor_init(&io)?;
     while let Some(attr) = cursor.next() {
         let name = core::str::from_utf8(&attr.name).map_err(|_| Error::Corrupt)?;
@@ -439,19 +446,19 @@ pub(super) fn load_dataset_props_zap(
 /// `dsl_userref_phys_t` bonus — C `dsl_userhold.c` reads it back that way).
 /// A `0` object id is an empty map (C: no userrefs ZAP → no holds).
 pub(super) fn load_dataset_userholds(
-    mut sb: DmuSuperblock,
+    mut sb: Box<DmuSuperblock>,
     arc: &ArcCache,
     exec: &DslExecutor,
     txg: Txg,
     zapobj: u64,
-) -> OxideResult<(DmuSuperblock, BTreeMap<String, u64>)> {
+) -> OxideResult<(Box<DmuSuperblock>, BTreeMap<String, u64>)> {
     let mut holds = BTreeMap::new();
     if zapobj == 0 {
         return Ok((sb, holds));
     }
     let io = ZapIo::new(txg, arc, exec);
     let entries = {
-        let mut zap = Zap::open(sb.clone(), MOS_OBJSET_ID, zapobj, &io)?;
+        let mut zap = Zap::open(*sb.clone(), MOS_OBJSET_ID, zapobj, &io)?;
         let mut cursor = zap.cursor_init(&io)?;
         let mut entries: Vec<(Vec<u8>, u64)> = Vec::new();
         while let Some(attr) = cursor.next() {
@@ -463,7 +470,7 @@ pub(super) fn load_dataset_userholds(
     for (tag, userref) in entries {
         let tag = core::str::from_utf8(&tag).map_err(|_| Error::Corrupt)?;
         let time = {
-            let mut mos = Objset::open(sb.clone(), arc, MOS_OBJSET_ID, txg, exec)?;
+            let mut mos = Objset::open(*sb.clone(), arc, MOS_OBJSET_ID, txg, exec)?;
             let bonus = mos.bonus(userref, arc, txg, exec)?;
             sb = mos.close();
             if bonus.len() < 8 {
@@ -481,125 +488,37 @@ pub(super) fn load_dataset_userholds(
 /// the root dataset (from the root dir's head), the `$ORIGIN` head + origin
 /// snap (from the root's `prev_snap` chain), and every user dataset (walked
 /// from the root dir's child map, names `{pool}/{...}`).
+///
+/// Kept as its own stack frame (see [`open_old_layout`]): inlined into
+/// `open_impl` its inlined Zap / Objset / dataset-record temporaries pushed
+/// that frame past the 16 KiB kernel task stack (M3 blocker).
+#[inline(never)]
 pub(super) fn open_new_layout(
-    mut sb: DmuSuperblock,
+    sb: Box<DmuSuperblock>,
     arc: &ArcCache,
     exec: &DslExecutor,
     txg: Txg,
     name: &str,
-) -> OxideResult<(BTreeMap<u64, DslDataset>, u64)> {
+) -> OxideResult<(BTreeMap<u64, Box<DslDataset>>, u64)> {
     let io = ZapIo::new(txg, arc, exec);
 
-    // The pool dir (MOS object 1): `root_dataset` → the root dir.
-    let root_dir = {
-        let mut zap = Zap::open(sb.clone(), MOS_OBJSET_ID, NAME_ZAP_OBJ, &io)?;
-        let rd = zap.lookup(b"root_dataset", &io).map_err(|e| {
-            crate::p07ab!("P07AB_OINL root_dataset lookup failed: {e:?}");
-            e
-        })?;
-        sb = zap.close();
-        rd
-    };
-
-    // The root dataset (one open→read→close pass over the MOS — the C
-    // `dsl_dataset_hold_obj` restore, here over the dnode bonuses).
     let mut datasets = BTreeMap::new();
-    let (root_ds, root_dir_phys, root_ds_phys, root_childmap) = {
-        let mut mos = Objset::open(sb.clone(), arc, MOS_OBJSET_ID, txg, exec)?;
-        let root_dir_phys = read_dir_bonus(&mut mos, root_dir, arc, txg, exec).map_err(|e| {
-            crate::p07ab!("P07AB_OINL read_dir_bonus(root_dir={root_dir}) failed: {e:?}");
-            e
-        })?;
-        let root_ds = root_dir_phys.dd_head_dataset_obj;
-        let root_childmap = root_dir_phys.dd_child_dir_zapobj;
-        let root_ds_phys = read_ds_bonus(&mut mos, root_ds, arc, txg, exec).map_err(|e| {
-            crate::p07ab!("P07AB_OINL read_ds_bonus(root_ds={root_ds}) failed: {e:?}");
-            e
-        })?;
-        sb = mos.close();
-        (root_ds, root_dir_phys, root_ds_phys, root_childmap)
-    };
-    {
-        // The root dataset (name = the pool name). Its props come from the
-        // dir's props ZAP (C `dsl_prop_get_ds` for a head dataset — the
-        // pool's zpool properties live in the same ZAP, C
-        // `dsl_pool_get_prop` → `dp_root_dir`'s props).
-        let props_zapobj = root_dir_phys.dd_props_zapobj;
-        let mut root = DslDataset::new(root_ds, name.to_string(), 0, txg, root_ds_phys.ds_guid);
-        root.ds = root_ds_phys;
-        root.dd = root_dir_phys;
-        let (loaded_sb, props) =
-            load_dataset_props_zap(sb, arc, exec, txg, props_zapobj).map_err(|e| {
-                crate::p07ab!("P07AB_OINL load props (root) failed: {e:?}");
-                e
-            })?;
-        root.props = props;
-        datasets.insert(root_ds, root);
-        sb = loaded_sb;
-    }
 
-    // The `$ORIGIN` head + origin snap. C (dsl_pool.c:288): the pool's
-    // `$ORIGIN` dir is a child of the pool dir (keyed `$ORIGIN` in the
-    // root's `dd_child_dir_zapobj`); the `$ORIGIN` head is that dir's
-    // `dd_head_dataset_obj`, and the head's `ds_prev_snap_obj` is the origin
-    // snap (C `dp_origin_snap`). Deriving these from the root's *own*
-    // snapshot chain (the old way) is wrong: the root's first snapshot is a
-    // real user snapshot, and where a pool's origin dsobj equals its root's
-    // the lookup collides (the `$ORIGIN` head insert overwrites the root,
-    // dropping it from the map). Reading the `$ORIGIN` dir is C-faithful.
-    let origin_dir = {
-        let mut zap = Zap::open(sb.clone(), MOS_OBJSET_ID, root_childmap, &io).map_err(|e| {
-            crate::p07ab!("P07AB_OINL root_childmap open failed: {e:?}");
+    // The pool dir + root dataset and the `$ORIGIN` head + origin snap
+    // (each in its own frame — M3 stack budget: the 480-byte `DslDataset`s
+    // and the bonus records must not sit in this function's frame on the
+    // kernel's 16 KiB task stack).
+    let (mut sb, root_ds, root_childmap) =
+        open_new_root_dataset(sb, name, &mut datasets, arc, exec, txg).map_err(|e| {
+            crate::p07ab!("P07AB_OINL root dataset open failed: {e:?}");
             e
         })?;
-        let d = zap.lookup(b"$ORIGIN", &io).map_err(|e| {
-            crate::p07ab!("P07AB_OINL $ORIGIN lookup failed: {e:?}");
+    sb = open_new_origin_datasets(sb, root_childmap, &mut datasets, arc, exec, txg).map_err(
+        |e| {
+            crate::p07ab!("P07AB_OINL $ORIGIN datasets open failed: {e:?}");
             e
-        })?;
-        sb = zap.close();
-        d
-    };
-    {
-        let mut mos = Objset::open(sb.clone(), arc, MOS_OBJSET_ID, txg, exec)?;
-        let origin_dir_phys = read_dir_bonus(&mut mos, origin_dir, arc, txg, exec)?;
-        let origin_head = origin_dir_phys.dd_head_dataset_obj;
-        let origin_head_phys = read_ds_bonus(&mut mos, origin_head, arc, txg, exec)?;
-        let origin_snap = origin_head_phys.ds_prev_snap_obj;
-        let origin_snap_phys = read_ds_bonus(&mut mos, origin_snap, arc, txg, exec)?;
-        sb = mos.close();
-        // The `$ORIGIN` head + origin snap (the two specials sharing the
-        // `$ORIGIN` dir; pool-prefix-free names, C `dp_map` convention).
-        // Their props: the head's from the `$ORIGIN` dir's props ZAP, the
-        // snap's from its `ds_props_obj` (C: snapshot props live in the
-        // dataset record, not the dir's).
-        let (loaded_sb, head_props) =
-            load_dataset_props_zap(sb, arc, exec, txg, origin_dir_phys.dd_props_zapobj)?;
-        let (loaded_sb, snap_props) =
-            load_dataset_props_zap(loaded_sb, arc, exec, txg, origin_snap_phys.ds_props_obj)?;
-        sb = loaded_sb;
-        let mut head = DslDataset::new(
-            origin_head,
-            "$ORIGIN".to_string(),
-            0,
-            txg,
-            origin_head_phys.ds_guid,
-        );
-        head.ds = origin_head_phys;
-        head.dd = origin_dir_phys;
-        head.props = head_props;
-        datasets.insert(origin_head, head);
-        let mut snap = DslDataset::new(
-            origin_snap,
-            "$ORIGIN@$ORIGIN".to_string(),
-            0,
-            txg,
-            origin_snap_phys.ds_guid,
-        );
-        snap.ds = origin_snap_phys;
-        snap.dd = origin_dir_phys;
-        snap.props = snap_props;
-        datasets.insert(origin_snap, snap);
-    }
+        },
+    )?;
 
     // The root head's user snapshots (C `zfs list -t all` lists them right
     // after the head): a snapshot has no dir-tree entry (it is not in
@@ -609,7 +528,7 @@ pub(super) fn open_new_layout(
     // Walk the root dir's child map for the user datasets (the `$MOS` /
     // `$ORIGIN` / `$FREE` specials are skipped — the head/snap are above).
     let children = {
-        let mut zap = Zap::open(sb.clone(), MOS_OBJSET_ID, root_childmap, &io)?;
+        let mut zap = Zap::open(*sb.clone(), MOS_OBJSET_ID, root_childmap, &io)?;
         let mut cursor = zap.cursor_init(&io)?;
         let mut entries: Vec<(Vec<u8>, u64)> = Vec::new();
         while let Some(attr) = cursor.next() {
@@ -646,7 +565,7 @@ pub(super) fn open_new_layout(
     // exempts it from `destroy_inconsistent` (C
     // `dsl_dataset_has_resume_receive_state`).
     {
-        let mut dir = Zap::open(sb.clone(), MOS_OBJSET_ID, NAME_ZAP_OBJ, &io).map_err(|e| {
+        let mut dir = Zap::open(*sb.clone(), MOS_OBJSET_ID, NAME_ZAP_OBJ, &io).map_err(|e| {
             crate::p07ab!("P07AB_OINL pool dir open (resume restore) failed: {e:?}");
             e
         })?;
@@ -685,23 +604,211 @@ pub(super) fn open_new_layout(
     Ok((datasets, root_ds))
 }
 
-/// Walk one dir's head dataset + its child map (the NEW-layout open),
-/// naming the dataset `{full_name}` and recursing over every child as
-/// `{full_name}/{segment}`.
-pub(super) fn walk_new_dir(
-    mut sb: DmuSuperblock,
-    dir_obj: u64,
-    full_name: &str,
-    datasets: &mut BTreeMap<u64, DslDataset>,
+/// Open the pool dir's root dataset (the NEW layout): the pool dir's
+/// `root_dataset` key → the root dir → the root head's ds record + props,
+/// inserted into `datasets` under its own dsobj.
+///
+/// Returns `(sb, root_ds, root_childmap)` — the superblock, the root's
+/// dsobj, and the root dir's `dd_child_dir_zapobj` (the child map the
+/// caller walks for the user datasets).
+///
+/// Own stack frame (M3 blocker): the 480-byte `DslDataset` and the two
+/// bonus records must not sit in `open_new_layout`'s frame on the kernel's
+/// 16 KiB task stack.
+#[inline(never)]
+fn open_new_root_dataset(
+    mut sb: Box<DmuSuperblock>,
+    name: &str,
+    datasets: &mut BTreeMap<u64, Box<DslDataset>>,
     arc: &ArcCache,
     exec: &DslExecutor,
     txg: Txg,
-) -> OxideResult<DmuSuperblock> {
+) -> OxideResult<(Box<DmuSuperblock>, u64, u64)> {
+    let io = ZapIo::new(txg, arc, exec);
+
+    // The pool dir (MOS object 1): `root_dataset` → the root dir.
+    let root_dir = {
+        let mut zap = Zap::open(*sb.clone(), MOS_OBJSET_ID, NAME_ZAP_OBJ, &io)?;
+        let rd = zap.lookup(b"root_dataset", &io).map_err(|e| {
+            crate::p07ab!("P07AB_OINL root_dataset lookup failed: {e:?}");
+            e
+        })?;
+        sb = zap.close();
+        rd
+    };
+
+    // The root dataset (one open→read→close pass over the MOS — the C
+    // `dsl_dataset_hold_obj` restore, here over the dnode bonuses).
+    let (root_ds, root_dir_phys, root_ds_phys, root_childmap) = {
+        let mut mos = Objset::open(*sb.clone(), arc, MOS_OBJSET_ID, txg, exec)?;
+        let root_dir_phys = read_dir_bonus(&mut mos, root_dir, arc, txg, exec).map_err(|e| {
+            crate::p07ab!("P07AB_OINL read_dir_bonus(root_dir={root_dir}) failed: {e:?}");
+            e
+        })?;
+        let root_ds = root_dir_phys.dd_head_dataset_obj;
+        let root_childmap = root_dir_phys.dd_child_dir_zapobj;
+        let root_ds_phys = read_ds_bonus(&mut mos, root_ds, arc, txg, exec).map_err(|e| {
+            crate::p07ab!("P07AB_OINL read_ds_bonus(root_ds={root_ds}) failed: {e:?}");
+            e
+        })?;
+        sb = mos.close();
+        (root_ds, root_dir_phys, root_ds_phys, root_childmap)
+    };
+
+    // The root dataset (name = the pool name). Its props come from the
+    // dir's props ZAP (C `dsl_prop_get_ds` for a head dataset — the
+    // pool's zpool properties live in the same ZAP, C
+    // `dsl_pool_get_prop` → `dp_root_dir`'s props).
+    let props_zapobj = root_dir_phys.dd_props_zapobj;
+    let mut root = DslDataset::new(root_ds, name.to_string(), 0, txg, root_ds_phys.ds_guid);
+    root.ds = root_ds_phys;
+    root.dd = root_dir_phys;
+    let (loaded_sb, props) =
+        load_dataset_props_zap(sb, arc, exec, txg, props_zapobj).map_err(|e| {
+            crate::p07ab!("P07AB_OINL load props (root) failed: {e:?}");
+            e
+        })?;
+    root.props = props;
+    datasets.insert(root_ds, root);
+
+    Ok((loaded_sb, root_ds, root_childmap))
+}
+
+/// Open the `$ORIGIN` dir's head + origin snap (the NEW layout) and insert
+/// both into `datasets`.
+///
+/// C (dsl_pool.c:288): the pool's `$ORIGIN` dir is a child of the pool dir
+/// (keyed `$ORIGIN` in the root's `dd_child_dir_zapobj`); the `$ORIGIN`
+/// head is that dir's `dd_head_dataset_obj`, and the head's
+/// `ds_prev_snap_obj` is the origin snap (C `dp_origin_snap`). Deriving
+/// these from the root's *own* snapshot chain (the old way) is wrong: the
+/// root's first snapshot is a real user snapshot, and where a pool's origin
+/// dsobj equals its root's the lookup collides (the `$ORIGIN` head insert
+/// overwrites the root, dropping it from the map). Reading the `$ORIGIN`
+/// dir is C-faithful.
+///
+/// Own stack frame (M3 blocker): the two 480-byte `DslDataset`s and the
+/// three bonus records must not sit in `open_new_layout`'s frame on the
+/// kernel's 16 KiB task stack.
+#[inline(never)]
+fn open_new_origin_datasets(
+    mut sb: Box<DmuSuperblock>,
+    root_childmap: u64,
+    datasets: &mut BTreeMap<u64, Box<DslDataset>>,
+    arc: &ArcCache,
+    exec: &DslExecutor,
+    txg: Txg,
+) -> OxideResult<Box<DmuSuperblock>> {
+    let io = ZapIo::new(txg, arc, exec);
+
+    let origin_dir = {
+        let mut zap = Zap::open(*sb.clone(), MOS_OBJSET_ID, root_childmap, &io).map_err(|e| {
+            crate::p07ab!("P07AB_OINL root_childmap open failed: {e:?}");
+            e
+        })?;
+        let d = zap.lookup(b"$ORIGIN", &io).map_err(|e| {
+            crate::p07ab!("P07AB_OINL $ORIGIN lookup failed: {e:?}");
+            e
+        })?;
+        sb = zap.close();
+        d
+    };
+
+    let mut mos = Objset::open(*sb.clone(), arc, MOS_OBJSET_ID, txg, exec)?;
+    let origin_dir_phys = read_dir_bonus(&mut mos, origin_dir, arc, txg, exec)?;
+    let origin_head = origin_dir_phys.dd_head_dataset_obj;
+    let origin_head_phys = read_ds_bonus(&mut mos, origin_head, arc, txg, exec)?;
+    let origin_snap = origin_head_phys.ds_prev_snap_obj;
+    let origin_snap_phys = read_ds_bonus(&mut mos, origin_snap, arc, txg, exec)?;
+    sb = mos.close();
+
+    // The `$ORIGIN` head + origin snap (the two specials sharing the
+    // `$ORIGIN` dir; pool-prefix-free names, C `dp_map` convention).
+    // Their props: the head's from the `$ORIGIN` dir's props ZAP, the
+    // snap's from its `ds_props_obj` (C: snapshot props live in the
+    // dataset record, not the dir's).
+    let (loaded_sb, head_props) =
+        load_dataset_props_zap(sb, arc, exec, txg, origin_dir_phys.dd_props_zapobj)?;
+    let (loaded_sb, snap_props) =
+        load_dataset_props_zap(loaded_sb, arc, exec, txg, origin_snap_phys.ds_props_obj)?;
+    sb = loaded_sb;
+
+    let mut head = DslDataset::new(
+        origin_head,
+        "$ORIGIN".to_string(),
+        0,
+        txg,
+        origin_head_phys.ds_guid,
+    );
+    head.ds = origin_head_phys;
+    head.dd = origin_dir_phys.clone();
+    head.props = head_props;
+    datasets.insert(origin_head, head);
+
+    let mut snap = DslDataset::new(
+        origin_snap,
+        "$ORIGIN@$ORIGIN".to_string(),
+        0,
+        txg,
+        origin_snap_phys.ds_guid,
+    );
+    snap.ds = origin_snap_phys;
+    snap.dd = origin_dir_phys;
+    snap.props = snap_props;
+    datasets.insert(origin_snap, snap);
+
+    Ok(sb)
+}
+
+/// Walk the NEW-layout dataset tree rooted at `dir_obj`, naming the root
+/// dataset `{full_name}` and every descendant `{full_name}/{...}`.
+///
+/// Iterative worklist (M3 blocker): the old per-level recursion stacked one
+/// 2.6 KiB frame per dataset-nesting depth — a pool with nested datasets
+/// overflowed the kernel's 16 KiB task stack. The pending dirs now live on
+/// the heap, and each dir is still processed before any of its children
+/// (and `datasets` is key-ordered), so the map contents are identical to
+/// the old depth-first walk.
+pub(super) fn walk_new_dir(
+    mut sb: Box<DmuSuperblock>,
+    dir_obj: u64,
+    full_name: &str,
+    datasets: &mut BTreeMap<u64, Box<DslDataset>>,
+    arc: &ArcCache,
+    exec: &DslExecutor,
+    txg: Txg,
+) -> OxideResult<Box<DmuSuperblock>> {
+    let mut worklist: Vec<(u64, String)> = Vec::new();
+    worklist.push((dir_obj, full_name.to_string()));
+    while let Some((dir, name)) = worklist.pop() {
+        sb = walk_one_dir(sb, dir, &name, datasets, arc, exec, txg, &mut worklist)?;
+    }
+    Ok(sb)
+}
+
+/// One dir's share of [`walk_new_dir`] (the NEW-layout open): the head
+/// dataset + props + snapshots, then its children pushed onto `worklist`
+/// (the iterative replacement for the recursion).
+///
+/// Own stack frame (M3 blocker): the 480-byte `DslDataset` and the bonus
+/// records must not sit in the driver's frame on the kernel's 16 KiB task
+/// stack.
+#[inline(never)]
+fn walk_one_dir(
+    mut sb: Box<DmuSuperblock>,
+    dir_obj: u64,
+    full_name: &str,
+    datasets: &mut BTreeMap<u64, Box<DslDataset>>,
+    arc: &ArcCache,
+    exec: &DslExecutor,
+    txg: Txg,
+    worklist: &mut Vec<(u64, String)>,
+) -> OxideResult<Box<DmuSuperblock>> {
     let io = ZapIo::new(txg, arc, exec);
     // The dir's head (dataset) + both records + the child map (one
     // open→read→close pass over the MOS).
     let (head, ds_phys, dir_phys, childmap) = {
-        let mut mos = Objset::open(sb.clone(), arc, MOS_OBJSET_ID, txg, exec)?;
+        let mut mos = Objset::open(*sb.clone(), arc, MOS_OBJSET_ID, txg, exec)?;
         let dir_phys = read_dir_bonus(&mut mos, dir_obj, arc, txg, exec).map_err(|e| {
             crate::p07ab!("P07AB_WND read_dir_bonus(dir={dir_obj}, {full_name}) failed: {e:?}");
             e
@@ -746,9 +853,12 @@ pub(super) fn walk_new_dir(
     // head (a snapshot has no dir-tree entry of its own).
     sb = materialize_snaps(sb, head, full_name, datasets, arc, exec, txg)?;
 
-    // Recurse into the child map (every child is a user dataset here).
+    // Recurse into the child map (every child is a user dataset here) —
+    // iteratively: the children join the worklist instead of recursing
+    // (M3 blocker: one 2.6 KiB frame per nesting depth overflowed the
+    // kernel's 16 KiB task stack).
     let children = {
-        let mut zap = Zap::open(sb.clone(), MOS_OBJSET_ID, childmap, &io)?;
+        let mut zap = Zap::open(*sb.clone(), MOS_OBJSET_ID, childmap, &io)?;
         let mut cursor = zap.cursor_init(&io)?;
         let mut entries: Vec<(Vec<u8>, u64)> = Vec::new();
         while let Some(attr) = cursor.next() {
@@ -759,15 +869,7 @@ pub(super) fn walk_new_dir(
     };
     for (seg, child_dir) in children {
         let seg = core::str::from_utf8(&seg).map_err(|_| Error::Corrupt)?;
-        sb = walk_new_dir(
-            sb,
-            child_dir,
-            &format!("{full_name}/{seg}"),
-            datasets,
-            arc,
-            exec,
-            txg,
-        )?;
+        worklist.push((child_dir, format!("{full_name}/{seg}")));
     }
     Ok(sb)
 }
@@ -778,14 +880,14 @@ pub(super) fn walk_new_dir(
 /// `{head_name}@{tag}` (the `DslPool::snapshot` convention). The head's
 /// `snapnames` (`dsl_dataset_snap_lookup`) is filled from the same ZAP.
 pub(super) fn materialize_snaps(
-    mut sb: DmuSuperblock,
+    mut sb: Box<DmuSuperblock>,
     head_dsobj: u64,
     head_name: &str,
-    datasets: &mut BTreeMap<u64, DslDataset>,
+    datasets: &mut BTreeMap<u64, Box<DslDataset>>,
     arc: &ArcCache,
     exec: &DslExecutor,
     txg: Txg,
-) -> OxideResult<DmuSuperblock> {
+) -> OxideResult<Box<DmuSuperblock>> {
     let snapmap_obj = datasets
         .get(&head_dsobj)
         .map(|d| d.ds.ds_snapnames_zapobj)
@@ -795,7 +897,7 @@ pub(super) fn materialize_snaps(
     }
     let io = ZapIo::new(txg, arc, exec);
     let snaps = {
-        let mut zap = Zap::open(sb.clone(), MOS_OBJSET_ID, snapmap_obj, &io)?;
+        let mut zap = Zap::open(*sb.clone(), MOS_OBJSET_ID, snapmap_obj, &io)?;
         let mut cursor = zap.cursor_init(&io)?;
         let mut entries: Vec<(Vec<u8>, u64)> = Vec::new();
         while let Some(attr) = cursor.next() {
@@ -807,9 +909,9 @@ pub(super) fn materialize_snaps(
     if snaps.is_empty() {
         return Ok(sb);
     }
-    let mut new_snaps: Vec<(String, u64, DslDataset)> = Vec::new();
+    let mut new_snaps: Vec<(String, u64, Box<DslDataset>)> = Vec::new();
     {
-        let mut mos = Objset::open(sb.clone(), arc, MOS_OBJSET_ID, txg, exec)?;
+        let mut mos = Objset::open(*sb.clone(), arc, MOS_OBJSET_ID, txg, exec)?;
         for (tag, snap_obj) in snaps {
             let tag = core::str::from_utf8(&tag).map_err(|_| Error::Corrupt)?;
             let snap_phys = read_ds_bonus(&mut mos, snap_obj, arc, txg, exec).map_err(|e| {
@@ -860,13 +962,22 @@ pub(super) fn materialize_snaps(
 }
 
 /// Read a dir's `dsl_dir_phys_t` bonus (the 256-byte record) from the MOS.
+///
+/// Returns a heap box: the record is a 256 B value, and the open-path call
+/// sites (`open_new_layout` / `walk_new_dir` / `materialize_snaps`) all pass
+/// it straight into `DslDataset::dd` — a by-value return gave every call
+/// site a 256 B stack temporary. `#[inline(never)]` keeps the inlined
+/// `Objset::bonus` dnode-read body (and the 256 B pre-box temp) in this
+/// frame instead of spreading it across the callers (the 16 KiB kernel
+/// stack budget, M3 blocker).
+#[inline(never)]
 pub(super) fn read_dir_bonus(
     mos: &mut Objset,
     dir_obj: u64,
     arc: &ArcCache,
     txg: Txg,
     exec: &DslExecutor,
-) -> OxideResult<DslDirPhys> {
+) -> OxideResult<Box<DslDirPhys>> {
     let bonus = match mos.bonus(dir_obj, arc, txg, exec) {
         Ok(b) => b,
         Err(e) => {
@@ -876,17 +987,23 @@ pub(super) fn read_dir_bonus(
     if bonus.len() != DSL_DIR_PHYS_SIZE {
         return Err(Error::Corrupt);
     }
-    Ok(DslDirPhys::from_bytes(&bonus))
+    Ok(Box::new(DslDirPhys::from_bytes(&bonus)))
 }
 
 /// Read a dataset's `dsl_dataset_phys_t` bonus (the 320-byte record) from the MOS.
+///
+/// Returns a heap box (see [`read_dir_bonus`]).
+/// `#[inline(never)]`: the inlined `Objset::bonus` body + the 336B
+/// `DslDatasetPhys` pre-box temp stay in this frame, not in the callers'
+/// (kernel 16 KiB task stack, M3).
+#[inline(never)]
 pub(super) fn read_ds_bonus(
     mos: &mut Objset,
     ds_obj: u64,
     arc: &ArcCache,
     txg: Txg,
     exec: &DslExecutor,
-) -> OxideResult<DslDatasetPhys> {
+) -> OxideResult<Box<DslDatasetPhys>> {
     let bonus = match mos.bonus(ds_obj, arc, txg, exec) {
         Ok(b) => b,
         Err(e) => {
@@ -896,7 +1013,7 @@ pub(super) fn read_ds_bonus(
     if bonus.len() != DSL_DATASET_PHYS_SIZE {
         return Err(Error::Corrupt);
     }
-    Ok(DslDatasetPhys::from_bytes(&bonus))
+    Ok(Box::new(DslDatasetPhys::from_bytes(&bonus)))
 }
 
 // ─────────────────────────────────────────────────────────────────

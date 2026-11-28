@@ -349,7 +349,7 @@ impl Volume {
             };
             mos.write(self.volobj, blkid, block, txg, pool.arc(), pool.exec())?;
         }
-        pool.adopt_superblock(mos.close());
+        pool.adopt_superblock(*mos.close());
         Ok(())
     }
 }

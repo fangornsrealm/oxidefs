@@ -126,7 +126,7 @@ pub(super) fn new_layout_volume_survives_a_reopen() {
             .expect("write");
         // Adopt the durable superblock the write advanced (the block was
         // allocated out of the MOS copy, not this pool's).
-        pool.sb = mos.close();
+        (*pool.sb) = *mos.close();
     }
     pool.sync(TXG)
         .expect("sync (commit the volume to the C-MOS)");
@@ -350,7 +350,7 @@ pub(super) fn destroy_volume_frees_the_vol_obj() {
         }
         // Adopt the durable superblock the writes advanced (the four
         // blocks were allocated out of the MOS copy, not this pool's).
-        pool.sb = mos.close();
+        (*pool.sb) = *mos.close();
     }
     let used_with_data = pool.used_space();
     assert!(

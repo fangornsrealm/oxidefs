@@ -250,7 +250,7 @@ impl SaOs {
             Err(Error::NotFound) => 0,
             Err(e) => {
                 let sb = master.close();
-                self.sb = Some(sb);
+                self.sb = Some(*sb);
                 return Err(e);
             }
         };
@@ -259,13 +259,13 @@ impl SaOs {
             Err(Error::NotFound) => 0,
             Err(e) => {
                 let sb = master.close();
-                self.sb = Some(sb);
+                self.sb = Some(*sb);
                 return Err(e);
             }
         };
         let sb = master.close();
         // Restore the sb and set the state.
-        self.sb = Some(sb);
+        self.sb = Some(*sb);
         self.master_obj = master_obj;
         self.reg_obj = reg_obj;
         self.layout_obj = layout_obj;
@@ -320,7 +320,7 @@ impl SaOs {
         let sb = os.close();
         // Step 2: create the master ZAP + link the registry / layout ZAPs.
         let mut master = Zap::create_claim_typed(
-            sb,
+            *sb,
             self.os_id,
             master_obj,
             1, // salt (non-zero)
@@ -334,7 +334,7 @@ impl SaOs {
         let sb = master.close();
         // Step 3: create the registry ZAP + register the attrs.
         let mut registry = Zap::create_claim_typed(
-            sb,
+            *sb,
             self.os_id,
             reg_obj,
             1,
@@ -367,11 +367,11 @@ impl SaOs {
         // the dummy, is in-memory only — a zero-attr value is below the ZAP
         // byte-value shape minimum).
         let mut layouts =
-            Zap::create_claim_typed(sb, self.os_id, layout_obj, 1, 0, 0, ot::SA_ATTR_LAYOUTS, io)?;
+            Zap::create_claim_typed(*sb, self.os_id, layout_obj, 1, 0, 0, ot::SA_ATTR_LAYOUTS, io)?;
         layouts.update_bytes(b"0", &sa_lot_serialize(&SA_LEGACY_ZPL_LAYOUT), io)?;
         let sb = layouts.close();
         // Restore.
-        self.sb = Some(sb);
+        self.sb = Some(*sb);
         self.master_obj = master_obj;
         self.reg_obj = reg_obj;
         self.layout_obj = layout_obj;
@@ -445,7 +445,7 @@ impl SaOs {
         let sb = os.close();
         // Step 2: create the master ZAP + link the registry / layout ZAPs.
         let mut master = Zap::create_claim_typed(
-            sb,
+            *sb,
             self.os_id,
             master_obj,
             1, // salt (non-zero)
@@ -459,7 +459,7 @@ impl SaOs {
         let sb = master.close();
         // Step 3: create the registry ZAP + register the full C ZPL table.
         let mut registry = Zap::create_claim_typed(
-            sb,
+            *sb,
             self.os_id,
             reg_obj,
             1,
@@ -483,11 +483,11 @@ impl SaOs {
         // content-based lot matching keeps the two surfaces compatible.
         let lot_bytes: Vec<u8> = SA_ZPL_LAYOUT.iter().flat_map(|a| a.to_le_bytes()).collect();
         let mut layouts =
-            Zap::create_claim_typed(sb, self.os_id, layout_obj, 1, 0, 0, ot::SA_ATTR_LAYOUTS, io)?;
+            Zap::create_claim_typed(*sb, self.os_id, layout_obj, 1, 0, 0, ot::SA_ATTR_LAYOUTS, io)?;
         layouts.update_raw(b"2", &lot_bytes, 2, SA_ZPL_LAYOUT.len() as u64, io)?;
         let sb = layouts.close();
         // Restore.
-        self.sb = Some(sb);
+        self.sb = Some(*sb);
         self.master_obj = master_obj;
         self.reg_obj = reg_obj;
         self.layout_obj = layout_obj;
@@ -580,7 +580,7 @@ impl SaOs {
         let sb = os.close();
         // Build the index tabs (no I/O).
         let (bonus_tab, spill_tab) = self.build_idx_tabs(bonustype, &bonus, spill.as_deref())?;
-        self.sb = Some(sb);
+        self.sb = Some(*sb);
         Ok(SaHandle {
             objid,
             bonustype,
@@ -1011,7 +1011,9 @@ impl SaOs {
         self.sa_attr_register_sync(io)?;
         // Sort the attrs by attr number (the layout's canonical order).
         let mut attrs = attrs;
-        attrs.sort_by_key(|(a, _)| *a);
+        // Attr numbers are unique per object — total order, unstable avoids the
+        // stable path's 4K stack scratch (kernel 16 KiB task stack).
+        attrs.sort_unstable_by_key(|(a, _)| *a);
         // A dedicated SA object's bonus is created empty (the C `dnode_allocate`
         // pairing: `bonustype == DMU_OT_SA && bonuslen == 0`) and grown by this
         // rebuild to fit the attrs, so its capacity is the bonus region max. A
@@ -1219,7 +1221,7 @@ impl SaOs {
             os.rm_spill(hdl.objid, io.arc, io.txg, io.executor)?;
         }
         let sb = os.close();
-        self.sb = Some(sb);
+        self.sb = Some(*sb);
         Ok(())
     }
 
@@ -1267,7 +1269,7 @@ impl SaOs {
             let lot_bytes: Vec<u8> = attr_nums.iter().flat_map(|a| a.to_le_bytes()).collect();
             layouts.update_raw(&name, &lot_bytes, 2, attr_nums.len() as u64, io)?;
             let sb = layouts.close();
-            self.sb = Some(sb);
+            self.sb = Some(*sb);
         }
         // Add to the in-memory layouts.
         let var_sizes = attrs
@@ -1303,7 +1305,7 @@ impl SaOs {
             registry.update(entry.name.as_bytes(), value, io)?;
         }
         let sb = registry.close();
-        self.sb = Some(sb);
+        self.sb = Some(*sb);
         // Mark all as registered.
         for entry in self.attr_table.iter_mut() {
             entry.registered = true;
@@ -1338,7 +1340,7 @@ impl SaOs {
             entry.registered = true;
         }
         let sb = registry.close();
-        self.sb = Some(sb);
+        self.sb = Some(*sb);
         Ok(())
     }
 
@@ -1387,7 +1389,7 @@ impl SaOs {
             );
         }
         let sb = layouts.close();
-        self.sb = Some(sb);
+        self.sb = Some(*sb);
         Ok(())
     }
 }
@@ -1465,7 +1467,7 @@ mod tests {
         let os = Objset::create(VDEV, DBLKSZ).expect("create");
         let os_id = os.id();
         let sb = os.close();
-        let mut saos = SaOs::new(sb, os_id);
+        let mut saos = SaOs::new(*sb, os_id);
         let io = ZapIo::new(TXG, &a, &dev);
 
         // `setup(0, …)` before `create` — the master is unknown.
@@ -1501,7 +1503,7 @@ mod tests {
         let os = Objset::create(VDEV, DBLKSZ).expect("create");
         let os_id = os.id();
         let sb = os.close();
-        let mut saos = SaOs::new(sb, os_id);
+        let mut saos = SaOs::new(*sb, os_id);
         let io = ZapIo::new(TXG, &a, &dev);
 
         // Create the C ZPL SA state.
@@ -1534,11 +1536,11 @@ mod tests {
             "the master ZAP dnode type"
         );
         let sb = os.close();
-        let mut master = Zap::open(sb, os_id, master_obj, &io).expect("open master");
+        let mut master = Zap::open(*sb, os_id, master_obj, &io).expect("open master");
         let reg_obj = master.lookup(SA_REGISTRY, &io).expect("REGISTRY");
         let layout_obj = master.lookup(SA_LAYOUTS, &io).expect("LAYOUTS");
         let sb = master.close();
-        let os = Objset::open(sb, &a, os_id, TXG, &dev).expect("open");
+        let os = Objset::open(*sb, &a, os_id, TXG, &dev).expect("open");
         assert_eq!(
             os.dnode(reg_obj).expect("registry dnode").phys().dn_type,
             ot::SA_ATTR_REGISTRATION,
@@ -1553,7 +1555,7 @@ mod tests {
         // The registry: exactly the 22 `ZPL_*` entries, each
         // `name -> attr_encode(num, len, bswap)` (the golden's obj 35 —
         // names, lengths, bswaps and attr numbers included).
-        let mut registry = Zap::open(sb, os_id, reg_obj, &io).expect("open registry");
+        let mut registry = Zap::open(*sb, os_id, reg_obj, &io).expect("open registry");
         let mut cur = registry.cursor_init(&io).expect("registry cursor");
         let mut seen: Vec<(Vec<u8>, u64)> = Vec::new();
         while let Some(attr) = cur.next() {
@@ -1577,7 +1579,7 @@ mod tests {
         // The layouts ZAP: exactly one entry, "2" -> the bare little-endian
         // 15-u16 array (the golden's obj 36 — C's `zap_update(…, 2, 15, …)`
         // form, 30 bytes: not the engine's 4-byte-count-prefixed framing).
-        let mut layouts = Zap::open(sb, os_id, layout_obj, &io).expect("open layouts");
+        let mut layouts = Zap::open(*sb, os_id, layout_obj, &io).expect("open layouts");
         let mut cur = layouts.cursor_init(&io).expect("layouts cursor");
         let mut entries = 0;
         while let Some(attr) = cur.next() {
@@ -1599,11 +1601,11 @@ mod tests {
         // still decodes under the retained layout 0.
         let mut bonus = vec![0u8; SA_LEGACY_ZPL_BONUSLEN];
         bonus[0..16].copy_from_slice(&[0x42u8; 16]);
-        let mut os = Objset::open(sb, &a, os_id, TXG, &dev).expect("open");
+        let mut os = Objset::open(*sb, &a, os_id, TXG, &dev).expect("open");
         os.create_object(100, DBLKSZ, ot::ZNODE, ot::ZNODE, &bonus, TXG, &dev)
             .expect("znode");
         let sb = os.close();
-        let mut saos2 = SaOs::new(sb, os_id);
+        let mut saos2 = SaOs::new(*sb, os_id);
         saos2
             .setup(master_obj, &SA_ZPL_ATTRS[16..], &io)
             .expect("setup");
@@ -1636,7 +1638,7 @@ mod tests {
             .expect("create_object");
         let sb = os.close();
 
-        let mut saos = SaOs::new(sb, os_id);
+        let mut saos = SaOs::new(*sb, os_id);
         let io = ZapIo::new(TXG, &a, &dev);
 
         // Read the initial attrs.
@@ -1678,7 +1680,7 @@ mod tests {
             .expect("create_object");
         let sb = os.close();
 
-        let mut saos = SaOs::new(sb, os_id);
+        let mut saos = SaOs::new(*sb, os_id);
         let io = ZapIo::new(TXG, &a, &dev);
         saos.create(&[reg("SA_ATTR_A", 8), reg("SA_ATTR_B", 16)], &io)
             .expect("create");
@@ -1751,7 +1753,7 @@ mod tests {
             .expect("create_object");
         let sb = os.close();
 
-        let mut saos = SaOs::new(sb, os_id);
+        let mut saos = SaOs::new(*sb, os_id);
         let io = ZapIo::new(TXG, &a, &dev);
         saos.create(
             &[
@@ -1809,7 +1811,7 @@ mod tests {
             .expect("create_object");
         let sb = os.close();
 
-        let mut saos = SaOs::new(sb, os_id);
+        let mut saos = SaOs::new(*sb, os_id);
         let io = ZapIo::new(TXG, &a, &dev);
         saos.create(&[reg("SA_ATTR_A", 0)], &io)
             .expect("create variable-length attr 16");
@@ -1899,7 +1901,7 @@ mod tests {
             .expect("create_object");
         let sb = os.close();
 
-        let mut saos = SaOs::new(sb, os_id);
+        let mut saos = SaOs::new(*sb, os_id);
         let io = ZapIo::new(TXG, &a, &dev);
         saos.create(&[SA_ZPL_PROJID], &io)
             .expect("create (register zpl_projid)");
@@ -2025,7 +2027,7 @@ mod tests {
         .expect("create_object");
         let sb = os.close();
 
-        let mut saos = SaOs::new(sb, os_id);
+        let mut saos = SaOs::new(*sb, os_id);
         let io = ZapIo::new(TXG, &a, &dev);
         // The C ZPL state: the 22 uppercase `ZPL_*` attrs, `ZPL_PROJID` at 21.
         saos.create_zpl(&io).expect("create_zpl");

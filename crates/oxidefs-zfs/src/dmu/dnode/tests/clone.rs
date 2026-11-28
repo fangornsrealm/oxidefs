@@ -52,7 +52,7 @@ fn sync_clone_maps_the_origin_blocks_and_reads_them() {
 
     // Round-trip: the committed phys (tail blkptrs + flags) loads into a
     // fresh dnode with the identical map (C `dnode_create` + `dnode_load`).
-    let reloaded = Dnode::from_phys(OS, OBJ + 100, 0, cp);
+    let reloaded = Dnode::from_phys(OS, OBJ + 100, 0, &cp);
     reloaded.load_blocks(&arc, TXG, &rec).unwrap();
     for blkid in 0..3u64 {
         assert_eq!(reloaded.block(0, blkid), clone.block(0, blkid));

@@ -426,7 +426,7 @@ fn write_full_label(
     block: &dyn BlockIo,
     psize: u64,
     l: usize,
-    image: &[u8; VDEV_LABEL_SIZE as usize],
+    image: &[u8],
 ) -> Result<(), ZioError> {
     let offset = vdev_label_offset(psize, l);
     write_region(block, offset, image)
@@ -742,8 +742,10 @@ fn build_label_image(
     config: &Nvlist,
     label_off: u64,
     template: &Uberblock,
-) -> Result<[u8; VDEV_LABEL_SIZE as usize], ZioError> {
-    let mut image = [0u8; VDEV_LABEL_SIZE as usize];
+) -> Result<Vec<u8>, ZioError> {
+    // Heap-allocated: a 256 KiB value-local would overflow the kernel
+    // task stack (16 KiB) — see the M2/M3 stack-frame fixes.
+    let mut image = vec![0u8; VDEV_LABEL_SIZE as usize];
 
     // vl_pad1 [0, 8K) stays zero (fresh device).
 
@@ -796,7 +798,7 @@ pub fn vdev_label_init(
 
 /// Zero out all four labels of a leaf device (pool destroy / unlabel).
 pub fn vdev_label_clear(block: &dyn BlockIo, psize: u64) -> Result<(), ZioError> {
-    let zeros = [0u8; VDEV_LABEL_SIZE as usize];
+    let zeros = vec![0u8; VDEV_LABEL_SIZE as usize];
     for l in 0..VDEV_LABELS {
         write_full_label(block, psize, l, &zeros)?;
     }

@@ -66,8 +66,11 @@ pub fn lzjb_compress(data: &[u8]) -> Option<Vec<u8>> {
     let mut dst = 0usize;
     let mut src = 0usize;
     // 1024-entry last-seen index table; `usize::MAX` = "unseen" (the C code
-    // seeds it with `kmem_zalloc`, i.e. all-zero pointers).
-    let mut lempel: [usize; LZJB_LEMPEL_SIZE] = [usize::MAX; LZJB_LEMPEL_SIZE];
+    // seeds it with `kmem_zalloc`, i.e. all-zero pointers). Heap-allocated:
+    // a 1024 × usize (8 KiB) stack array blew the 16 KiB kernel task-stack
+    // budget (the C table is a kmalloc'd block); the index-only access
+    // pattern makes the `Vec` source-compatible and behavior-identical.
+    let mut lempel: Vec<usize> = vec![usize::MAX; LZJB_LEMPEL_SIZE];
     let mut copymask: usize = 1 << 7; // NBBY - 1 = 7 (the MSB)
     let mut copymap_idx: usize = 0;
 

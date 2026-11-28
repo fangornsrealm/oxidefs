@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The commit path (C `dnode_sync` + `dbuf_write`).
 
+use alloc::boxed::Box;
 use alloc::vec;
 
 use super::*;
@@ -48,7 +49,7 @@ impl Dnode {
         arc: &ArcCache,
         txg: Txg,
         executor: &impl ZioExecutor,
-    ) -> OxideResult<BlkPtr> {
+    ) -> OxideResult<Box<BlkPtr>> {
         let lsize = data.len() as u64;
         let zb = self.bookmark(level, blkid);
         // C `dmu_write_policy`: the MOS (C `dmu_objset.c:648`) is
@@ -81,8 +82,9 @@ impl Dnode {
             _ => lsize,
         };
         // Snapshot the previous blkptr — the I/O below runs with the dnode
-        // lock released (snapshot → write → install, PLAN §4.7).
-        let prev = self.block(level, blkid).unwrap_or(BlkPtr::ZERO);
+        // lock released (snapshot → write → install, PLAN §4.7). Boxed (M3
+        // kernel-stack budget): 216 B of this frame otherwise.
+        let prev = Box::new(self.block(level, blkid).unwrap_or(BlkPtr::ZERO));
 
         // -- Klaras embedded block (C `encode_embedded_bp_compressed`) ----
         // A slot that already holds an **embedded** block must be re-written
@@ -114,8 +116,8 @@ impl Dnode {
                                                                // `BP_GET_PHYSICAL_BIRTH` falls back to the logical birth).
                 raw.blk_birth_word[1] = txg.0.max(1);
                 raw.bpe_set_payload(&compressed);
-                let new_bp = BlkPtr::from_raw(raw);
-                self.set_block(level, blkid, new_bp);
+                let new_bp = Box::new(BlkPtr::from_raw(raw));
+                self.set_block(level, blkid, *new_bp);
                 return Ok(new_bp);
             }
             // Fallback: the slot is not a hole — but its DVA words are
@@ -280,7 +282,7 @@ impl Dnode {
         arc: &ArcCache,
         executor: &impl ZioExecutor,
         asize: u64,
-    ) -> OxideResult<BlkPtr> {
+    ) -> OxideResult<Box<BlkPtr>> {
         // Every non-zero replica gets an independent ARC write and the merged
         // blkptr carries them all (C `zp_copies` replicas, see
         // [`arc_write_replicas`]). The block type is the dnode's object type
@@ -301,7 +303,7 @@ impl Dnode {
             executor,
             asize,
         )?;
-        self.set_block(level, zb.blkid, final_bp);
+        self.set_block(level, zb.blkid, *final_bp);
         Ok(final_bp)
     }
 
@@ -372,7 +374,7 @@ impl Dnode {
             executor,
             sb.reserved_bytes(stored),
         )?;
-        self.set_spill(final_bp);
+        self.set_spill(*final_bp);
         Ok(())
     }
 

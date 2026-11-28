@@ -2174,7 +2174,7 @@ pub fn dataset_rows(pool: &SpaPool, include_snaps: bool) -> Vec<DatasetRow> {
         .datasets()
         .values()
         .filter(|ds| !hidden_dataset_name(&ds.name) && (include_snaps || !ds.name.contains('@')))
-        .map(|ds| (ds.name.as_str(), ds))
+        .map(|ds| (ds.name.as_str(), &**ds))
         .collect();
     let root = by_name
         .keys()

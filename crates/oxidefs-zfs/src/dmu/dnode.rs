@@ -68,6 +68,7 @@
 //! `no_std`-clean: `alloc` for the block map, the kernel spinlock for the
 //! shared state — no `RefCell`, no `std`.
 
+use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 use core::mem;
@@ -141,7 +142,7 @@ pub(crate) fn arc_write_replicas(
     // `reserved_bytes(stored)` for a fresh allocation, or the persisted
     // `prev.blk_dva[0].asize` for an in-place rewrite (the caller decides).
     asize: u64,
-) -> OxideResult<BlkPtr> {
+) -> OxideResult<Box<BlkPtr>> {
     // Every non-zero slot is a live replica; slots carry the `+1` offset
     // encoding (`alloc_block_replicas` / `replica_offsets`), so a replica at
     // offset 0 is stored as `1` and decoded back to `0` here (C allocates
@@ -151,7 +152,10 @@ pub(crate) fn arc_write_replicas(
         !replicas.is_empty(),
         "at least one replica offset is required"
     );
-    let mut merged = BlkPtr::ZERO;
+    // Boxed (M3 kernel-stack budget): `BlkPtr` is 216 B by value — `merged`
+    // + the loop-local `bp` + the `arc.write` sret would be 648 B of this
+    // frame on every open / dispatch path.
+    let mut merged = Box::new(BlkPtr::ZERO);
     // Resolve the stored size (and the effective on-disk compression) up front,
     // so the DVA `asize` matches the bytes the write transform will actually
     // store. `ZioCompress::Lz4` compresses (C `os_compress = ON` → LZ4); any
@@ -169,7 +173,7 @@ pub(crate) fn arc_write_replicas(
     let psize = stored as u64;
     for (i, &(vdev, off_enc)) in replicas.iter().enumerate() {
         let off = off_enc - 1; // decode the offset+1 encoding
-        let mut bp = BlkPtr::ZERO;
+        let mut bp = Box::new(BlkPtr::ZERO);
         bp.blk_dva[0] = Dva {
             asize,
             vdev,
@@ -666,18 +670,22 @@ impl Dnode {
     ///
     /// The block map starts **empty** — call [`Self::load_blocks`] (which
     /// reads the top-level blocks) before reading or writing data.
+    ///
+    /// Heap-boxed return (M3 kernel-stack budget): a 712-B `Dnode` returned
+    /// by value puts the sret slot + the local copy (~1.4 K) in every
+    /// caller's frame; the `Box` moves that cost into this (leaf) frame.
     #[must_use]
-    pub fn from_phys(objset: u64, objid: u64, dnode_offset: u64, phys: DnodePhys) -> Self {
+    pub fn from_phys(objset: u64, objid: u64, dnode_offset: u64, phys: &DnodePhys) -> Box<Dnode> {
         let mut inner = Inner::fresh(Txg::MINIMUM);
         // A committed value: this dnode is *not* newly allocated in any
         // in-flight txg (the C `dn_allocated_txg` = the open txg).
-        inner.phys = phys;
-        Self {
+        inner.phys = *phys;
+        Box::new(Self {
             objset,
             objid,
             dnode_offset,
             inner: Mutex::new(inner),
-        }
+        })
     }
 
     // -- holds / refcounts (C `dnode_add_ref` / `dnode_rele`) -----------

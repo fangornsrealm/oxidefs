@@ -155,7 +155,7 @@ fn load_roundtrip_two_levels() {
     let tree_before: Vec<(u64, u64, BlkPtr)> =
         dn.bptree().iter().map(|(l, b, bp)| (l, b, *bp)).collect();
 
-    let dn2 = Dnode::from_phys(OS, OBJ, 8192, phys);
+    let dn2 = Dnode::from_phys(OS, OBJ, 8192, &phys);
     assert!(dn2.bptree().is_empty());
     dn2.load_blocks(&arc, TXG, &rec).unwrap();
 
@@ -242,7 +242,7 @@ fn load_roundtrip_three_levels() {
     write_n_blocks(&dn, 100, &mut sb, &arc, &rec).unwrap();
     let phys = dn.phys();
 
-    let dn2 = Dnode::from_phys(OS, OBJ, 16384, phys);
+    let dn2 = Dnode::from_phys(OS, OBJ, 16384, &phys);
     assert!(dn2.bptree().is_empty());
     dn2.load_blocks(&arc, TXG, &rec).unwrap();
     assert_eq!(dn2.top_level(), 2);
@@ -337,9 +337,9 @@ fn load_blocks_honors_a_c_origin_interior_block_geometry() {
     phys.dn_nblkptr = 1;
     phys.dn_maxblkid = nblocks - 1;
     phys.dn_used = indblksize + nblocks * DBLKSZ;
-    phys.set_blkptr(0, final_ibp);
+    phys.set_blkptr(0, *final_ibp);
 
-    let dn = Dnode::from_phys(OS, OBJ, 4096, phys);
+    let dn = Dnode::from_phys(OS, OBJ, 4096, &phys);
     assert!(dn.bptree().is_empty());
     dn.load_blocks(&arc, TXG, &rec).unwrap(); // pre-fix: Err(Error::Corrupt)
 
@@ -523,7 +523,7 @@ fn sync_block_reallocates_a_grown_rewrite_instead_of_clobbering_the_neighbor() {
     let bp1 = arc
         .write(dn.bookmark(0, 1), &bp1, &data1, TXG, &rec)
         .unwrap();
-    dn.set_block(0, 1, bp1);
+    dn.set_block(0, 1, *bp1);
 
     // Block 0's on-disk bp: C's compressed form (`psize 512 < lsize 4096`).
     let mut prev0 = BlkPtr::ZERO;

@@ -23,23 +23,30 @@ use super::abi::{ZAP_FLAG_HASH64, ZAP_HASHBITS_DEFAULT};
 /// `ZFS_CRC64_POLY` — the reflected CRC64/ECMA-182 polynomial.
 const ZFS_CRC64_POLY: u64 = 0xC9_6C57_95D7_870F_42;
 
-/// Build the 256-entry reflected CRC64 table.
-///
-/// The C reference builds it once in `arc.c` and keeps it in a global; the
-/// values are a pure function of the polynomial, so rebuilding (256×8 steps)
-/// is deterministic and cheap — we build per call to stay `no_std`-friendly
-/// without needing a lazy static.
-fn crc64_table() -> [u64; 256] {
+/// Build the 256-entry reflected CRC64 table **at compile time** (M3
+/// blocker). The C reference builds it once in `arc.c` and keeps it in a
+/// global; the values are a pure function of the polynomial, so a `const`
+/// lives in `.rodata` — better than C's runtime global: no per-call 2 KiB
+/// value-local in every inlined `zap_hash_*` call site on the kernel's
+/// 16 KiB task stack.
+const fn build_crc64_table() -> [u64; 256] {
     let mut table = [0u64; 256];
-    for (i, slot) in table.iter_mut().enumerate() {
+    let mut i: usize = 0;
+    while i < 256 {
         let mut ct = i as u64;
-        for _ in 0..8 {
+        let mut j: u32 = 0;
+        while j < 8 {
             ct = (ct >> 1) ^ ((ct & 1) as u64 * ZFS_CRC64_POLY);
+            j += 1;
         }
-        *slot = ct;
+        table[i] = ct;
+        i += 1;
     }
     table
 }
+
+/// The shared 256-entry reflected CRC64/ECMA-182 table (`.rodata`).
+pub(crate) const CRC64_TABLE: [u64; 256] = build_crc64_table();
 
 /// The number of significant hash bits: 48 if `ZAP_FLAG_HASH64`, else 28.
 ///
@@ -64,7 +71,7 @@ pub fn zap_hashbits(flags: u64) -> u32 {
 /// top `hashbits` bits.
 #[must_use]
 pub fn zap_hash_str(name: &[u8], salt: u64, flags: u64) -> u64 {
-    let table = crc64_table();
+    let table = &CRC64_TABLE;
     let mut h = salt;
     for &b in name {
         if b == 0 {
@@ -87,7 +94,7 @@ pub fn zap_hash_str(name: &[u8], salt: u64, flags: u64) -> u64 {
 /// step, then applies the same low-bit mask.
 #[must_use]
 pub fn zap_hash_u64(key: u64, salt: u64, flags: u64) -> u64 {
-    let table = crc64_table();
+    let table = &CRC64_TABLE;
     let mut h = salt;
     for &b in key.to_le_bytes().iter() {
         h = (h >> 8) ^ table[((h ^ b as u64) & 0xFF) as usize] as u64;
@@ -107,7 +114,7 @@ mod tests {
 
     /// The handoff's independently-verified golden vectors (raw, pre-mask).
     fn raw_str(name: &[u8], salt: u64) -> u64 {
-        let table = crc64_table();
+        let table = &CRC64_TABLE;
         let mut h = salt;
         for &b in name {
             h = (h >> 8) ^ table[((h ^ b as u64) & 0xFF) as usize] as u64;
@@ -117,7 +124,7 @@ mod tests {
 
     #[test]
     fn table_shape_and_zero_seed() {
-        let t = crc64_table();
+        let t = &CRC64_TABLE;
         // t[0] is always 0 (seed 0 never diverges). The rest of the table's
         // correctness is pinned by the known-vector tests below (which are
         // sensitive to every entry that a name byte exercises).

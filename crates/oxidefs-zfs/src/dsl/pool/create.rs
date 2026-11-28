@@ -2,6 +2,7 @@
 //! Pool creation and MOS / data-objset assembly (C `dsl_pool_create` et al.).
 
 use super::*;
+use alloc::boxed::Box;
 
 impl DslPool {
     /// Create a fresh pool (C `dsl_pool_create` + `dsl_dataset_create` for
@@ -49,13 +50,13 @@ impl DslPool {
 
         // Register the names (C `dsl_dataset_create_sync`'s name-map write).
         let io = ZapIo::new(txg, &arc, &exec);
-        let mut zap = Zap::open(sb, MOS_OBJSET_ID, zap_obj, &io)?;
+        let mut zap = Zap::open(*sb, MOS_OBJSET_ID, zap_obj, &io)?;
         zap.update(b"free_bpobj", 1, &io)?;
         zap.add(name.as_bytes(), root_dsobj, &io)?;
         sb = zap.close();
 
         Ok(Self {
-            sb,
+            sb: sb,
             name: name.to_string(),
             root_dsobj,
             origin_datasets: BTreeSet::new(),
@@ -895,17 +896,17 @@ impl DslPool {
         // Wire the three non-empty ZAPs (C `zap_update`).
         let io = ZapIo::new(txg, &arc, &exec);
         // The root dir's child map: $MOS / $ORIGIN / $FREE -> their dirs.
-        let mut zap = Zap::open(sb, MOS_OBJSET_ID, root_childmap, &io)?;
+        let mut zap = Zap::open(*sb, MOS_OBJSET_ID, root_childmap, &io)?;
         zap.update(b"$MOS", mos_dir, &io)?;
         zap.update(b"$ORIGIN", origin_dir, &io)?;
         zap.update(b"$FREE", free_dir, &io)?;
         sb = zap.close();
         // The $ORIGIN head's snap map: "$ORIGIN" -> the origin snap.
-        let mut zap = Zap::open(sb, MOS_OBJSET_ID, head_snapmap, &io)?;
+        let mut zap = Zap::open(*sb, MOS_OBJSET_ID, head_snapmap, &io)?;
         zap.update(b"$ORIGIN", origin_snap, &io)?;
         sb = zap.close();
         // The pool dir: root_dataset -> root dir, config, features, free_bpobj.
-        let mut zap = Zap::open(sb, MOS_OBJSET_ID, pool_dir, &io)?;
+        let mut zap = Zap::open(*sb, MOS_OBJSET_ID, pool_dir, &io)?;
         zap.update(b"root_dataset", root_dir, &io)?;
         zap.update(b"config", config_obj, &io)?;
         zap.update(b"features_for_read", feat_read, &io)?;
@@ -937,7 +938,7 @@ impl DslPool {
         // table. The checksum salt (C `zap_add(..., DMU_POOL_CHECKSUM_SALT, 1,
         // 32, ...)` — 32 bytes) and the three crrd `txg_log_time` tables (each
         // an `rrd_t` = 515 u64, C `spa_sync_time_logger`).
-        let mut zap = Zap::open(sb, MOS_OBJSET_ID, pool_dir, &io)?;
+        let mut zap = Zap::open(*sb, MOS_OBJSET_ID, pool_dir, &io)?;
         zap.update_raw(
             b"org.illumos:checksum_salt",
             &draw_bytes(&entropy, 32)?,
@@ -971,7 +972,7 @@ impl DslPool {
         // The `vdev_zap_map` contents (C `vdev_create_link_zap` → `zap_add_`
         // `int`: `{zapobj: zapobj}` for the root / top / one-per-leaf ZAPs) —
         // the set a C `zpool import` walks to reopen the per-vdev ZAPs.
-        let mut zap = Zap::open(sb, MOS_OBJSET_ID, vdev_zap_map, &io)?;
+        let mut zap = Zap::open(*sb, MOS_OBJSET_ID, vdev_zap_map, &io)?;
         for z in [root_zap, top_zap]
             .into_iter()
             .chain(leaf_zaps.iter().copied())
@@ -982,7 +983,7 @@ impl DslPool {
         // The top vdev's ZAP carries the `ms_unflushed` object pointer (C
         // `metaslab_update_ondisk_flush_data`: `zap_add(vd->vdev_top_zap,
         // VDEV_TOP_ZAP_MS_UNFLUSHED_PHYS_TXGS, ..., &object)`).
-        let mut zap = Zap::open(sb, MOS_OBJSET_ID, top_zap, &io)?;
+        let mut zap = Zap::open(*sb, MOS_OBJSET_ID, top_zap, &io)?;
         zap.update(b"com.delphix:ms_unflushed_phys_txgs", ms_unflushed, &io)?;
         sb = zap.close();
 
@@ -993,7 +994,7 @@ impl DslPool {
         // `ds_next_clones_obj` (type 37) and the origin dir's `dd_clones`
         // (type 52) to find the clone, so both must name it.
         for zobj in [next_clones, clones] {
-            let mut zap = Zap::open(sb, MOS_OBJSET_ID, zobj, &io)?;
+            let mut zap = Zap::open(*sb, MOS_OBJSET_ID, zobj, &io)?;
             zap.update(&zap_map_key(root_ds), root_ds, &io)?;
             sb = zap.close();
         }
@@ -1003,7 +1004,7 @@ impl DslPool {
         // fresh unencrypted pool — `userobj_accounting` and `project_quota`
         // (`zfeature_common.c:617-662`, `ZFEATURE_FLAG_PER_DATASET`) — seeded
         // with value `0` (the oracle image's root-ds ZAP entries).
-        let mut zap = Zap::open(sb, MOS_OBJSET_ID, root_ds, &io)?;
+        let mut zap = Zap::open(*sb, MOS_OBJSET_ID, root_ds, &io)?;
         zap.update(b"org.zfsonlinux:userobj_accounting", 0, &io)?;
         zap.update(b"org.zfsonlinux:project_quota", 0, &io)?;
         sb = zap.close();
@@ -1018,22 +1019,22 @@ impl DslPool {
         // `update_raw` stores exactly), and in `feature_enabled_txg` with
         // the enabling txg for every feature enabled *after* `enabled_txg`
         // itself was (the five registered before it do not).
-        let mut zap = Zap::open(sb, MOS_OBJSET_ID, feat_read, &io)?;
+        let mut zap = Zap::open(*sb, MOS_OBJSET_ID, feat_read, &io)?;
         for f in POOL_FEATURES.iter().filter(|f| !f.for_write) {
             zap.update(f.guid.as_bytes(), f.refcount, &io)?;
         }
         sb = zap.close();
-        let mut zap = Zap::open(sb, MOS_OBJSET_ID, feat_write, &io)?;
+        let mut zap = Zap::open(*sb, MOS_OBJSET_ID, feat_write, &io)?;
         for f in POOL_FEATURES.iter().filter(|f| f.for_write) {
             zap.update(f.guid.as_bytes(), f.refcount, &io)?;
         }
         sb = zap.close();
-        let mut zap = Zap::open(sb, MOS_OBJSET_ID, feat_enabled_txg, &io)?;
+        let mut zap = Zap::open(*sb, MOS_OBJSET_ID, feat_enabled_txg, &io)?;
         for f in POOL_FEATURES.iter().filter(|f| f.enabled_txg) {
             zap.update(f.guid.as_bytes(), POOL_FEATURE_ENABLED_TXG, &io)?;
         }
         sb = zap.close();
-        let mut zap = Zap::open(sb, MOS_OBJSET_ID, feat_desc, &io)?;
+        let mut zap = Zap::open(*sb, MOS_OBJSET_ID, feat_desc, &io)?;
         for f in POOL_FEATURES {
             let mut value = f.desc.as_bytes().to_vec();
             value.push(0); // C stores the NUL (numints = strlen + 1)
@@ -1060,7 +1061,7 @@ impl DslPool {
             (root_deadlist, root_dl_bpobj),
             (head_deadlist, head_dl_bpobj),
         ] {
-            let mut zap = Zap::open(sb, MOS_OBJSET_ID, dlist, &io)?;
+            let mut zap = Zap::open(*sb, MOS_OBJSET_ID, dlist, &io)?;
             zap.update(&seed_key, dlbp, &io)?;
             sb = zap.close();
         }
@@ -1071,7 +1072,7 @@ impl DslPool {
         // mirror stays coherent).
         let mut datasets = BTreeMap::new();
         let mut root = DslDataset::new(root_ds, name.to_string(), now, txg, root_guid);
-        root.ds = DslDatasetPhys {
+        root.ds = Box::new(DslDatasetPhys {
             ds_dir_obj: root_dir,
             ds_prev_snap_obj: origin_snap,
             ds_prev_snap_txg: txg.to_u64(),
@@ -1082,8 +1083,8 @@ impl DslPool {
             ds_guid: root_guid,
             ds_flags: DS_FLAG_UNIQUE_ACCURATE,
             ..DslDatasetPhys::zeroed()
-        };
-        root.dd = DslDirPhys {
+        });
+        root.dd = Box::new(DslDirPhys {
             dd_creation_time: now, // C dsl_dir.c:974 gethrestime_sec()
             dd_head_dataset_obj: root_ds,
             dd_parent_obj: 0,
@@ -1092,10 +1093,10 @@ impl DslPool {
             dd_flags: DD_FLAG_USED_BREAKDOWN,
             dd_origin_obj: origin_snap, // the root ds is a clone of the origin snap (D5)
             ..DslDirPhys::zeroed()
-        };
+        });
         datasets.insert(root_ds, root);
         let mut head = DslDataset::new(origin_head, "$ORIGIN".to_string(), now, txg, head_guid);
-        head.ds = DslDatasetPhys {
+        head.ds = Box::new(DslDatasetPhys {
             ds_dir_obj: origin_dir,
             ds_prev_snap_obj: origin_snap,
             ds_prev_snap_txg: txg.to_u64(),
@@ -1106,7 +1107,7 @@ impl DslPool {
             ds_guid: head_guid,
             ds_flags: DS_FLAG_UNIQUE_ACCURATE,
             ..DslDatasetPhys::zeroed()
-        };
+        });
         // The shared `$ORIGIN` dir's bonus (D5): `write_dataset` re-writes
         // the dir from `dd` (a zeroed `dd` would wipe the on-disk record —
         // the head's `dd_head_dataset_obj` among them — and the D5
@@ -1122,7 +1123,7 @@ impl DslPool {
             dd_clones: clones,
             ..DslDirPhys::zeroed()
         };
-        head.dd = origin_dir_phys;
+        head.dd = Box::new(origin_dir_phys);
         datasets.insert(origin_head, head);
         let mut snap = DslDataset::new(
             origin_snap,
@@ -1131,7 +1132,7 @@ impl DslPool {
             txg,
             snap_guid,
         );
-        snap.ds = DslDatasetPhys {
+        snap.ds = Box::new(DslDatasetPhys {
             ds_dir_obj: origin_dir,
             ds_next_snap_obj: origin_head,
             ds_next_clones_obj: next_clones, // the origin snap's NEXT_CLONES ZAP (D5)
@@ -1142,8 +1143,8 @@ impl DslPool {
             ds_guid: snap_guid,
             ds_flags: DS_FLAG_UNIQUE_ACCURATE,
             ..DslDatasetPhys::zeroed()
-        };
-        snap.dd = origin_dir_phys; // the shared `$ORIGIN` dir (see above)
+        });
+        snap.dd = Box::new(origin_dir_phys); // the shared `$ORIGIN` dir (see above)
         datasets.insert(origin_snap, snap);
 
         // The pool's `$ORIGIN` origin datasets (the head + the origin snap)
@@ -1154,7 +1155,7 @@ impl DslPool {
         origin_datasets.insert(origin_snap);
 
         Ok(Self {
-            sb,
+            sb: sb,
             name: name.to_string(),
             root_dsobj: root_ds,
             origin_datasets,
@@ -1556,13 +1557,13 @@ impl DslPool {
         // 3) The `objset_phys_t` (the root): the meta-dnode first, the rest
         //    zero. The reservation is reused across re-assemblies (K4, see the
         //    dnode-array reuse above) so the `ub_rootbp` a stale label carries
-        //    stays valid.
-        let mut os_phys = ObjsetPhys::zeroed();
-        os_phys.os_meta_dnode = meta;
-        os_phys.os_type = 1; // DMU_OST_META — the MOS is a meta objset (not a dataset)
-        let os_bytes = os_phys.to_bytes();
-        // C compresses the root before reserving it too (`zio_write_compress`):
-        // reserve/reuse at the stored size.
+        //    stays valid. Composed into a heap buffer — a 4 KiB value local
+        //    (or `to_bytes` temporary) overflows the kernel stack budget.
+        let mut os_bytes = vec![0u8; OBJSET_PHYS_SIZE_V3];
+        ObjsetPhys::set_meta_dnode_at(&mut os_bytes, &meta);
+        ObjsetPhys::set_os_type_at(&mut os_bytes, 1); // DMU_OST_META — the MOS is a meta objset (not a dataset)
+                                                      // C compresses the root before reserving it too (`zio_write_compress`):
+                                                      // reserve/reuse at the stored size.
         let stored = lz4_stored_size(&os_bytes).unwrap_or(os_bytes.len()) as u64;
         let prev = self.mos_root_off.take();
         let res = match prev {
@@ -1770,7 +1771,7 @@ impl DslPool {
                     .write(zb, &bp_arr, &block, txg, &self.exec)
                     .map_err(zio_err)?;
                 self.sb
-                    .refresh_c_view_block(MOS_OBJSET_ID, obj / SLOTS_PER_BLOCK, final_bp);
+                    .refresh_c_view_block(MOS_OBJSET_ID, obj / SLOTS_PER_BLOCK, *final_bp);
             }
         } else {
             self.write_dnode_record(offset, &dn.to_bytes(), txg)?;
@@ -1986,7 +1987,7 @@ impl DslPool {
         level: u8,
         fill: u64,
         txg: Txg,
-    ) -> OxideResult<BlkPtr> {
+    ) -> OxideResult<Box<BlkPtr>> {
         // C compresses **before** allocating (`zio_write_compress`): the
         // reservation is the LZ4-stored size (or the logical size when the
         // block is incompressible → OFF), **not** the logical size — the free
@@ -1998,7 +1999,10 @@ impl DslPool {
         // `dp_map` key) — the ARC key space of its blocks (unique per
         // (dataset, slot)).
         let zb = Zbookmark::from_parts(dsobj, slot, 0, 0);
-        let mut bp = self.write_arc_block(
+        // Boxed (M3 kernel-stack budget): the caller keeps every one of the
+        // tree's block pointers live at once — by value that is 216 B each of
+        // its frame on the create / open path.
+        let mut bp = Box::new(self.write_arc_block(
             data.len() as u64,
             [(0, off + 1), (0, 0), (0, 0)],
             type_,
@@ -2007,7 +2011,7 @@ impl DslPool {
             data,
             ZioCompress::Lz4,
             txg,
-        )?;
+        )?);
         bp.fill = fill;
         // Finding #3: charge this data block (C `dsl_dataset_block_born`).
         self.charge_data_block(dsobj, &bp);
@@ -2146,7 +2150,7 @@ impl DslPool {
                     .write(zb, &bp_arr, &block, txg, &self.exec)
                     .map_err(zio_err)?;
                 self.sb
-                    .refresh_c_view_block(MOS_OBJSET_ID, dsobj / SLOTS_PER_BLOCK, final_bp);
+                    .refresh_c_view_block(MOS_OBJSET_ID, dsobj / SLOTS_PER_BLOCK, *final_bp);
             }
         } else {
             self.write_dnode_record(ds_offset, &dn.to_bytes(), txg)?;
@@ -2444,8 +2448,8 @@ impl DslPool {
         if root_bytes.len() != OBJSET_PHYS_SIZE_V3 {
             return Err(Error::Corrupt);
         }
-        let mut os_phys = ObjsetPhys::from_bytes(&root_bytes);
-        let mut meta = os_phys.os_meta_dnode;
+        let mut os_phys_bytes = root_bytes;
+        let mut meta = ObjsetPhys::meta_dnode_at(&os_phys_bytes);
         meta.dn_maxblkid = n_blocks - 1;
         meta.dn_used = used;
         if offs.nlevels == 1 {
@@ -2456,7 +2460,7 @@ impl DslPool {
         } else {
             meta.set_blkptr(0, top_bp);
         }
-        os_phys.os_meta_dnode = meta;
+        ObjsetPhys::set_meta_dnode_at(&mut os_phys_bytes, &meta);
         // The root's `fill` is the sum of its immediate children's fills (C
         // `dmu_objset_write_ready`): the level-0 leaf-fill total for a
         // level-1 meta dnode, or the (equal) top interior block's total
@@ -2474,7 +2478,7 @@ impl DslPool {
             ot::OBJSET,
             0,
             Zbookmark::from_parts(dsobj, 0, DATA_ROOT_LV, 0),
-            &os_phys.to_bytes(),
+            &os_phys_bytes,
             txg,
         )?;
         root_bp.fill = root_fill;

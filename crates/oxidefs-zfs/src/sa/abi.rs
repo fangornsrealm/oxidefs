@@ -642,23 +642,30 @@ pub const SA_ZPL_LAYOUT: [u16; 15] = [5, 6, 4, 12, 13, 7, 11, 0, 1, 2, 3, 8, 21,
 // The in-memory layout hash (C `sa_layout_info_hash`, sa.c:287-296)
 // ─────────────────────────────────────────────────────────────────────
 
-/// The reflected CRC64/ECMA-182 table (poly `0xC96C5795D7870F42`, C
+/// The reflected CRC64/ECMA-182 table (poly `0xC9_6C57_95D7_870F_42`, C
 /// `ZFS_CRC64_POLY`) — the same table the ZAP name hash builds in
-/// [`crate::zap::hash`]. Rebuilt per call (256×8 steps) to stay `no_std`-
-/// friendly without a lazy global.
-#[must_use]
-fn crc64_table() -> [u64; 256] {
+/// [`crate::zap::hash`]. Built **at compile time** (M3 blocker): a runtime
+/// build would leave a 2 KiB value-local in every inlined caller on the
+/// kernel's 16 KiB task stack.
+const fn build_crc64_table() -> [u64; 256] {
     const ZFS_CRC64_POLY: u64 = 0xC9_6C57_95D7_870F_42;
     let mut table = [0u64; 256];
-    for (i, slot) in table.iter_mut().enumerate() {
+    let mut i: usize = 0;
+    while i < 256 {
         let mut ct = i as u64;
-        for _ in 0..8 {
+        let mut j: u32 = 0;
+        while j < 8 {
             ct = (ct >> 1) ^ ((ct & 1) as u64 * ZFS_CRC64_POLY);
+            j += 1;
         }
-        *slot = ct;
+        table[i] = ct;
+        i += 1;
     }
     table
 }
+
+/// The shared 256-entry reflected CRC64/ECMA-182 table (`.rodata`).
+const CRC64_TABLE: [u64; 256] = build_crc64_table();
 
 /// The in-memory layout dedup key (C `sa_layout_info_hash`, `sa.c:287`):
 /// `crc = -1; for attr: crc ^= zfs_crc64_table[255 - (attr & 0xFF)]`.
@@ -668,7 +675,7 @@ fn crc64_table() -> [u64; 256] {
 /// so two layouts with the same attrs hash identically.
 #[must_use]
 pub fn sa_layout_info_hash(attrs: &[u16]) -> u64 {
-    let table = crc64_table();
+    let table = &CRC64_TABLE;
     let mut crc = u64::MAX;
     for &attr in attrs {
         let idx = ((u64::MAX ^ attr as u64) & 0xFF) as usize; // 255 - (attr & 0xFF)
@@ -840,7 +847,7 @@ mod tests {
         assert_eq!(h1, h2, "the hash is a set hash, order-insensitive");
         assert_ne!(h1, u64::MAX, "a non-empty set differs from the seed");
         // The C single-attr form: crc = -1 ^ table[255 - attr].
-        let table = crc64_table();
+        let table = &CRC64_TABLE;
         let attr = 7u16;
         let expected = u64::MAX ^ table[((u64::MAX ^ attr as u64) & 0xFF) as usize];
         assert_eq!(sa_layout_info_hash(&[attr]), expected);

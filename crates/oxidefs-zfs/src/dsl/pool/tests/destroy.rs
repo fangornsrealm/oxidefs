@@ -129,7 +129,7 @@ pub(super) fn clone_destroy_updates_origin_clone_bookkeeping_c_parity() {
     // `DMU_OT_DSL_CLONES` type 52), each seeded with the clone's dsobj
     // (C `zap_add_int`), + the record's D5 fields.
     let (l3x_next, l3x_clones) = {
-        let mut mos = Objset::open(pool.sb.clone(), &pool.arc, MOS_OBJSET_ID, TXG, &pool.exec)
+        let mut mos = Objset::open((*pool.sb).clone(), &pool.arc, MOS_OBJSET_ID, TXG, &pool.exec)
             .expect("the MOS objset");
         let l3x_next = mos.next_object();
         let l3x_clones = mos.next_object();
@@ -171,7 +171,7 @@ pub(super) fn clone_destroy_updates_origin_clone_bookkeeping_c_parity() {
             &pool.exec,
         )
         .expect("the dir-clones micro header");
-        pool.sb = mos.close();
+        (*pool.sb) = *mos.close();
         (l3x_next, l3x_clones)
     };
     for zobj in [l3x_next, l3x_clones] {
@@ -1250,7 +1250,7 @@ pub(super) fn c_origin_shared_empty_bpobj_decrements_and_frees_only_at_zero() {
     //     assert free space (B2's birth-gate test owns that invariant).
     let n = {
         let mut mos = Objset::open(
-            pool1.sb.clone(),
+            (*pool1.sb).clone(),
             &pool1.arc,
             MOS_OBJSET_ID,
             TXG,
@@ -1268,13 +1268,13 @@ pub(super) fn c_origin_shared_empty_bpobj_decrements_and_frees_only_at_zero() {
             &pool1.exec,
         )
         .expect("the shared empty_bpobj");
-        pool1.sb = mos.close();
+        (*pool1.sb) = *mos.close();
         n
     };
     let feat_write = {
         let io = ZapIo::new(TXG, &pool1.arc, &pool1.exec);
         let mut zap =
-            Zap::open(pool1.sb.clone(), MOS_OBJSET_ID, NAME_ZAP_OBJ, &io).expect("the pool dir");
+            Zap::open((*pool1.sb).clone(), MOS_OBJSET_ID, NAME_ZAP_OBJ, &io).expect("the pool dir");
         let fw = zap
             .lookup(b"features_for_write", &io)
             .expect("the `features_for_write` key");
@@ -1284,18 +1284,18 @@ pub(super) fn c_origin_shared_empty_bpobj_decrements_and_frees_only_at_zero() {
     {
         let io = ZapIo::new(TXG, &pool1.arc, &pool1.exec);
         let mut zap =
-            Zap::open(pool1.sb.clone(), MOS_OBJSET_ID, NAME_ZAP_OBJ, &io).expect("the pool dir");
+            Zap::open((*pool1.sb).clone(), MOS_OBJSET_ID, NAME_ZAP_OBJ, &io).expect("the pool dir");
         zap.update(b"empty_bpobj", n, &io)
             .expect("wire `empty_bpobj -> N`");
-        pool1.sb = zap.close();
+        (*pool1.sb) = *zap.close();
     }
     {
         let io = ZapIo::new(TXG, &pool1.arc, &pool1.exec);
-        let mut zap = Zap::open(pool1.sb.clone(), MOS_OBJSET_ID, feat_write, &io)
+        let mut zap = Zap::open((*pool1.sb).clone(), MOS_OBJSET_ID, feat_write, &io)
             .expect("features_for_write");
         zap.update(EMPTY_BPOBJ_GUID, 2, &io)
             .expect("seed the refcount at 2");
-        pool1.sb = zap.close();
+        (*pool1.sb) = *zap.close();
     }
     for name in ["data", "data2"] {
         let dlist = pool1
@@ -1304,10 +1304,10 @@ pub(super) fn c_origin_shared_empty_bpobj_decrements_and_frees_only_at_zero() {
             .ds
             .ds_deadlist_obj;
         let io = ZapIo::new(TXG, &pool1.arc, &pool1.exec);
-        let mut zap = Zap::open(pool1.sb.clone(), MOS_OBJSET_ID, dlist, &io).expect("the deadlist");
+        let mut zap = Zap::open((*pool1.sb).clone(), MOS_OBJSET_ID, dlist, &io).expect("the deadlist");
         zap.update(&deadlist_key(0), n, &io)
             .expect("seed the deadlist at the shared bpobj");
-        pool1.sb = zap.close();
+        (*pool1.sb) = *zap.close();
     }
     pool1.sync(TXG).expect("sync (wire the shared bpobj)");
 
@@ -1357,7 +1357,7 @@ pub(super) fn c_origin_shared_empty_bpobj_decrements_and_frees_only_at_zero() {
     {
         let io = ZapIo::new(TXG, &pool.arc, &pool.exec);
         let mut dir =
-            Zap::open(pool.sb.clone(), MOS_OBJSET_ID, NAME_ZAP_OBJ, &io).expect("the pool dir");
+            Zap::open((*pool.sb).clone(), MOS_OBJSET_ID, NAME_ZAP_OBJ, &io).expect("the pool dir");
         assert_eq!(
             dir.lookup(b"empty_bpobj", &io)
                 .expect("the `empty_bpobj` key stays (refcount > 0)"),
@@ -1368,7 +1368,7 @@ pub(super) fn c_origin_shared_empty_bpobj_decrements_and_frees_only_at_zero() {
             .expect("features_for_write");
         let _ = dir.close();
         let mut fzap =
-            Zap::open(pool.sb.clone(), MOS_OBJSET_ID, fw, &io).expect("features_for_write");
+            Zap::open((*pool.sb).clone(), MOS_OBJSET_ID, fw, &io).expect("features_for_write");
         assert_eq!(
             fzap.lookup(EMPTY_BPOBJ_GUID, &io),
             Ok(1),
@@ -1396,7 +1396,7 @@ pub(super) fn c_origin_shared_empty_bpobj_decrements_and_frees_only_at_zero() {
     {
         let io = ZapIo::new(TXG, &pool.arc, &pool.exec);
         let mut dir =
-            Zap::open(pool.sb.clone(), MOS_OBJSET_ID, NAME_ZAP_OBJ, &io).expect("the pool dir");
+            Zap::open((*pool.sb).clone(), MOS_OBJSET_ID, NAME_ZAP_OBJ, &io).expect("the pool dir");
         assert!(
             dir.lookup(b"empty_bpobj", &io).is_err(),
             "the `empty_bpobj` key is removed on refcount 0"
@@ -1406,7 +1406,7 @@ pub(super) fn c_origin_shared_empty_bpobj_decrements_and_frees_only_at_zero() {
             .expect("features_for_write");
         let _ = dir.close();
         let mut fzap =
-            Zap::open(pool.sb.clone(), MOS_OBJSET_ID, fw, &io).expect("features_for_write");
+            Zap::open((*pool.sb).clone(), MOS_OBJSET_ID, fw, &io).expect("features_for_write");
         assert_eq!(
             fzap.lookup(EMPTY_BPOBJ_GUID, &io),
             Ok(0),
@@ -1444,7 +1444,7 @@ pub(super) fn c_origin_destroy_frees_the_deadlist_bpobj() {
     // free takes the `free_object` path, not the refcount-decrement path.
     let n = {
         let mut mos = Objset::open(
-            pool1.sb.clone(),
+            (*pool1.sb).clone(),
             &pool1.arc,
             MOS_OBJSET_ID,
             TXG,
@@ -1462,15 +1462,15 @@ pub(super) fn c_origin_destroy_frees_the_deadlist_bpobj() {
             &pool1.exec,
         )
         .expect("the plain deadlist bpobj");
-        pool1.sb = mos.close();
+        (*pool1.sb) = *mos.close();
         n
     };
     {
         let io = ZapIo::new(TXG, &pool1.arc, &pool1.exec);
-        let mut zap = Zap::open(pool1.sb.clone(), MOS_OBJSET_ID, dlist, &io).expect("the deadlist");
+        let mut zap = Zap::open((*pool1.sb).clone(), MOS_OBJSET_ID, dlist, &io).expect("the deadlist");
         zap.update(&deadlist_key(0), n, &io)
             .expect("seed the deadlist at the plain bpobj");
-        pool1.sb = zap.close();
+        (*pool1.sb) = *zap.close();
     }
     pool1
         .sync(TXG)
@@ -1573,7 +1573,7 @@ pub(super) fn c_origin_destroy_frees_the_head_errlog() {
     // above).
     let (scrub, last, per_ds_scrub, per_ds_last) = {
         let mut mos = Objset::open(
-            pool1.sb.clone(),
+            (*pool1.sb).clone(),
             &pool1.arc,
             MOS_OBJSET_ID,
             TXG,
@@ -1605,29 +1605,29 @@ pub(super) fn c_origin_destroy_frees_the_head_errlog() {
             )
             .expect("the ZAP header");
         }
-        pool1.sb = mos.close();
+        (*pool1.sb) = *mos.close();
         (scrub, last, per_ds_scrub, per_ds_last)
     };
     let key = zap_map_key(dsobj); // C `zap_add_int_key`'s hex form
     {
         let io = ZapIo::new(TXG, &pool1.arc, &pool1.exec);
         let mut zap =
-            Zap::open(pool1.sb.clone(), MOS_OBJSET_ID, scrub, &io).expect("the scrub top ZAP");
+            Zap::open((*pool1.sb).clone(), MOS_OBJSET_ID, scrub, &io).expect("the scrub top ZAP");
         zap.update(&key, per_ds_scrub, &io)
             .expect("wire the scrub per-ds errlog");
-        pool1.sb = zap.close();
+        (*pool1.sb) = *zap.close();
         let mut zap =
-            Zap::open(pool1.sb.clone(), MOS_OBJSET_ID, last, &io).expect("the last top ZAP");
+            Zap::open((*pool1.sb).clone(), MOS_OBJSET_ID, last, &io).expect("the last top ZAP");
         zap.update(&key, per_ds_last, &io)
             .expect("wire the last per-ds errlog");
-        pool1.sb = zap.close();
+        (*pool1.sb) = *zap.close();
         let mut dir =
-            Zap::open(pool1.sb.clone(), MOS_OBJSET_ID, NAME_ZAP_OBJ, &io).expect("the pool dir");
+            Zap::open((*pool1.sb).clone(), MOS_OBJSET_ID, NAME_ZAP_OBJ, &io).expect("the pool dir");
         dir.update(b"errlog_scrub", scrub, &io)
             .expect("wire `errlog_scrub`");
         dir.update(b"errlog_last", last, &io)
             .expect("wire `errlog_last`");
-        pool1.sb = dir.close();
+        (*pool1.sb) = *dir.close();
     }
     pool1.sync(TXG).expect("sync (wire the head errlog)");
 
@@ -1686,7 +1686,7 @@ pub(super) fn c_origin_destroy_frees_the_head_errlog() {
     {
         let io = ZapIo::new(TXG, &pool.arc, &pool.exec);
         for top in [scrub, last] {
-            let mut zap = Zap::open(pool.sb.clone(), MOS_OBJSET_ID, top, &io).expect("the top ZAP");
+            let mut zap = Zap::open((*pool.sb).clone(), MOS_OBJSET_ID, top, &io).expect("the top ZAP");
             assert!(
                 zap.lookup(&key, &io).is_err(),
                 "the `{top}` top ZAP's entry is removed"

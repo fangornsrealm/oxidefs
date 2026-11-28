@@ -81,7 +81,7 @@ impl DslPool {
     /// `spa_feat_enabled_txg_obj == 0`.
     fn create_feature_zap(&mut self, txg: Txg, key: &[u8]) -> OxideResult<u64> {
         let new_obj = self.mos_next_object();
-        let mut mos = Objset::open(self.sb.clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
+        let mut mos = Objset::open((*self.sb).clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
         mos.create_object(
             new_obj,
             MIN_BLKSIZE,

@@ -38,7 +38,7 @@ pub(super) fn dir_add(
     let io = zap_io(c, txg);
     let mut zap = Zap::open(c.sb.clone(), c.os_id, obj, &io)?;
     zap.add(name, zoid, &io)?;
-    c.sb = zap.close();
+    c.sb = *zap.close();
     Ok(())
 }
 
@@ -80,7 +80,7 @@ pub(super) fn dir_remove(c: &mut Inner, doid: u64, name: &[u8], txg: Txg) -> Oxi
     match Zap::open(c.sb.clone(), c.os_id, c.data_obj(doid), &io) {
         Ok(mut zap) => {
             zap.remove(name, &io)?;
-            c.sb = zap.close();
+            c.sb = *zap.close();
             Ok(())
         }
         Err(Error::NotFound) => Err(Error::NotFound),

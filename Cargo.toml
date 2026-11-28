@@ -59,8 +59,12 @@ regex = "1"
 # rule #10): RustCrypto `sha2` (sha256 / sha512) and `lz4_flex` (lz4 block).
 # `default-features = false` keeps both builds `no_std` (the defaults pull
 # `std` / the lz4 `frame` module, which requires `std` + `twox-hash`).
+# `alloc` heap-allocates lz4_flex's duplicate-detection hash table
+# (`HashTable4K`: a 16 KiB value-local on the kernel task stack otherwise —
+# the M3 stack-frame fix), so the compression path stays inside the 16 KiB
+# kernel stack budget; the compression output is byte-identical.
 sha2 = { version = "0.10", default-features = false }
-lz4_flex = { version = "0.14", default-features = false, features = ["safe-encode", "safe-decode"] }
+lz4_flex = { version = "0.14", default-features = false, features = ["safe-encode", "safe-decode", "alloc"] }
 
 # Property-based testing (dev-dependency only — pulled in by `cargo test`, never
 # no_std-compatible encryption backends (Layer 1 optional task, rule #10):

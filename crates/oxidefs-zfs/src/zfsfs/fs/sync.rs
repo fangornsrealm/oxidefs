@@ -87,7 +87,7 @@ impl Zfs {
             &c.shared.arc,
             c.shared.exec.as_ref(),
         )?;
-        c.sb = os.close();
+        c.sb = *os.close();
         write_superblock(&c.sb, txg, c.shared.exec.as_ref())
     }
 }

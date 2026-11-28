@@ -320,6 +320,22 @@ impl DnodePhys {
         unsafe { core::ptr::read_unaligned(bytes.as_ptr() as *const DnodePhys) }
     }
 
+    /// `dn_type` (byte 0 of an on-disk record), read without materializing
+    /// the full 512-byte [`Self`] (M3 blocker: the C-replay slot walk must
+    /// not keep a per-slot 512-byte value-local on the kernel stack).
+    #[must_use]
+    pub const fn dn_type_at(rec: &[u8]) -> u8 {
+        rec[0]
+    }
+
+    /// `dn_extra_slots` (byte 12: after `dn_type`..`dn_flags` (8 × 1) and
+    /// `dn_datablkszsec` / `dn_bonuslen` (2 × 2)), read without
+    /// materializing the full 512-byte [`Self`] — see [`Self::dn_type_at`].
+    #[must_use]
+    pub const fn dn_extra_slots_at(rec: &[u8]) -> u8 {
+        rec[12]
+    }
+
     // -- dnode geometry (C `dn_extra_slots` / `dn_num_slots`) -------------
 
     /// The number of 512-byte slots this dnode spans (`dn_extra_slots + 1`,
@@ -542,6 +558,52 @@ impl ObjsetPhys {
         // SAFETY: `bytes` holds a valid `ObjsetPhys` byte representation; it is
         // `Copy` + POD, so the unaligned read is well-defined.
         unsafe { core::ptr::read_unaligned(bytes.as_ptr() as *const ObjsetPhys) }
+    }
+
+    // -- stack-safe record accessors (kernel 16 KiB task-stack budget) -------
+    //
+    // A value local (or a `[u8; 4096]` `to_bytes` temporary) costs a 4 KiB
+    // slot on the kernel stack, which overflowed the pool create / open /
+    // sync frames (M3). The hot paths keep the 4 KiB record in a heap buffer
+    // (`Vec<u8>`) and touch only the narrow fields through these accessors.
+
+    /// The on-disk offset of `os_type` (after `os_meta_dnode` and
+    /// `os_zil_header`).
+    pub const OS_TYPE_OFFSET: usize = DNODE_MIN_SIZE + mem::size_of::<ZilHeader>();
+
+    /// Read `os_meta_dnode` (offset 0) from a 4 KiB on-disk record without
+    /// materializing the whole struct (the 512-byte dnode is the only thing
+    /// the readers need).
+    #[must_use]
+    pub fn meta_dnode_at(bytes: &[u8]) -> DnodePhys {
+        assert!(bytes.len() >= DNODE_MIN_SIZE);
+        DnodePhys::from_bytes(&bytes[..DNODE_MIN_SIZE])
+    }
+
+    /// Write `dn` into the `os_meta_dnode` slot (offset 0) of a 4 KiB record.
+    pub fn set_meta_dnode_at(bytes: &mut [u8], dn: &DnodePhys) {
+        assert!(bytes.len() >= DNODE_MIN_SIZE);
+        let b = dn.to_bytes();
+        bytes[..DNODE_MIN_SIZE].copy_from_slice(&b);
+    }
+
+    /// Read `os_type` from a 4 KiB on-disk record.
+    #[must_use]
+    pub fn os_type_at(bytes: &[u8]) -> u64 {
+        let end = Self::OS_TYPE_OFFSET + mem::size_of::<u64>();
+        assert!(bytes.len() >= end);
+        u64::from_le_bytes(
+            bytes[Self::OS_TYPE_OFFSET..end]
+                .try_into()
+                .expect("8-byte slice"),
+        )
+    }
+
+    /// Write `v` into `os_type` in a 4 KiB record.
+    pub fn set_os_type_at(bytes: &mut [u8], v: u64) {
+        let end = Self::OS_TYPE_OFFSET + mem::size_of::<u64>();
+        assert!(bytes.len() >= end);
+        bytes[Self::OS_TYPE_OFFSET..end].copy_from_slice(&v.to_le_bytes());
     }
 }
 

@@ -124,7 +124,7 @@ impl Zfs {
             stream,
             begin,
         );
-        c.sb = os.close();
+        c.sb = *os.close();
         (res, state)
     }
 

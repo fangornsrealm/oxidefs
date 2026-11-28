@@ -68,7 +68,7 @@ impl Zfs {
             let new_obj = clone_object(&mut os, origin_obj, txg, c)?;
             map.push((origin_obj, new_obj));
         }
-        self.inner.sb = os.close();
+        self.inner.sb = *os.close();
         Ok(map)
     }
 
@@ -98,7 +98,7 @@ impl Zfs {
             let new_obj = clone_object(&mut os, snap_obj, txg, c)?;
             map.push((zoid, new_obj));
         }
-        self.inner.sb = os.close();
+        self.inner.sb = *os.close();
         Ok(map)
     }
 
@@ -137,7 +137,7 @@ impl Zfs {
         let mut os = open_os(c, txg)?;
         let freed =
             os.free_object_gated(obj, txg, snap_txg, &c.shared.arc, c.shared.exec.as_ref())?;
-        self.inner.sb = os.close();
+        self.inner.sb = *os.close();
         Ok(freed)
     }
 
@@ -159,7 +159,7 @@ impl Zfs {
         let c = &self.inner;
         let mut os = open_os(c, txg)?;
         let claimed = os.claim_object(obj, txg, gate, &c.shared.arc, c.shared.exec.as_ref())?;
-        self.inner.sb = os.close();
+        self.inner.sb = *os.close();
         Ok(claimed)
     }
 

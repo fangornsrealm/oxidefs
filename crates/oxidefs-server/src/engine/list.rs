@@ -99,7 +99,7 @@ pub fn dataset_rows(pool: &Pool) -> Vec<DatasetRow> {
         .datasets()
         .values()
         .filter(|ds| !hidden_dataset_name(&ds.name))
-        .map(|ds| (ds.name.as_str(), ds))
+        .map(|ds| (ds.name.as_str(), &**ds))
         .collect();
     let root = by_name
         .keys()

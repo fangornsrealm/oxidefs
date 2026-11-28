@@ -271,7 +271,7 @@ pub(super) fn vfs_c_set_projid_upgrades_the_legacy_znode_to_sa() {
     pool.adopt_dataset_objset_sb(dsobj, sb);
     {
         let mut os =
-            Objset::open(pool.sb.clone(), &pool.arc, dsobj, TXG, &pool.exec).expect("objset");
+            Objset::open((*pool.sb).clone(), &pool.arc, dsobj, TXG, &pool.exec).expect("objset");
         let bonus = os.bonus(f, &pool.arc, TXG, &pool.exec).expect("bonus");
         assert_eq!(bonus.len(), 280, "8-byte SA header + 264 legacy + 8 projid");
         assert_eq!(sa_hdrsize(&bonus), 8, "the SA header is present");
@@ -379,7 +379,7 @@ pub(super) fn vfs_c_mutations_are_durable_across_remount() {
     // The upgraded znode's durable shape (the pinned end state).
     {
         let mut os =
-            Objset::open(pool.sb.clone(), &pool.arc, dsobj, TXG, &pool.exec).expect("objset");
+            Objset::open((*pool.sb).clone(), &pool.arc, dsobj, TXG, &pool.exec).expect("objset");
         let bonus = os.bonus(f, &pool.arc, TXG, &pool.exec).expect("bonus");
         assert_eq!(bonus.len(), 280, "280-byte SA bonus after the remount");
         assert_eq!(

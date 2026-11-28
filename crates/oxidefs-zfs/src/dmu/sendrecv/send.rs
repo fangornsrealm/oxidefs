@@ -719,7 +719,15 @@ pub fn send_full<Io: FdIo>(
     let ids = os.object_ids();
     let max_id = ids.iter().max().copied().unwrap_or(0);
     let maxobj = DNODES_PER_BLOCK * (max_id / DNODES_PER_BLOCK + 1);
-    let allocated: BTreeSet<u64> = ids.into_iter().collect();
+    // Insert-per-element (not `.collect()`): the std `FromIterator` fast
+    // path stable-sorts a drained `Vec` (a 4 KiB `driftsort_main` stack frame
+    // past 20 elements) — the kernel's 16 KiB task stack cannot absorb that
+    // (M3 blocker). `object_ids` already yields ids in key order, so the
+    // inserts arrive sorted.
+    let mut allocated: BTreeSet<u64> = BTreeSet::new();
+    for id in ids {
+        allocated.insert(id);
+    }
 
     let mut cookie = Cookie {
         out,
@@ -1378,7 +1386,7 @@ mod tests {
         let final_bp = a
             .write(dn.bookmark(0, DMU_SPILL_BLKID), &bp, &spill_data, TXG, &dev)
             .expect("arc.write spill");
-        dn.set_spill(final_bp);
+        dn.set_spill(*final_bp);
 
         let begin = SendBegin::default();
         let (io, _) = send_and_capture(os, &a, &dev, &begin);
@@ -1619,7 +1627,7 @@ mod tests {
         let final_bp = a
             .write(dn.bookmark(0, DMU_SPILL_BLKID), &bp, &spill_data, TXG, &dev)
             .expect("arc.write spill");
-        dn.set_spill(final_bp);
+        dn.set_spill(*final_bp);
 
         // Resume after both data blocks.
         let begin = SendBegin {

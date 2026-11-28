@@ -4,6 +4,7 @@
 use super::*;
 
 use crate::crypt::{DatasetKey, ZioCrypt, WRAPPING_KEY_LEN};
+use alloc::boxed::Box;
 
 impl DslPool {
     /// Create a dataset under the pool root (C `zfs_dataset_create` →
@@ -62,7 +63,7 @@ impl DslPool {
 
         // Durability: the dataset object (MOS), then the name-map entry.
         {
-            let mut mos = Objset::open(self.sb.clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
+            let mut mos = Objset::open((*self.sb).clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
             mos.write(dsobj, 0, ds.header_bytes(), txg, &self.arc, &self.exec)?;
             self.sb = mos.close();
         }
@@ -183,7 +184,7 @@ impl DslPool {
         // parent, crash-consistent: the ZAPs + deadlist + seed bpobj +
         // dataset before the child-map wiring below references the dir).
         let (dir, dsobj, childmap, props, snapmap, deadlist, dl_bpobj) = {
-            let mut mos = Objset::open(self.sb.clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
+            let mut mos = Objset::open((*self.sb).clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
             let dir = mos.next_object();
             let dsobj = mos.next_object();
             let childmap = mos.next_object();
@@ -342,7 +343,7 @@ impl DslPool {
 
         // The in-memory map (C `dp_map`), mirroring the on-disk records.
         let mut ds = DslDataset::new(dsobj, full_name.to_string(), self.creation_clock, txg, guid);
-        ds.ds = DslDatasetPhys {
+        ds.ds = Box::new(DslDatasetPhys {
             ds_dir_obj: dir,
             ds_prev_snap_obj: origin_snap,
             ds_prev_snap_txg: origin_creation_txg,
@@ -354,8 +355,8 @@ impl DslPool {
             ds_guid: guid,
             ds_flags: DS_FLAG_UNIQUE_ACCURATE,
             ..DslDatasetPhys::zeroed()
-        };
-        ds.dd = DslDirPhys {
+        });
+        ds.dd = Box::new(DslDirPhys {
             dd_head_dataset_obj: dsobj,
             dd_parent_obj: parent_dir,
             dd_child_dir_zapobj: childmap,
@@ -363,7 +364,7 @@ impl DslPool {
             dd_flags: DD_FLAG_USED_BREAKDOWN,
             dd_origin_obj: origin_snap, // D5 (O10): a clone of the origin snap
             ..DslDirPhys::zeroed()
-        };
+        });
         self.datasets.insert(dsobj, ds);
         // The dataset graph changed: the C-visible MOS must be re-packed
         // (dnode array + the child's `ds_bp` wiring) at the next sync (K4).
@@ -463,7 +464,7 @@ impl DslPool {
         // (2) the dataset's block 0, (3) the name-map entry last (C
         // `dsl_dataset_create_sync`'s order — the name is the
         // commit point).
-        let mut mos = Objset::open(self.sb.clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
+        let mut mos = Objset::open((*self.sb).clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
         mos.create_object(
             volobj,
             volblocksize,
@@ -562,7 +563,7 @@ impl DslPool {
         // data object** (= `dsobj + 1`), child map, props, snap-name map,
         // deadlist, seed bpobj (child before parent, crash-consistent).
         let (dir, dsobj, volobj, childmap, props, snapmap, deadlist, dl_bpobj) = {
-            let mut mos = Objset::open(self.sb.clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
+            let mut mos = Objset::open((*self.sb).clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
             let dir = mos.next_object();
             let dsobj = mos.next_object();
             let volobj = mos.next_object();
@@ -722,7 +723,7 @@ impl DslPool {
         // The `vol_obj` link is the C two-object layout: the volume data
         // object immediately after the dataset object.
         let mut ds = DslDataset::new(dsobj, full_name.to_string(), self.creation_clock, txg, guid);
-        ds.ds = DslDatasetPhys {
+        ds.ds = Box::new(DslDatasetPhys {
             ds_dir_obj: dir,
             ds_prev_snap_obj: origin_snap,
             ds_prev_snap_txg: origin_creation_txg,
@@ -734,8 +735,8 @@ impl DslPool {
             ds_guid: guid,
             ds_flags: DS_FLAG_UNIQUE_ACCURATE,
             ..DslDatasetPhys::zeroed()
-        };
-        ds.dd = DslDirPhys {
+        });
+        ds.dd = Box::new(DslDirPhys {
             dd_head_dataset_obj: dsobj,
             dd_parent_obj: parent_dir,
             dd_child_dir_zapobj: childmap,
@@ -743,7 +744,7 @@ impl DslPool {
             dd_flags: DD_FLAG_USED_BREAKDOWN,
             dd_origin_obj: origin_snap, // D5 (O10): a clone of the origin snap
             ..DslDirPhys::zeroed()
-        };
+        });
         // The volume's props (C `zvol_create` sets `volsize` /
         // `volblocksize` / `mountpoint=none`): the props records are also
         // the re-open's volume marker — `walk_new_dir` restores `vol_obj`

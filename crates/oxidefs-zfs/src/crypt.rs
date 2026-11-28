@@ -50,13 +50,16 @@
 
 use core::fmt;
 
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use aes::cipher::{consts::U16, Block, BlockEncrypt};
-use aes_gcm::aead::{Aead, KeyInit, Nonce, Payload};
-use aes_gcm::{Aes128Gcm, Aes256Gcm, AesGcm};
+use aes::cipher::{
+    consts::{U1, U16},
+    inout::InOut,
+    Block, BlockBackend, BlockClosure, BlockEncrypt, BlockSizeUser, KeyInit, ParBlocksSizeUser,
+};
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use sha2::Sha512;
@@ -65,8 +68,6 @@ use sha2::Sha512;
 /// (24-byte key), `U12` nonce, `U16` tag: interface-identical to the
 /// `Aes128Gcm` / `Aes256Gcm` aliases (which are just
 /// `AesGcm<Aes128/Aes256, U12>`). `no_std`-safe.
-pub type Aes192Gcm = AesGcm<aes::Aes192, aes::cipher::consts::U12>;
-
 // ─────────────────────────────────────────────────────────────────────
 // Constants (`include/sys/zio_crypt.h`, `include/sys/fs/zfs.h`)
 // ─────────────────────────────────────────────────────────────────────
@@ -370,8 +371,400 @@ impl From<CryptoError> for oxidefs_core::Error {
 }
 
 // ─────────────────────────────────────────────────────────────────────
-// AES-GCM (implemented, rule #10)
+// AES-256 core (hand-rolled — M3 kernel-stack budget)
+//
+// The `aes` crate's soft backend keeps its fixsliced key schedule **by
+// value** (`FixsliceKeys256` = 960 B) and materialises it on the stack of
+// the constructor — the single largest frame on the r15/r16 worst path
+// (`aes_ccm_encrypt_256` → `aes256_key_schedule` → `sub_bytes`, ≈ 3.2 KB).
+// This replaces only the AES-256 core: the 240 B of round keys live on the
+// **heap** (60 × u32 behind a `Box<[u32]>`), so `Aes256Fast` itself is a
+// 16 B fat pointer and `new` / `enc_block` have small frames. The S-box is
+// a `const` (256 B in rodata, computed at compile time — zero runtime
+// stack). Byte-identical to `aes::Aes256` (FIPS-197 — pinned by the
+// `aes256fast_fips197_vector` test plus the NIST GCM/CCM and C-oracle
+// vectors below). It implements `cipher::BlockEncrypt`, so the generic
+// GCM/CCM cores accept it unchanged and only the four `_256` arms switch.
+// The AES-128/192 arms keep the `aes` crate (their schedules are smaller
+// and they are not on the measured worst path).
 // ─────────────────────────────────────────────────────────────────────
+
+/// GF(2^8) multiply mod the AES polynomial `0x11B` (8-step shift-XOR with
+/// conditional reduction) — `const`, so the S-box can be computed at compile
+/// time (zero runtime stack).
+const fn gf8_mul(a: u8, b: u8) -> u8 {
+    let mut p = 0u8;
+    let mut x = a;
+    let mut y = b;
+    let mut i = 0;
+    while i < 8 {
+        if y & 1 == 1 {
+            p ^= x;
+        }
+        let hi = x & 0x80;
+        x <<= 1;
+        if hi != 0 {
+            x ^= 0x1b;
+        }
+        y >>= 1;
+        i += 1;
+    }
+    p
+}
+
+/// Multiplicative inverse in GF(2^8) — `b^(254)` by const
+/// square-and-multiply (FIPS-197 §5.3.1).
+const fn gf_inv(b: u8) -> u8 {
+    if b == 0 {
+        return 0;
+    }
+    let mut result = 1u8;
+    let mut base = b;
+    let mut e = 254u32;
+    while e > 0 {
+        if e & 1 == 1 {
+            result = gf8_mul(result, base);
+        }
+        base = gf8_mul(base, base);
+        e >>= 1;
+    }
+    result
+}
+
+/// One AES S-box entry: `S[b] = affine(inverse(b))` with the FIPS-197
+/// §5.3.1 affine map (`i ^ rotl1 ^ rotl2 ^ rotl3 ^ rotl4 ^ 0x63`).
+const fn sbox_byte(b: u8) -> u8 {
+    let i = gf_inv(b);
+    i ^ i.rotate_left(1) ^ i.rotate_left(2) ^ i.rotate_left(3) ^ i.rotate_left(4) ^ 0x63
+}
+
+/// The AES S-box (FIPS-197 §5.3.1) — 256 B of rodata, computed at compile
+/// time (`SBOX[0] = 0x63`, `SBOX[1] = 0x7c`; pinned by
+/// `aes256fast_sbox_pin`).
+const SBOX: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut i = 0;
+    while i < 256 {
+        t[i] = sbox_byte(i as u8);
+        i += 1;
+    }
+    t
+};
+
+/// Multiply by 2 in GF(2^8) (`xtime`, FIPS-197 §5.1.1).
+#[must_use]
+fn xtime(x: u8) -> u8 {
+    let mut y = x << 1;
+    if x & 0x80 != 0 {
+        y ^= 0x1b;
+    }
+    y
+}
+
+/// Apply the S-box to each byte of a word (FIPS-197 `SubWord`).
+#[must_use]
+fn sbox_word(x: u32) -> u32 {
+    u32::from_be_bytes([
+        SBOX[((x >> 24) & 0xFF) as usize],
+        SBOX[((x >> 16) & 0xFF) as usize],
+        SBOX[((x >> 8) & 0xFF) as usize],
+        SBOX[(x & 0xFF) as usize],
+    ])
+}
+
+/// The AES-256 round keys: 15 rounds × 4 words, big-endian u32 (`w[0..4]`
+/// is the initial round key). 240 B on the **heap** — the defining
+/// property of this type.
+struct Aes256Fast {
+    w: Box<[u32]>,
+}
+
+impl Aes256Fast {
+    /// Expand the 32-byte key into the round-key schedule (FIPS-197 §5.2,
+    /// `Nk = 8`, `Nb = 4`, `Nr = 14`). A key of any other length returns
+    /// `Err(())`. The schedule is built directly on the heap — there is no
+    /// `[u32; 60]` stack temporary (that would re-create the very stack
+    /// cost this type exists to remove).
+    fn new(key: &[u8]) -> Result<Self, ()> {
+        if key.len() != 32 {
+            return Err(());
+        }
+        let mut v: Vec<u32> = Vec::with_capacity(60);
+        v.resize(60, 0);
+        let mut w = v.into_boxed_slice();
+        for i in 0..8 {
+            w[i] = u32::from_be_bytes([key[4 * i], key[4 * i + 1], key[4 * i + 2], key[4 * i + 3]]);
+        }
+        const RCON: [u32; 8] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80];
+        for i in 8..60 {
+            let mut t = w[i - 1];
+            match i % 8 {
+                // `i mod Nk == 0`: RotWord + SubWord + Rcon.
+                0 => t = sbox_word(t.rotate_left(8)) ^ (RCON[i / 8 - 1] << 24),
+                // `Nk > 6` and `i mod Nk == 4`: SubWord only.
+                4 => t = sbox_word(t),
+                _ => {}
+            }
+            w[i] = w[i - 8] ^ t;
+        }
+        Ok(Self { w })
+    }
+
+    /// The AES-256 forward cipher (FIPS-197: 14 rounds). `s` is the
+    /// 16-byte state in the AES byte order (byte `i` = state row `i / 4`,
+    /// column `i % 4`). Locals are single-byte temporaries only — a tiny
+    /// frame even when the round helpers inline.
+    fn enc_block(&self, s: &mut [u8; 16]) {
+        let w: &[u32] = &self.w;
+        add_round_key(s, w, 0);
+        for r in 1..14 {
+            sub_bytes(s);
+            shift_rows(s);
+            mix_columns(s);
+            add_round_key(s, w, 4 * r);
+        }
+        sub_bytes(s);
+        shift_rows(s);
+        add_round_key(s, w, 56);
+    }
+}
+
+/// XOR the state with round key `w[base..base + 4)` (big-endian words).
+fn add_round_key(s: &mut [u8; 16], w: &[u32], base: usize) {
+    for i in 0..16 {
+        s[i] ^= (w[base + i / 4] >> (24 - 8 * (i % 4))) as u8;
+    }
+}
+
+/// S-box every state byte (in place).
+fn sub_bytes(s: &mut [u8; 16]) {
+    for b in s.iter_mut() {
+        *b = SBOX[*b as usize];
+    }
+}
+
+/// Cyclic left-rotate state rows 1–3 by 1/2/3 (row `r`, col `c` = byte
+/// `r + 4c`).
+fn shift_rows(s: &mut [u8; 16]) {
+    // Row 1 (bytes 1, 5, 9, 13) rotl 1.
+    let (a, b, c, d) = (s[1], s[5], s[9], s[13]);
+    s[1] = b;
+    s[5] = c;
+    s[9] = d;
+    s[13] = a;
+    // Row 2 (bytes 2, 6, 10, 14) rotl 2.
+    let (a, b, c, d) = (s[2], s[6], s[10], s[14]);
+    s[2] = c;
+    s[6] = d;
+    s[10] = a;
+    s[14] = b;
+    // Row 3 (bytes 3, 7, 11, 15) rotl 3.
+    let (a, b, c, d) = (s[3], s[7], s[11], s[15]);
+    s[3] = d;
+    s[7] = a;
+    s[11] = b;
+    s[15] = c;
+}
+
+/// Mix each state column over GF(2^8) (FIPS-197 §5.1.1, `2·x = xtime(x)`,
+/// `3·x = xtime(x) ^ x`).
+fn mix_columns(s: &mut [u8; 16]) {
+    for c in 0..4 {
+        let i = 4 * c;
+        let (a0, a1, a2, a3) = (s[i], s[i + 1], s[i + 2], s[i + 3]);
+        let (x0, x1, x2, x3) = (xtime(a0), xtime(a1), xtime(a2), xtime(a3));
+        s[i] = x0 ^ (x1 ^ a1) ^ a2 ^ a3;
+        s[i + 1] = a0 ^ x1 ^ (x2 ^ a2) ^ a3;
+        s[i + 2] = a0 ^ a1 ^ x2 ^ (x3 ^ a3);
+        s[i + 3] = (x0 ^ a0) ^ a1 ^ a2 ^ x3;
+    }
+}
+
+/// `cipher`-crate plumbing for [`Aes256Fast`]: a thin backend the generic
+/// GCM/CCM cores reach through `BlockEncrypt::encrypt_block`.
+struct Aes256FastBackend<'a>(&'a Aes256Fast);
+
+impl BlockSizeUser for Aes256Fast {
+    type BlockSize = U16;
+}
+
+impl BlockSizeUser for Aes256FastBackend<'_> {
+    type BlockSize = U16;
+}
+
+impl ParBlocksSizeUser for Aes256FastBackend<'_> {
+    type ParBlocksSize = U1;
+}
+
+impl BlockBackend for Aes256FastBackend<'_> {
+    fn proc_block(&mut self, mut block: InOut<'_, '_, Block<Self>>) {
+        let mut b: [u8; 16] = (*block.get_in()).into();
+        self.0.enc_block(&mut b);
+        *block.get_out() = b.into();
+    }
+}
+
+impl BlockEncrypt for Aes256Fast {
+    fn encrypt_with_backend(&self, f: impl BlockClosure<BlockSize = U16>) {
+        let mut backend = Aes256FastBackend(self);
+        f.call(&mut backend);
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// AES-GCM (implemented, rule #10)
+//
+// Hand-rolled over the `aes` crate's **reference** block cipher
+// (`BlockEncrypt::encrypt_block(&self, …)`), mirroring the in-crate CCM core
+// below. This is an M3 kernel-stack-budget change: the `aes-gcm` crate's
+// `Aead::encrypt`/`decrypt` take the ~992 B `Aes*Gcm` cipher **by value**
+// (consuming `self`), so every call materialises a stack copy of the cipher
+// (verified: two ~992 B `memcpy`s in the r11 disassembly — the irreducible
+// floor for the `aes-gcm` API). Passing the AES core by **reference** here
+// removes that copy: the only per-variant stack cost left is the fixsliced
+// key schedule itself (`FixsliceKeys256` = 960 B), which is irreducible
+// without a hand-rolled AES core. GCM is byte-identical to the `aes-gcm`
+// crate (NIST SP 800-38D) — pinned by the NIST CAVS + SP 800-38D vectors and
+// the `tests/oracle/aes_gcm_golden.c` C-oracle goldens, all 16-byte MAC.
+// ─────────────────────────────────────────────────────────────────────
+
+/// One AES block encryption (the `E` of the SP 800-38D GCM structure) —
+/// the GCM analog of the CCM [`ccm_enc_block`]. GCM uses only the **encrypt**
+/// direction: the hash key `H = E_K(0^16)`, the `J0` counter, and the CTR
+/// keystream. `cipher` is taken by reference (never copied) — the whole point
+/// of the hand-rolled core.
+fn gcm_enc_block<B: BlockEncrypt<BlockSize = U16>>(cipher: &B, blk: &[u8; 16]) -> [u8; 16] {
+    let mut b = Block::<B>::from(*blk);
+    cipher.encrypt_block(&mut b);
+    b.into()
+}
+
+/// GHASH GF(2^128) block multiply, NIST SP 800-38D §5.1: bit 0 is the MSB
+/// of the first (most significant) byte and the reduction constant is
+/// `R = 0xE1` (so a carry-out of the low bit XORs `0xE1` into the top byte).
+/// Bit-by-bit over 16 bytes (fast enough for ZFS block sizes; `no_std`/alloc
+/// clean, no `u128` reliance).
+fn gf_mul(x: &[u8; 16], y: &[u8; 16]) -> [u8; 16] {
+    let mut z = [0u8; 16];
+    let mut v = *y;
+    for i in 0..128usize {
+        if (x[i / 8] >> (7 - (i % 8))) & 1 != 0 {
+            for k in 0..16 {
+                z[k] ^= v[k];
+            }
+        }
+        let carry = v[15] & 1;
+        for k in (1..16).rev() {
+            v[k] = (v[k] >> 1) | ((v[k - 1] & 1) << 7);
+        }
+        v[0] >>= 1;
+        if carry != 0 {
+            v[0] ^= 0xe1;
+        }
+    }
+    z
+}
+
+/// `Y = GHASH_H(blocks)`: folds each 16-byte block with `Y = (Y ^ block) * H`.
+/// `blocks` is the concatenation `[pad(AAD) ‖ pad(CT) ‖ len(AAD)‖len(CT)]`,
+/// always a multiple of 16 bytes.
+fn ghash(h: &[u8; 16], blocks: &[u8]) -> [u8; 16] {
+    let mut y = [0u8; 16];
+    for chunk in blocks.chunks(16) {
+        let mut blk = [0u8; 16];
+        blk[..chunk.len()].copy_from_slice(chunk);
+        for (a, b) in y.iter_mut().zip(&blk) {
+            *a ^= *b;
+        }
+        y = gf_mul(&y, h);
+    }
+    y
+}
+
+/// The GCM CTR keystream XOR: `out = data ^ (E_K(J0+1) ‖ E_K(J0+2) ‖ …)`,
+/// where the 32-bit counter in the last 4 bytes starts at **2** (`J0 = IV ‖
+/// 0x00000001`, so the first data block is `J0 + 1` = counter 2). Used for both
+/// encrypt (data = PT) and decrypt (data = CT) — the keystream is key/IV-bound
+/// only, so the same blocks mask in both directions.
+#[must_use]
+fn gcm_ctr_xor<B: BlockEncrypt<BlockSize = U16>>(cipher: &B, iv: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut ctr = [0u8; 16];
+    ctr[..12].copy_from_slice(iv);
+    let mut count: u32 = 2;
+    let mut out = Vec::with_capacity(data.len());
+    for chunk in data.chunks(16) {
+        ctr[12..16].copy_from_slice(&count.to_be_bytes());
+        let ks = gcm_enc_block(cipher, &ctr);
+        for (d, k) in chunk.iter().zip(&ks) {
+            out.push(*d ^ *k);
+        }
+        count = count.wrapping_add(1);
+    }
+    out
+}
+
+/// The AES-GCM core (NIST SP 800-38D), over the `aes` crate's reference block
+/// cipher — the GCM counterpart of the CCM [`ccm_core`]. Produces the 16-byte
+/// authentication tag and the masked data (ciphertext on encrypt, plaintext on
+/// decrypt).
+///
+/// `iv` must be [`ZIO_DATA_IV_LEN`] (12) bytes (the 96-bit GCM IV, the only
+/// length OpenZFS uses); `aad` the `blkptr_auth_buf_t` (32 bytes); `data` the
+/// plaintext (encrypt) or ciphertext (decrypt). Only the **encrypt** block
+/// function is used (GCM never inverts the block cipher). The tag is
+/// `E_K(J0) ^ GHASH_H(pad(AAD) ‖ pad(CT) ‖ len)`.
+#[must_use]
+fn gcm_core<B: BlockEncrypt<BlockSize = U16>>(
+    cipher: &B,
+    iv: &[u8],
+    aad: &[u8],
+    data: &[u8],
+    encrypt: bool,
+) -> ([u8; 16], Vec<u8>) {
+    // H = E_K(0^16); J0 = IV ‖ 0x00000001 (96-bit IV case).
+    let zero = [0u8; 16];
+    let h = gcm_enc_block(cipher, &zero);
+    let mut j0 = [0u8; 16];
+    j0[..12].copy_from_slice(iv);
+    j0[15] = 1;
+    let s1 = gcm_enc_block(cipher, &j0);
+
+    // CTR keystream XOR — the masked data.
+    let masked = gcm_ctr_xor(cipher, iv, data);
+    // GCM authenticates the **ciphertext**: on encrypt that is `masked`, on
+    // decrypt it is the input `data`.
+    let ct: &[u8] = if encrypt { masked.as_slice() } else { data };
+
+    // GHASH input: pad(AAD) ‖ pad(CT) ‖ (len(AAD)·8 as 8 BE) ‖ (len(CT)·8 as 8 BE).
+    let mut gdata = Vec::with_capacity(aad.len() + ct.len() + 16);
+    gdata.extend_from_slice(aad);
+    gdata.resize(gdata.len() + (16 - aad.len() % 16) % 16, 0);
+    gdata.extend_from_slice(ct);
+    gdata.resize(gdata.len() + (16 - ct.len() % 16) % 16, 0);
+    gdata.extend_from_slice(&((aad.len() as u64) * 8).to_be_bytes());
+    gdata.extend_from_slice(&((ct.len() as u64) * 8).to_be_bytes());
+    let y = ghash(&h, &gdata);
+
+    // tag = E_K(J0) ^ GHASH (byte-wise XOR of the two 16-byte blocks).
+    let mut tag = [0u8; 16];
+    for i in 0..16 {
+        tag[i] = s1[i] ^ y[i];
+    }
+    (tag, masked)
+}
+
+/// `#[inline(never)]` per-variant GCM cores (M3 kernel-stack budget): the
+/// `aes` soft backend's fixsliced key schedule is large by value
+/// (`FixsliceKeys256` = 960 B), and inlining all three cipher variants into
+/// one function would make its frame the ~4 KiB union of their stack needs.
+/// Keeping each variant in its own function bounds any single frame to one
+/// variant's cost; the kernel pays only the executed variant. The cipher is
+/// passed **by reference** to [`gcm_core`] (never copied) — the stack cost is
+/// the one fixsliced schedule plus small GCM temporaries.
+///
+/// Encrypt `plaintext` with the variant's AES core in GCM mode and return the
+/// on-disk `ciphertext || mac` (16-byte postfix tag). A mis-sized key returns
+/// [`CryptoError::BadKey`].
 
 /// Encrypt `plaintext` with AES-GCM (an OpenZFS `ZIO_CRYPT_AES_*_GCM`
 /// option), returning the on-disk cipher `ciphertext || mac` — the exact
@@ -395,49 +788,77 @@ pub fn aes_gcm_encrypt(
         return Err(CryptoError::BadIv);
     }
     match crypt {
-        ZioCrypt::Aes128Gcm => {
-            let cipher = Aes128Gcm::new_from_slice(key).map_err(|_| CryptoError::BadKey)?;
-            let nonce = Nonce::<Aes128Gcm>::from_slice(iv);
-            cipher
-                .encrypt(
-                    nonce,
-                    Payload {
-                        msg: plaintext,
-                        aad,
-                    },
-                )
-                .map_err(|_| CryptoError::Crypto)
-        }
-        ZioCrypt::Aes256Gcm => {
-            let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| CryptoError::BadKey)?;
-            let nonce = Nonce::<Aes256Gcm>::from_slice(iv);
-            cipher
-                .encrypt(
-                    nonce,
-                    Payload {
-                        msg: plaintext,
-                        aad,
-                    },
-                )
-                .map_err(|_| CryptoError::Crypto)
-        }
-        ZioCrypt::Aes192Gcm => {
-            let cipher = Aes192Gcm::new_from_slice(key).map_err(|_| CryptoError::BadKey)?;
-            let nonce = Nonce::<Aes192Gcm>::from_slice(iv);
-            cipher
-                .encrypt(
-                    nonce,
-                    Payload {
-                        msg: plaintext,
-                        aad,
-                    },
-                )
-                .map_err(|_| CryptoError::Crypto)
-        }
+        ZioCrypt::Aes128Gcm => aes_gcm_encrypt_128(key, iv, aad, plaintext),
+        ZioCrypt::Aes256Gcm => aes_gcm_encrypt_256(key, iv, aad, plaintext),
+        ZioCrypt::Aes192Gcm => aes_gcm_encrypt_192(key, iv, aad, plaintext),
         // CCM variants + non-cipher options: wrong entry point — AES-CCM is
         // implemented (see [`aes_ccm_encrypt`]); it is not a GCM cipher.
         _ => Err(CryptoError::UnsupportedCipher),
     }
+}
+
+/// `#[inline(never)]` per-variant GCM-encrypt helpers (M3 kernel-stack
+/// budget): the `aes` soft backend's fixsliced key schedules are large by
+/// value (`FixsliceKeys256` = 960 B), and inlining all three cipher variants
+/// into one function makes its stack frame the ~4 KiB union of their stack
+/// needs. Keeping each variant in its own function bounds any single frame
+/// to one variant's cost; the kernel pays only the executed variant.
+#[inline(never)]
+fn aes_gcm_encrypt_128(
+    key: &[u8],
+    iv: &[u8],
+    aad: &[u8],
+    plaintext: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    let cipher = match aes::Aes128::new_from_slice(key) {
+        Ok(c) => c,
+        Err(_) => return Err(CryptoError::BadKey),
+    };
+    let (tag, ct) = gcm_core(&cipher, iv, aad, plaintext, true);
+    let mut out = Vec::with_capacity(ct.len() + 16);
+    out.extend_from_slice(&ct);
+    out.extend_from_slice(&tag);
+    Ok(out)
+}
+
+/// Per-variant GCM-encrypt helper — see [`aes_gcm_encrypt_128`] for why
+/// these are `#[inline(never)]` (M3 kernel-stack budget).
+#[inline(never)]
+fn aes_gcm_encrypt_192(
+    key: &[u8],
+    iv: &[u8],
+    aad: &[u8],
+    plaintext: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    let cipher = match aes::Aes192::new_from_slice(key) {
+        Ok(c) => c,
+        Err(_) => return Err(CryptoError::BadKey),
+    };
+    let (tag, ct) = gcm_core(&cipher, iv, aad, plaintext, true);
+    let mut out = Vec::with_capacity(ct.len() + 16);
+    out.extend_from_slice(&ct);
+    out.extend_from_slice(&tag);
+    Ok(out)
+}
+
+/// Per-variant GCM-encrypt helper — see [`aes_gcm_encrypt_128`] for why
+/// these are `#[inline(never)]` (M3 kernel-stack budget).
+#[inline(never)]
+fn aes_gcm_encrypt_256(
+    key: &[u8],
+    iv: &[u8],
+    aad: &[u8],
+    plaintext: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    let cipher = match Aes256Fast::new(key) {
+        Ok(c) => c,
+        Err(_) => return Err(CryptoError::BadKey),
+    };
+    let (tag, ct) = gcm_core(&cipher, iv, aad, plaintext, true);
+    let mut out = Vec::with_capacity(ct.len() + 16);
+    out.extend_from_slice(&ct);
+    out.extend_from_slice(&tag);
+    Ok(out)
 }
 
 /// Decrypt an on-disk cipher `ciphertext || mac` (an OpenZFS
@@ -458,48 +879,88 @@ pub fn aes_gcm_decrypt(
         return Err(CryptoError::BadIv);
     }
     match crypt {
-        ZioCrypt::Aes128Gcm => {
-            let cipher = Aes128Gcm::new_from_slice(key).map_err(|_| CryptoError::BadKey)?;
-            let nonce = Nonce::<Aes128Gcm>::from_slice(iv);
-            cipher
-                .decrypt(
-                    nonce,
-                    Payload {
-                        msg: ciphertext,
-                        aad,
-                    },
-                )
-                .map_err(|_| CryptoError::InvalidTag)
-        }
-        ZioCrypt::Aes256Gcm => {
-            let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| CryptoError::BadKey)?;
-            let nonce = Nonce::<Aes256Gcm>::from_slice(iv);
-            cipher
-                .decrypt(
-                    nonce,
-                    Payload {
-                        msg: ciphertext,
-                        aad,
-                    },
-                )
-                .map_err(|_| CryptoError::InvalidTag)
-        }
-        ZioCrypt::Aes192Gcm => {
-            let cipher = Aes192Gcm::new_from_slice(key).map_err(|_| CryptoError::BadKey)?;
-            let nonce = Nonce::<Aes192Gcm>::from_slice(iv);
-            cipher
-                .decrypt(
-                    nonce,
-                    Payload {
-                        msg: ciphertext,
-                        aad,
-                    },
-                )
-                .map_err(|_| CryptoError::InvalidTag)
-        }
+        ZioCrypt::Aes128Gcm => aes_gcm_decrypt_128(key, iv, aad, ciphertext),
+        ZioCrypt::Aes256Gcm => aes_gcm_decrypt_256(key, iv, aad, ciphertext),
+        ZioCrypt::Aes192Gcm => aes_gcm_decrypt_192(key, iv, aad, ciphertext),
         // All CCM variants: handled by [`aes_ccm_encrypt`] / [`aes_ccm_decrypt`].
         _ => Err(CryptoError::UnsupportedCipher),
     }
+}
+
+/// `#[inline(never)]` per-variant GCM-decrypt helpers (M3 kernel-stack
+/// budget): the `aes` soft backend's fixsliced key schedules are large by
+/// value (`FixsliceKeys256` = 960 B), and inlining all three cipher variants
+/// into one function makes its stack frame the ~4 KiB union of their stack
+/// needs. Keeping each variant in its own function bounds any single frame
+/// to one variant's cost; the kernel pays only the executed variant.
+#[inline(never)]
+fn aes_gcm_decrypt_128(
+    key: &[u8],
+    iv: &[u8],
+    aad: &[u8],
+    ciphertext: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    if ciphertext.len() < ZIO_DATA_MAC_LEN {
+        return Err(CryptoError::InvalidTag);
+    }
+    let (ct, mac) = ciphertext.split_at(ciphertext.len() - ZIO_DATA_MAC_LEN);
+    let cipher = match aes::Aes128::new_from_slice(key) {
+        Ok(c) => c,
+        Err(_) => return Err(CryptoError::BadKey),
+    };
+    let (tag, pt) = gcm_core(&cipher, iv, aad, ct, false);
+    if tag.as_slice() != mac {
+        return Err(CryptoError::InvalidTag);
+    }
+    Ok(pt)
+}
+
+/// Per-variant GCM-decrypt helper — see [`aes_gcm_decrypt_128`] for why
+/// these are `#[inline(never)]` (M3 kernel-stack budget).
+#[inline(never)]
+fn aes_gcm_decrypt_192(
+    key: &[u8],
+    iv: &[u8],
+    aad: &[u8],
+    ciphertext: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    if ciphertext.len() < ZIO_DATA_MAC_LEN {
+        return Err(CryptoError::InvalidTag);
+    }
+    let (ct, mac) = ciphertext.split_at(ciphertext.len() - ZIO_DATA_MAC_LEN);
+    let cipher = match aes::Aes192::new_from_slice(key) {
+        Ok(c) => c,
+        Err(_) => return Err(CryptoError::BadKey),
+    };
+    let (tag, pt) = gcm_core(&cipher, iv, aad, ct, false);
+    if tag.as_slice() != mac {
+        return Err(CryptoError::InvalidTag);
+    }
+    Ok(pt)
+}
+
+/// Per-variant GCM-decrypt helper — see [`aes_gcm_decrypt_128`] for why
+/// these are `#[inline(never)]` (M3 kernel-stack budget).
+#[inline(never)]
+fn aes_gcm_decrypt_256(
+    key: &[u8],
+    iv: &[u8],
+    aad: &[u8],
+    ciphertext: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    if ciphertext.len() < ZIO_DATA_MAC_LEN {
+        return Err(CryptoError::InvalidTag);
+    }
+    let (ct, mac) = ciphertext.split_at(ciphertext.len() - ZIO_DATA_MAC_LEN);
+    let cipher = match Aes256Fast::new(key) {
+        Ok(c) => c,
+        Err(_) => return Err(CryptoError::BadKey),
+    };
+    let (tag, pt) = gcm_core(&cipher, iv, aad, ct, false);
+    if tag.as_slice() != mac {
+        return Err(CryptoError::InvalidTag);
+    }
+    Ok(pt)
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -687,25 +1148,80 @@ pub fn aes_ccm_encrypt(
     if iv.len() != ZIO_DATA_IV_LEN {
         return Err(CryptoError::BadIv);
     }
-    let (tag, ks) = match crypt {
-        ZioCrypt::Aes128Ccm => {
-            let cipher = aes::Aes128::new_from_slice(key).map_err(|_| CryptoError::BadKey)?;
-            ccm_core(&cipher, iv, aad, plaintext, ZIO_DATA_MAC_LEN)
-        }
-        ZioCrypt::Aes192Ccm => {
-            let cipher = aes::Aes192::new_from_slice(key).map_err(|_| CryptoError::BadKey)?;
-            ccm_core(&cipher, iv, aad, plaintext, ZIO_DATA_MAC_LEN)
-        }
-        ZioCrypt::Aes256Ccm => {
-            let cipher = aes::Aes256::new_from_slice(key).map_err(|_| CryptoError::BadKey)?;
-            ccm_core(&cipher, iv, aad, plaintext, ZIO_DATA_MAC_LEN)
-        }
+    match crypt {
+        ZioCrypt::Aes128Ccm => aes_ccm_encrypt_128(key, iv, aad, plaintext),
+        ZioCrypt::Aes192Ccm => aes_ccm_encrypt_192(key, iv, aad, plaintext),
+        ZioCrypt::Aes256Ccm => aes_ccm_encrypt_256(key, iv, aad, plaintext),
         // GCM and non-cipher options are rejected here (and vice versa in
         // the GCM entry points).
-        _ => return Err(CryptoError::UnsupportedCipher),
+        _ => Err(CryptoError::UnsupportedCipher),
+    }
+}
+
+/// `#[inline(never)]` per-variant CCM-encrypt helpers (M3 kernel-stack
+/// budget): the `aes` soft backend's fixsliced key schedules are large by
+/// value (`FixsliceKeys256` = 960 B), and inlining all three cipher variants
+/// into one function makes its stack frame the ~4 KiB union of their stack
+/// needs. Keeping each variant in its own function bounds any single frame
+/// to one variant's cost; the kernel pays only the executed variant.
+#[inline(never)]
+fn aes_ccm_encrypt_128(
+    key: &[u8],
+    iv: &[u8],
+    aad: &[u8],
+    plaintext: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    let cipher = match aes::Aes128::new_from_slice(key) {
+        Ok(c) => c,
+        Err(_) => return Err(CryptoError::BadKey),
     };
-    let mut cipher = Vec::with_capacity(plaintext.len() + tag.len());
-    for (p, k) in plaintext.iter().zip(ks) {
+    ccm_encrypt_core(&cipher, iv, aad, plaintext)
+}
+
+/// Per-variant CCM-encrypt helper — see [`aes_ccm_encrypt_128`] for why
+/// these are `#[inline(never)]` (M3 kernel-stack budget).
+#[inline(never)]
+fn aes_ccm_encrypt_192(
+    key: &[u8],
+    iv: &[u8],
+    aad: &[u8],
+    plaintext: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    let cipher = match aes::Aes192::new_from_slice(key) {
+        Ok(c) => c,
+        Err(_) => return Err(CryptoError::BadKey),
+    };
+    ccm_encrypt_core(&cipher, iv, aad, plaintext)
+}
+
+/// Per-variant CCM-encrypt helper — see [`aes_ccm_encrypt_128`] for why
+/// these are `#[inline(never)]` (M3 kernel-stack budget).
+#[inline(never)]
+fn aes_ccm_encrypt_256(
+    key: &[u8],
+    iv: &[u8],
+    aad: &[u8],
+    plaintext: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    let cipher = match Aes256Fast::new(key) {
+        Ok(c) => c,
+        Err(_) => return Err(CryptoError::BadKey),
+    };
+    ccm_encrypt_core(&cipher, iv, aad, plaintext)
+}
+
+/// The shared AES-CCM encrypt core (variant-agnostic): MAC + keystream,
+/// then `ct = m ^ ks`, `cipher = ct || tag`.
+#[must_use]
+fn ccm_encrypt_core<B: BlockEncrypt<BlockSize = U16>>(
+    cipher: &B,
+    iv: &[u8],
+    aad: &[u8],
+    m: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    let (tag, ks) = ccm_core(cipher, iv, aad, m, ZIO_DATA_MAC_LEN);
+    let mut cipher = Vec::with_capacity(m.len() + tag.len());
+    for (p, k) in m.iter().zip(ks) {
         cipher.push(p ^ k);
     }
     cipher.extend_from_slice(&tag);
@@ -736,48 +1252,101 @@ pub fn aes_ccm_decrypt(
     if ciphertext.len() < ZIO_DATA_MAC_LEN {
         return Err(CryptoError::InvalidTag);
     }
-    let ct_len = ciphertext.len() - ZIO_DATA_MAC_LEN;
-    let (ct, mac) = ciphertext.split_at(ct_len);
-    let plain: Vec<u8> = match crypt {
-        ZioCrypt::Aes128Ccm => {
-            let cipher = aes::Aes128::new_from_slice(key).map_err(|_| CryptoError::BadKey)?;
-            let ks = ccm_keystream(&cipher, iv, ct_len);
-            xor_slices(ct, &ks)
-        }
-        ZioCrypt::Aes192Ccm => {
-            let cipher = aes::Aes192::new_from_slice(key).map_err(|_| CryptoError::BadKey)?;
-            let ks = ccm_keystream(&cipher, iv, ct_len);
-            xor_slices(ct, &ks)
-        }
-        ZioCrypt::Aes256Ccm => {
-            let cipher = aes::Aes256::new_from_slice(key).map_err(|_| CryptoError::BadKey)?;
-            let ks = ccm_keystream(&cipher, iv, ct_len);
-            xor_slices(ct, &ks)
-        }
+    match crypt {
+        ZioCrypt::Aes128Ccm => aes_ccm_decrypt_128(key, iv, aad, ciphertext),
+        ZioCrypt::Aes192Ccm => aes_ccm_decrypt_192(key, iv, aad, ciphertext),
+        ZioCrypt::Aes256Ccm => aes_ccm_decrypt_256(key, iv, aad, ciphertext),
         // Defensively unreachable (the `is_ccm()` guard above admits only the
         // three CCM variants): return an error instead of panicking, because
         // in kernel context a panic is a kernel oops.
-        _ => return Err(CryptoError::UnsupportedCipher),
+        _ => Err(CryptoError::UnsupportedCipher),
+    }
+}
+
+/// `#[inline(never)]` per-variant CCM-decrypt helpers (M3 kernel-stack
+/// budget): the `aes` soft backend's fixsliced key schedules are large by
+/// value (`FixsliceKeys256` = 960 B), and inlining all three cipher variants
+/// into one function makes its stack frame the ~4 KiB union of their stack
+/// needs. Keeping each variant in its own function bounds any single frame
+/// to one variant's cost; the kernel pays only the executed variant.
+#[inline(never)]
+fn aes_ccm_decrypt_128(
+    key: &[u8],
+    iv: &[u8],
+    aad: &[u8],
+    ciphertext: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    let ct_len = ciphertext.len() - ZIO_DATA_MAC_LEN;
+    let (ct, mac) = ciphertext.split_at(ct_len);
+    let cipher = match aes::Aes128::new_from_slice(key) {
+        Ok(c) => c,
+        Err(_) => return Err(CryptoError::BadKey),
     };
+    let ks = ccm_keystream(&cipher, iv, ct_len);
+    let plain = xor_slices(ct, &ks);
     // The MAC authenticates the **plaintext** — verify it over the recovered
     // bytes, not the ciphertext.
-    let tag = match crypt {
-        ZioCrypt::Aes128Ccm => {
-            let cipher = aes::Aes128::new_from_slice(key).map_err(|_| CryptoError::BadKey)?;
-            ccm_mac(&cipher, iv, aad, &plain, ZIO_DATA_MAC_LEN)
-        }
-        ZioCrypt::Aes192Ccm => {
-            let cipher = aes::Aes192::new_from_slice(key).map_err(|_| CryptoError::BadKey)?;
-            ccm_mac(&cipher, iv, aad, &plain, ZIO_DATA_MAC_LEN)
-        }
-        ZioCrypt::Aes256Ccm => {
-            let cipher = aes::Aes256::new_from_slice(key).map_err(|_| CryptoError::BadKey)?;
-            ccm_mac(&cipher, iv, aad, &plain, ZIO_DATA_MAC_LEN)
-        }
-        // Defensive, as above: never panic on a cipher value that slipped
-        // past the guard.
-        _ => return Err(CryptoError::UnsupportedCipher),
+    let tag = ccm_mac(&cipher, iv, aad, &plain, ZIO_DATA_MAC_LEN);
+    let mut diff = 0u8;
+    for (a, b) in mac.iter().zip(&tag) {
+        diff |= a ^ b;
+    }
+    if diff != 0 {
+        return Err(CryptoError::InvalidTag);
+    }
+    Ok(plain)
+}
+
+/// Per-variant CCM-decrypt helper — see [`aes_ccm_decrypt_128`] for why
+/// these are `#[inline(never)]` (M3 kernel-stack budget).
+#[inline(never)]
+fn aes_ccm_decrypt_192(
+    key: &[u8],
+    iv: &[u8],
+    aad: &[u8],
+    ciphertext: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    let ct_len = ciphertext.len() - ZIO_DATA_MAC_LEN;
+    let (ct, mac) = ciphertext.split_at(ct_len);
+    let cipher = match aes::Aes192::new_from_slice(key) {
+        Ok(c) => c,
+        Err(_) => return Err(CryptoError::BadKey),
     };
+    let ks = ccm_keystream(&cipher, iv, ct_len);
+    let plain = xor_slices(ct, &ks);
+    // The MAC authenticates the **plaintext** — verify it over the recovered
+    // bytes, not the ciphertext.
+    let tag = ccm_mac(&cipher, iv, aad, &plain, ZIO_DATA_MAC_LEN);
+    let mut diff = 0u8;
+    for (a, b) in mac.iter().zip(&tag) {
+        diff |= a ^ b;
+    }
+    if diff != 0 {
+        return Err(CryptoError::InvalidTag);
+    }
+    Ok(plain)
+}
+
+/// Per-variant CCM-decrypt helper — see [`aes_ccm_decrypt_128`] for why
+/// these are `#[inline(never)]` (M3 kernel-stack budget).
+#[inline(never)]
+fn aes_ccm_decrypt_256(
+    key: &[u8],
+    iv: &[u8],
+    aad: &[u8],
+    ciphertext: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    let ct_len = ciphertext.len() - ZIO_DATA_MAC_LEN;
+    let (ct, mac) = ciphertext.split_at(ct_len);
+    let cipher = match Aes256Fast::new(key) {
+        Ok(c) => c,
+        Err(_) => return Err(CryptoError::BadKey),
+    };
+    let ks = ccm_keystream(&cipher, iv, ct_len);
+    let plain = xor_slices(ct, &ks);
+    // The MAC authenticates the **plaintext** — verify it over the recovered
+    // bytes, not the ciphertext.
+    let tag = ccm_mac(&cipher, iv, aad, &plain, ZIO_DATA_MAC_LEN);
     let mut diff = 0u8;
     for (a, b) in mac.iter().zip(&tag) {
         diff |= a ^ b;
@@ -942,17 +1511,12 @@ fn wrap_gcm_encrypt(
     if iv.len() != ZIO_DATA_IV_LEN {
         return Err(CryptoError::BadIv);
     }
-    let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| CryptoError::BadKey)?;
-    let nonce = Nonce::<Aes256Gcm>::from_slice(iv);
-    cipher
-        .encrypt(
-            nonce,
-            Payload {
-                msg: plaintext,
-                aad,
-            },
-        )
-        .map_err(|_| CryptoError::Crypto)
+    let cipher = aes::Aes256::new_from_slice(key).map_err(|_| CryptoError::BadKey)?;
+    let (tag, ct) = gcm_core(&cipher, iv, aad, plaintext, true);
+    let mut out = Vec::with_capacity(ct.len() + tag.len());
+    out.extend_from_slice(&ct);
+    out.extend_from_slice(&tag);
+    Ok(out)
 }
 
 /// The AES-256 core in GCM mode for key unwrapping (tag verified).
@@ -965,17 +1529,16 @@ fn wrap_gcm_decrypt(
     if iv.len() != ZIO_DATA_IV_LEN {
         return Err(CryptoError::BadIv);
     }
-    let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| CryptoError::BadKey)?;
-    let nonce = Nonce::<Aes256Gcm>::from_slice(iv);
-    cipher
-        .decrypt(
-            nonce,
-            Payload {
-                msg: ciphertext,
-                aad,
-            },
-        )
-        .map_err(|_| CryptoError::InvalidTag)
+    if ciphertext.len() < ZIO_DATA_MAC_LEN {
+        return Err(CryptoError::InvalidTag);
+    }
+    let (ct, mac) = ciphertext.split_at(ciphertext.len() - ZIO_DATA_MAC_LEN);
+    let cipher = aes::Aes256::new_from_slice(key).map_err(|_| CryptoError::BadKey)?;
+    let (tag, pt) = gcm_core(&cipher, iv, aad, ct, false);
+    if tag.as_slice() != mac {
+        return Err(CryptoError::InvalidTag);
+    }
+    Ok(pt)
 }
 
 /// Wrap a dataset's master + HMAC key data under the wrapping key — the
@@ -1656,6 +2219,47 @@ mod tests {
         let plain =
             aes_gcm_decrypt(ZioCrypt::Aes256Gcm, &key, &iv, &aad, &expected).expect("decrypt");
         assert_eq!(plain, pt);
+    }
+
+    // ── Hand-rolled AES-256 core ──────────────────────────────────────────
+
+    #[test]
+    fn aes256fast_sbox_pin() {
+        // S-box sanity (FIPS-197 §5.3.1): S(0) = 0x63, S(1) = 0x7c —
+        // isolates a wrong affine map / inverse before the full-cipher test.
+        assert_eq!(SBOX[0], 0x63);
+        assert_eq!(SBOX[1], 0x7c);
+    }
+
+    #[test]
+    fn aes256fast_fips197_vector() {
+        // FIPS-197 Appendix C.3 (AES-256): key `00 01 … 1f`,
+        // pt `00 11 22 33 … ee ff` → ct `8e a2 b7 ca 51 67 45 bf ea fc 49 90
+        // 4b 49 60 89` (`round[14].output`). Pins the hand-rolled `Aes256Fast`
+        // block core byte-for-byte (the NIST GCM/CCM vectors above only
+        // exercise it through the mode wrappers — the key schedule and round
+        // function are independent of the mode).
+        let key: [u8; 32] = std::array::from_fn(|i| i as u8);
+        let cipher = Aes256Fast::new(&key).expect("key length");
+        let mut pt = [
+            0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
+            0xee, 0xff,
+        ];
+        cipher.enc_block(&mut pt);
+        assert_eq!(
+            pt,
+            [
+                0x8e, 0xa2, 0xb7, 0xca, 0x51, 0x67, 0x45, 0xbf, 0xea, 0xfc, 0x49, 0x90, 0x4b, 0x49,
+                0x60, 0x89,
+            ]
+        );
+    }
+
+    #[test]
+    fn aes256fast_key_length_rejected() {
+        assert!(Aes256Fast::new(&[0u8; 16]).is_err());
+        assert!(Aes256Fast::new(&[0u8; 24]).is_err());
+        assert!(Aes256Fast::new(&[0u8; 33]).is_err());
     }
 
     // ── AES-CCM ────────────────────────────────────────────────────────────

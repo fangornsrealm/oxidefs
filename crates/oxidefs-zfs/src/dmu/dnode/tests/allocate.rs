@@ -129,7 +129,7 @@ fn set_bonus_caps_a_corrupt_bonuslen() {
         .unwrap();
     let mut phys = dn0.phys();
     phys.set_bonuslen(u16::MAX); // the corrupt on-disk value (raw setter)
-    let dn = Dnode::from_phys(OS, OBJ, 4096, phys);
+    let dn = Dnode::from_phys(OS, OBJ, 4096, &phys);
     let area = dn.phys().bonus().len();
     // `data` longer than the bonus area: pre-fix this sliced
     // `bonus_mut()[..n]` past the buffer (a panic).

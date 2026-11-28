@@ -91,7 +91,7 @@ impl DslPool {
                 .into_iter()
                 .filter(|name| !name.contains('@'))
                 .collect();
-            heads.sort();
+            heads.sort_unstable();
             heads.reverse();
             // The head's own snapshots first (destroyed before the head
             // itself), then each child head's (deepest first).
@@ -245,7 +245,7 @@ impl DslPool {
         } else {
             let vol_obj = self.datasets.get(&dsobj).map(|d| d.vol_obj).unwrap_or(0);
             self.name_remove(full_name, txg)?;
-            let mut mos = Objset::open(self.sb.clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
+            let mut mos = Objset::open((*self.sb).clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
             if vol_obj != 0 {
                 mos.free_object(vol_obj, txg, &self.arc, &self.exec)?;
             }
@@ -333,7 +333,7 @@ impl DslPool {
             // C `bpobj_decr_empty`'s inactive branch: the pool dir key goes
             // first, then the object (`dp->dp_empty_bpobj = 0`).
             self.with_zap(txg, NAME_ZAP_OBJ, |zap, io| zap.remove(b"empty_bpobj", io))?;
-            let mut mos = Objset::open(self.sb.clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
+            let mut mos = Objset::open((*self.sb).clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
             mos.free_object(empty, txg, &self.arc, &self.exec)?;
             self.sb = mos.close();
             self.empty_bpobj = None;
@@ -383,13 +383,13 @@ impl DslPool {
                 self.bpobj_decr_empty(txg)?;
             } else if obj != 0 {
                 let mut mos =
-                    Objset::open(self.sb.clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
+                    Objset::open((*self.sb).clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
                 mos.free_object(obj, txg, &self.arc, &self.exec)?;
                 self.sb = mos.close();
             }
         }
         // The deadlist ZAP itself (C `dmu_object_free(os, dlobj)`, line 414).
-        let mut mos = Objset::open(self.sb.clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
+        let mut mos = Objset::open((*self.sb).clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
         mos.free_object(deadlist, txg, &self.arc, &self.exec)?;
         self.sb = mos.close();
         Ok(())
@@ -452,7 +452,7 @@ impl DslPool {
         // C order: the entry goes first, then the per-ds ZAP object.
         self.with_zap(txg, top_obj, |zap, io| zap.remove(&name, io))?;
         if per_ds != 0 {
-            let mut mos = Objset::open(self.sb.clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
+            let mut mos = Objset::open((*self.sb).clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
             mos.free_object(per_ds, txg, &self.arc, &self.exec)?;
             self.sb = mos.close();
         }
@@ -704,7 +704,7 @@ impl DslPool {
         //    record free — the shared array block is re-packed, not freed,
         //    by the `assemble_mos_root` at the next sync).
         {
-            let mut mos = Objset::open(self.sb.clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
+            let mut mos = Objset::open((*self.sb).clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
             for obj in [snapmap, dsobj, childmap, props] {
                 if obj != 0 {
                     mos.free_object(obj, txg, &self.arc, &self.exec)?;
@@ -735,7 +735,7 @@ impl DslPool {
 
         // 5) The dir record (C dsl_destroy.c:879 — after the name removal).
         if dir != 0 {
-            let mut mos = Objset::open(self.sb.clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
+            let mut mos = Objset::open((*self.sb).clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
             mos.free_object(dir, txg, &self.arc, &self.exec)?;
             self.sb = mos.close();
         }

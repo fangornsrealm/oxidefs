@@ -946,6 +946,10 @@ impl ArcCache {
     ///
     /// `bp` must carry the destination DVAs, the checksum algorithm, the
     /// compression request, and `bp.lsize` is taken from `data.len()`.
+    ///
+    /// The final blkptr is heap-boxed (M3 kernel-stack budget): `BlkPtr` is
+    /// 216 B by value, and every sret / caller local on the open / dispatch
+    /// path would otherwise carry a full copy.
     #[must_use]
     pub fn write(
         &self,
@@ -954,7 +958,7 @@ impl ArcCache {
         data: &[u8],
         txg: Txg,
         executor: &impl ZioExecutor,
-    ) -> Result<BlkPtr, ZioError> {
+    ) -> Result<Box<BlkPtr>, ZioError> {
         let buf = self.buf_hold(zb);
         // Freeze protects the buffer from eviction for the duration of the
         // write (C `B_FREEZE`). A freeze failure is an invariant violation:
@@ -984,14 +988,16 @@ impl ArcCache {
         data: &[u8],
         txg: Txg,
         executor: &impl ZioExecutor,
-    ) -> Result<BlkPtr, ZioError> {
+    ) -> Result<Box<BlkPtr>, ZioError> {
         let lsize = data.len() as u64;
         let offset = bp.blk_dva[0].offset;
-        let mut zbp = *bp;
+        // Boxed (M3 kernel-stack budget): a by-value `zbp` local is 216 B of
+        // this frame on every open / dispatch path.
+        let mut zbp = Box::new(*bp);
         zbp.lsize = lsize;
 
         let z = zio_write(txg, ZioPriority::SyncWrite, offset, lsize);
-        z.set_bp(zbp);
+        z.set_bp(*zbp);
         z.set_data(data);
         // The salted (keyed) checksums are MACs over the data + the pool's
         // salt (C `spa_cksum_salt`): thread it into the ZIO pipeline before
@@ -1007,8 +1013,9 @@ impl ArcCache {
 
         // Write-through succeeded: the on-disk state is durable and the
         // cached buffer is now the canonical in-memory copy. `final_bp`
-        // carries the resolved `psize` / `compress` / `cksum`.
-        let final_bp = z.bp();
+        // carries the resolved `psize` / `compress` / `cksum` (boxed: the
+        // caller-side sret would be another 216 B on the hot path).
+        let final_bp = Box::new(z.bp());
         self.commit(zb, ZioBuf::from_vec(data.to_vec()), &final_bp);
         Ok(final_bp)
     }

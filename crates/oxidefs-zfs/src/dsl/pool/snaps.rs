@@ -2,6 +2,7 @@
 //! Snapshot create / destroy (C `dsl_snapshot_*`).
 
 use super::*;
+use alloc::boxed::Box;
 
 impl DslPool {
     /// Create a snapshot (C `zfs snapshot` → `dsl_dataset_create_snapshot`
@@ -157,7 +158,7 @@ impl DslPool {
         snap.dd.dd_flags = DD_FLAG_USED_BREAKDOWN;
         // Durability: the record object, then the name-map entry.
         {
-            let mut mos = Objset::open(self.sb.clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
+            let mut mos = Objset::open((*self.sb).clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
             mos.write(dsobj, 0, snap.header_bytes(), txg, &self.arc, &self.exec)?;
             self.sb = mos.close();
         }
@@ -232,7 +233,7 @@ impl DslPool {
             (
                 head.ds.ds_deadlist_obj,
                 head.ds.ds_flags,
-                head.dd,
+                (*head.dd).clone(),
                 head.ds.ds_bp, // C-parity: the snapshot copies the head's `ds_bp`
                 prev_next,
                 prev_nextcl,
@@ -243,7 +244,7 @@ impl DslPool {
         // its seed bpobj (child before parent). No dir / child-map / props /
         // snap-name ZAP — the snapshot shares the head's dir.
         let (dsobj, deadlist, dl_bpobj) = {
-            let mut mos = Objset::open(self.sb.clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
+            let mut mos = Objset::open((*self.sb).clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
             let dsobj = mos.next_object();
             let deadlist = mos.next_object();
             let dl_bpobj = mos.next_object();
@@ -369,7 +370,7 @@ impl DslPool {
         // the shared dir is written from either record, so they must agree.
         let mut snap =
             DslDataset::new(dsobj, snap_name.to_string(), self.creation_clock, txg, guid);
-        snap.ds = DslDatasetPhys {
+        snap.ds = Box::new(DslDatasetPhys {
             ds_dir_obj: head_dir,
             ds_prev_snap_obj: prev_snap_obj,
             ds_prev_snap_txg: prev_snap_txg,
@@ -383,8 +384,8 @@ impl DslPool {
             ds_flags: head_flags,
             ds_bp: head_bp, // C-parity: the snapshot shares the head's data objset
             ..DslDatasetPhys::zeroed()
-        };
-        snap.dd = head_dd;
+        });
+        snap.dd = Box::new(head_dd);
         self.datasets.insert(dsobj, snap);
 
         // Persist the head (its new chain + deadlist) and the snapshot (its
@@ -650,7 +651,7 @@ impl DslPool {
         // when the snapshot owns its dir** (OX-shape); a C-shape snapshot's
         // dir is the head's and must survive.
         {
-            let mut mos = Objset::open(self.sb.clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
+            let mut mos = Objset::open((*self.sb).clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
             if !shared_dir {
                 for obj in [childmap, dir_props, snapmap, dir] {
                     if obj != 0 {

@@ -171,8 +171,14 @@ impl DslPool {
             return Ok((false, false));
         }
 
-        let mut mos = Objset::open(self.sb.clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)
-            .map_err(|e| e)?;
+        let mut mos = Objset::open(
+            (*self.sb).clone(),
+            &self.arc,
+            MOS_OBJSET_ID,
+            txg,
+            &self.exec,
+        )
+        .map_err(|e| e)?;
         let mut added = false;
         let mut wrote = false;
 
@@ -530,7 +536,13 @@ impl DslPool {
         //     for an id that is claimed but not yet materialized, so those
         //     (not on disk) are correctly excluded.
         let count = {
-            let mos = Objset::open(self.sb.clone(), &self.arc, MOS_OBJSET_ID, txg, &self.exec)?;
+            let mos = Objset::open(
+                (*self.sb).clone(),
+                &self.arc,
+                MOS_OBJSET_ID,
+                txg,
+                &self.exec,
+            )?;
             mos.object_ids()
                 .iter()
                 .filter(|&&objid| mos.object_type(objid) == Some(ot::SPACE_MAP))
@@ -543,10 +555,10 @@ impl DslPool {
         //     legal once `io` and `zap` are dropped at the block's end.
         let (sb, changed) = {
             let io = ZapIo::new(txg, &self.arc, &self.exec);
-            let mut dir = Zap::open(self.sb.clone(), MOS_OBJSET_ID, 1, &io)?;
+            let mut dir = Zap::open((*self.sb).clone(), MOS_OBJSET_ID, 1, &io)?;
             let for_write = dir.lookup(b"features_for_write", &io)?;
             let sb = dir.close();
-            let mut zap = Zap::open(sb, MOS_OBJSET_ID, for_write, &io)?;
+            let mut zap = Zap::open(*sb, MOS_OBJSET_ID, for_write, &io)?;
             let current = zap
                 .lookup(b"com.delphix:spacemap_histogram", &io)
                 .unwrap_or(0);
@@ -635,7 +647,7 @@ impl DslPool {
         let mut changed: Vec<u64> = Vec::new();
         for (dsobj, ds) in self.datasets.iter_mut() {
             let before = ds.zil.lock().header;
-            ds.zil_sync(txg64, &mut self.sb).map_err(|e| e)?;
+            ds.zil_sync(txg64, &mut *self.sb).map_err(|e| e)?;
             let zil_changed = ds.zil.lock().header != before;
             // The dataset record's receive state (C `dmu_recv_begin_sync` /
             // `save_resume_state` / `dmu_recv_end_sync` each write the
@@ -802,7 +814,7 @@ impl DslPool {
         let mut changed: Vec<u64> = Vec::new();
         for (dsobj, ds) in self.datasets.iter_mut() {
             let before = ds.zil.lock().header;
-            ds.zil_reset(&mut self.sb, &self.exec)?;
+            ds.zil_reset(&mut *self.sb, &self.exec)?;
             if ds.zil.lock().header != before {
                 changed.push(*dsobj);
             }
