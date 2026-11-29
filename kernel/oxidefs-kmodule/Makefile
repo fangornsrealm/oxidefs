@@ -89,6 +89,16 @@ endif
 # line). rustc sees `--cfg kmod_kver_major=6` as the string "6", matching
 # `#[cfg(kmod_kver_major = "6")]`; gcc sees `-DKMOD_KVER_MAJOR=6` as a macro.
 # ─────────────────────────────────────────────────────────────────────
+# `RUSTFLAGS` reaches the module rust rule as `RUSTFLAGS_MODULE`.
+# Do **not** override `relocation-model`: the kernel's x86 rust build uses
+# `-Crelocation-model=static` (plus `-Ccode-model=kernel`), and that is the
+# configuration `arch/x86/kernel/module.c` accepts. `static` materializes
+# `&dyn Trait` vtable halves as `R_X86_64_32S`, which the kernel supports
+# (`simplify_symbols()` sets `st_value` to the runtime address, then the
+# 32S path writes `st_value + addend` — the correct vtable pointer). `pic`
+# instead emits `R_X86_64_GOTPCREL`, which the kernel's
+# `apply_relocations()` rejects ("Unknown rela relocation" / "Invalid
+# module format").
 RUSTFLAGS     ?= --cfg kmod_kver_major=\"$(KVER_MAJOR)\" --cfg kmod_kver_minor=\"$(KVER_MINOR)\"
 # The `-DKMOD_KVER_*` C surface is transported under a **non-reserved** name
 # (`OX_CFLAGS`), NOT `KBUILD_CFLAGS`: make command-line variable overrides are
@@ -116,6 +126,15 @@ OX_CFLAGS ?= -DKMOD_KVER_MAJOR=$(KVER_MAJOR) -DKMOD_KVER_MINOR=$(KVER_MINOR)
 # proc-macro, alloc) resolves without E0463.
 # ─────────────────────────────────────────────────────────────────────
 OXLDIR     := $(abspath $(PWD)/rust/oxlibs-$(notdir $(abspath $(KDIR))))
+# `-C target-feature=-sse,-sse2`: the kernel's own x86 Rust rule already
+# disables SSE/AVX (arch/x86/Makefile:80 `KBUILD_RUSTFLAGS +=
+# -Ctarget-feature=-sse,-sse2,...`), which is what keeps the LLVM 22.1.8
+# `v16i8`-under-soft-float memcpy mis-lowering out of the glue (and is why
+# the bug only bit the closure built by `rust/build-libs.sh`, which invokes
+# rustc directly and must mirror that rule itself). Re-stated here so the
+# requirement is explicit and survives a KDIR without that line. See
+# rust/build-libs.sh (KFL comment) and tests/kernel/rustc-softfloat-miscompile/.
+NO_SSE_RUSTFLAGS := -C target-feature=-sse,-sse2
 # One `--extern` per crate in the engine closure (name -> `lib<name>.rlib`),
 # so the module (and any engine crate it names) resolves every extern without
 # depending on search-path discovery; the two `-L`s resolve *metadata*
@@ -156,7 +175,8 @@ OX_ENGINE_RUSTFLAGS := \
     --extern oxidefs_zstd=$(OXLDIR)/liboxidefs_zstd.rlib \
     --extern oxidefs_zfs=$(OXLDIR)/liboxidefs_zfs.rlib \
     --extern oxidefs_kmod_adapter=$(OXLDIR)/liboxidefs_kmod_adapter.rlib \
-    -L $(OXLDIR) -L $(OXLDIR)/host/target/release/deps
+    -L $(OXLDIR) -L $(OXLDIR)/host/target/release/deps \
+    $(NO_SSE_RUSTFLAGS)
 
 # The closure directory's tree name (the `notdir` of the build tree),
 # transported to the Kbuild as a make variable so `oxidefs-y` can list the

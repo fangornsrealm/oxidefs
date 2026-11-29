@@ -80,7 +80,45 @@ REG=${REG%/}
 # prelude — so a step without `-L $OUT` compiles a dep crate fine but dies
 # with E0463 the moment it *loads* that dep's rmeta (the same trap the
 # serde -> serde_core chain hit; see the `-L` on the oxidefs steps below).
-KFL="--target=$TARGET --sysroot=/dev/null -L $CACHE/rust/ -L $OUT --crate-type rlib -Zunstable-options -Cpanic=abort -Cembed-bitcode=n -Ccodegen-units=1 -Crelocation-model=static -Ccode-model=kernel -Cno-redzone=y -O"
+#
+# `-C target-feature=-sse,-sse2` — workaround for a rustc 1.98.1 /
+# LLVM 22.1.8 codegen miscompile (repro + full analysis: `tests/kernel/
+# rustc-softfloat-miscompile/`). This mirrors what the kernel itself does
+# for x86 Rust (arch/x86/Makefile:80: `KBUILD_RUSTFLAGS +=
+# -Ctarget-feature=-sse,-sse2,-sse3,...` on top of target.json's
+# `+soft-float`); this script invokes rustc directly, so it must apply that
+# rule itself. With the kernel target's `+soft-float` feature AND SSE
+# enabled (the old configuration), a clean `llvm.memcpy` of 16+ bytes (e.g.
+# the 24-byte `Result<Nvlist, Error>` sret payload copy in
+# `dispatch::handle_pool_tryimport`) mis-lowers to a **byte-skip copy**:
+# X86 `getOptimalMemOpType()` (X86ISelLoweringCall.cpp:298) picks the
+# vector type `v16i8` for every memcpy of >= 16 bytes when SSE2 is present,
+# *without checking soft-float*; but under `+soft-float` the `v16i8`
+# register class is never added (X86ISelLowering.cpp:1099, gated on
+# `!useSoftFloat() && hasSSE2()`), so the `v16i8` extload/truncstore pair
+# emitted by `SelectionDAG::getMemcpyLoadsAndStores()` (SelectionDAG.cpp
+# ~8832) is mis-legalized to **even-offset-only byte moves** (8 x MOV8 at
+# offsets 0,2,...,14 + a trailing qword for 24-byte copies), silently
+# dropping the 8 odd bytes of the `{cap, ptr}` head. The corrupted pointer
+# then reaches `Vec<Nvpair>::drop` -> `oxidefs_kfree` (kernel oops on
+# ZFS_IOC_POOL_TRYIMPORT). 16-byte copies are *fully* corrupted (8 of 16
+# bytes); sizes 17+ keep the tail qword(s) intact.
+#
+# Disabling SSE codegen (`-sse,-sse2`) makes `getOptimalMemOpType()` fall
+# through to scalar `i64` for every size — the kernel-correct path (the
+# kernel forbids FPU/SSE) — and kills every other SSE source (SLP, vector
+# stores) at once. The kernel's `+soft-float` feature is KEPT: it is the
+# kernel's own setting (drives the softfloat ABI via target.json's
+# `rustc-abi` and soft-floats FP math to libcalls) and must not be dropped.
+# The previous workaround `-C target-feature=-soft-float` was wrong in
+# two ways: it left the `v16i8` path reachable from other vector uses
+# (`movaps` in `handle_pool_create` at -O), and it converted any f64 math
+# to illegal SSE2 (verified: `fdiv` lowers to `divsd` without soft-float,
+# to a `__divdf3` libcall with it). Verified clean with this flag: 0
++ stride-2 byte runs AND 0 SSE instructions in the adapter .o at both
+# -O0 and -O (`tests/kernel/rustc-softfloat-miscompile/scan.py`), no new undefined symbols,
+# `tests/kernel/gate_k1.sh` green (58/58 dispatches, POOL_TRYIMPORT OK).
+KFL="--target=$TARGET --sysroot=/dev/null -L $CACHE/rust/ -L $OUT --crate-type rlib -Zunstable-options -Cpanic=abort -Cembed-bitcode=n -Ccodegen-units=1 -Crelocation-model=static -Ccode-model=kernel -Cno-redzone=y -C target-feature=-sse,-sse2 -O"
 export RUSTC_BOOTSTRAP=1
 
 # The kernel pins CONFIG_RUSTC_VERSION; a mismatched rustc is E0514 at the
@@ -316,11 +354,16 @@ if stale "$OUT/libhkdf.rlib" "$REG/hkdf-0.12.4/src" \
 fi
 
 # ── lz4_flex (ZFS `lz4` compression codec; safe-encode/safe-decode) ──
+# `alloc` heap-allocates the duplicate-detection hash table (`HashTable4K`:
+# a 16 KiB stack value-local otherwise — the M3 stack-frame fix; the
+# workspace Cargo.toml carries the matching `alloc` feature for the host
+# build, and the compression output is byte-identical either way).
 if [ ! -f "$OUT/liblz4_flex.rlib" ]; then
   step "lz4_flex"
   $RUSTC --edition=2021 --crate-name lz4_flex $KFL \
     --extern core="$CORE" --extern alloc="$OUT/liballoc.rlib" \
     --cfg 'feature="safe-encode"' --cfg 'feature="safe-decode"' \
+    --cfg 'feature="alloc"' \
     -o "$OUT/liblz4_flex.rlib" "$REG/lz4_flex-0.14.0/src/lib.rs"
 fi
 
