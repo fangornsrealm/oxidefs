@@ -7,8 +7,8 @@ use oxidefs_core::Error;
 use oxidefs_ioctl::{IocCmd, ZFS_IOC_WAIT};
 
 use crate::common::{
-    dispatch_via_fuse, emit_cmd, engine_err_text, engine_mode, open_no_pool, pool_exists,
-    CommandDescriptor,
+    dispatch_via_fuse, dispatch_via_kernel, driver_is_kernel, emit_cmd, engine_err_text,
+    engine_mode, open_no_pool, pool_exists, CommandDescriptor,
 };
 
 /// `opool wait` (C `zpool wait`): wait for the pool's in-progress activity to
@@ -25,6 +25,14 @@ pub(crate) fn cmd_wait(
 ) -> Result<()> {
     PoolConfig::validate_name(pool)
         .map_err(|e| anyhow::anyhow!("invalid pool name '{pool}': {e}"))?;
+
+    // M3 kernel driver (18_PLAN §4.1): the kernel runs attach / scrub
+    // synchronously, so there is nothing to wait for — the command is
+    // dispatched for fidelity (a kernel-side "not implemented" is the
+    // expected outcome; the harness records SKIP).
+    if driver_is_kernel() {
+        return dispatch_via_kernel(IocCmd::PoolWait, pool, None, json);
+    }
 
     // Engine path (C `zpool wait`): settle the pool's active scan — a
     // RESILVER left open by `opool attach` / `opool replace`, or a running

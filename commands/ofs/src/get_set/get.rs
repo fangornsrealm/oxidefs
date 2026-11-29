@@ -35,7 +35,7 @@ use super::{
     cannot_open, field_title, open_pool, parse_sources, parse_types, quota, require_engine_mode,
     resolve_columns, type_allowed, types_snap_or_bookmark_only, GetCell, GetField, GetOptions,
 };
-use crate::common::validate_dataset_name;
+use crate::common::{driver_is_kernel, kernel_unsupported, validate_dataset_name};
 
 /// Print a pure-function error and exit 2 (C `zfs get`'s usage-error path);
 /// the pure functions keep returning `Result` so the unit tests can assert
@@ -53,6 +53,13 @@ fn usage_exit<T>(result: anyhow::Result<T>) -> T {
 /// `ofs get <prop[,...]|all> <dataset>...` (engine mode) with the full C
 /// `zfs get` option surface.
 pub fn run(prop_list: &str, datasets: &[String], opts: &GetOptions) -> Result<()> {
+    // M3 kernel driver (18_PLAN §4.1): there is no kernel GetProp `IocCmd`
+    // for datasets — the scope gap is reported (SKIP) rather than a
+    // spurious FAIL.
+    if driver_is_kernel() {
+        kernel_unsupported("get");
+    }
+
     require_engine_mode("get");
 
     // ── C validation order (exit 2, before any dataset is opened) ───────

@@ -11,10 +11,15 @@
 use anyhow::Result;
 use oxidefs_core::Error;
 
-use crate::common::engine_mode;
+use crate::common::{driver_is_kernel, engine_mode, kernel_unsupported};
 
 /// `ofs holds [-rHp] <snap>`.
 pub fn run(snap: &str, recursive: bool, scripted: bool, parsable: bool) -> Result<()> {
+    // M3 kernel driver (18_PLAN §4.1): there is no kernel holds `IocCmd`
+    // — the scope gap is reported (SKIP) rather than a spurious FAIL.
+    if driver_is_kernel() {
+        kernel_unsupported("holds");
+    }
     if !engine_mode() {
         eprintln!("ofs: holds is available in engine mode (set OFS_ROOT to the engine root)");
         std::process::exit(1);

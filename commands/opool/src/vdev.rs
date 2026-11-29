@@ -6,14 +6,32 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Result};
 use oxidefs_core::pool::PoolConfig;
+use oxidefs_ioctl::IocCmd;
 
-use crate::common::{engine_err_text, engine_mode};
+use crate::common::{
+    dispatch_via_kernel, driver_is_kernel, engine_err_text, engine_mode, kernel_unsupported,
+};
 
 /// `opool add` (C `zpool add`): add the specified vdev(s) to an existing pool
 /// via `SpaPool::add` in engine mode.
 pub(crate) fn cmd_add(name: &str, vdevs: &[String]) -> Result<()> {
     PoolConfig::validate_name(name)
         .map_err(|e| anyhow::anyhow!("invalid pool name '{name}': {e}"))?;
+    // M3 kernel driver: the kernel adds one top-level file vdev (the leg
+    // must already exist — C never creates a vdev on add); multi-leg /
+    // raidz tops have no kernel command.
+    if driver_is_kernel() {
+        let (nparity, devices) = parse_add_vdevs(vdevs)?;
+        if devices.is_empty() {
+            bail!("missing vdev specification");
+        }
+        if nparity > 0 || devices.len() != 1 {
+            kernel_unsupported("add (multi-leg / raidz top)");
+        }
+        let mut src = oxidefs_user::Nvlist::new();
+        src.set_string("path", &devices[0]);
+        return dispatch_via_kernel(IocCmd::VdevAdd, name, Some(&src), false);
+    }
     if !engine_mode() {
         bail!("opool add requires the engine mode (set OFS_ROOT)");
     }
@@ -47,6 +65,15 @@ pub(crate) fn cmd_add(name: &str, vdevs: &[String]) -> Result<()> {
 pub(crate) fn cmd_attach(name: &str, target: &str, new_device: &str) -> Result<()> {
     PoolConfig::validate_name(name)
         .map_err(|e| anyhow::anyhow!("invalid pool name '{name}': {e}"))?;
+    // M3 kernel driver: `path` = the target leg, `replace` = the new leg's
+    // path; the kernel resilters synchronously (so a following `wait` is a
+    // no-op SKIP).
+    if driver_is_kernel() {
+        let mut src = oxidefs_user::Nvlist::new();
+        src.set_string("path", target);
+        src.set_string("replace", new_device);
+        return dispatch_via_kernel(IocCmd::VdevAttach, name, Some(&src), false);
+    }
     if !engine_mode() {
         bail!("opool attach requires the engine mode (set OFS_ROOT)");
     }
@@ -137,6 +164,13 @@ pub(crate) fn cmd_split(name: &str, new_pool: &str) -> Result<()> {
 pub(crate) fn cmd_remove(name: &str, vdev: &str) -> Result<()> {
     PoolConfig::validate_name(name)
         .map_err(|e| anyhow::anyhow!("invalid pool name '{name}': {e}"))?;
+    // M3 kernel driver: the kernel removes the named top and clears the
+    // freed leaves' labels.
+    if driver_is_kernel() {
+        let mut src = oxidefs_user::Nvlist::new();
+        src.set_string("path", vdev);
+        return dispatch_via_kernel(IocCmd::VdevRemove, name, Some(&src), false);
+    }
     if !engine_mode() {
         bail!("opool remove requires the engine mode (set OFS_ROOT)");
     }

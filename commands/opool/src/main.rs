@@ -98,6 +98,13 @@ struct Cli {
     /// must each return `ENOSYS` (requires `CAP_SYS_ADMIN`).
     #[arg(long, global = true, value_name = "DEVICE")]
     dev: Option<String>,
+
+    /// Select the control-plane driver: `fuse` (the in-process engine path —
+    /// "what works today", the default), `kernel` (route the command through
+    /// `/dev/oxidefs`), or `auto` (FUSE if `/dev/fuse` is present, else the
+    /// loaded kernel module). See `18_Integrate_..._Lifecycle_Tests.md` §4.1.
+    #[arg(long, global = true, value_name = "fuse|kernel|auto")]
+    driver: Option<String>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -639,6 +646,12 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     if cli.debug {
         env_logger::Builder::from_env(env_logger::Env::new().default_filter_or("info")).init();
+    }
+    // M3 driver option: resolve + cache the control-plane driver once, before
+    // any verb dispatches (`--driver` flag > `OFS_DRIVER` env > `auto`).
+    if let Err(e) = common::init(cli.driver.as_deref(), cli.dev.as_deref()) {
+        eprintln!("opool: {e:#}");
+        return ExitCode::FAILURE;
     }
     match run(&cli) {
         Ok(()) => ExitCode::SUCCESS,

@@ -5,8 +5,8 @@ use oxidefs_core::pool::PoolConfig;
 use oxidefs_ioctl::{IocCmd, ZFS_IOC_POOL_SET_PROPS};
 
 use crate::common::{
-    dispatch_via_fuse, emit_cmd, engine_err_text, engine_mode, pool_exists, set_no_pool,
-    usage_error, CommandDescriptor,
+    dispatch_via_fuse, dispatch_via_kernel, driver_is_kernel, emit_cmd, engine_err_text,
+    engine_mode, kernel_unsupported, pool_exists, set_no_pool, usage_error, CommandDescriptor,
 };
 
 /// Usage body (C `zpool set` `usage(B_FALSE)`), byte-exact.
@@ -72,6 +72,27 @@ pub(crate) fn cmd_set(
     }
     PoolConfig::validate_name(pool)
         .map_err(|e| anyhow::anyhow!("invalid pool name '{pool}': {e}"))?;
+    // M3 kernel driver (18_PLAN §4.1): the kernel enforces pool existence
+    // and the `feature@` contract (unknown feature / a value other than
+    // `enabled` → in-band errno → the dispatch's exit 1); C's `altroot`
+    // post-create rejection is kept CLI-side, and vdev properties have no
+    // kernel command. The C-zfs `pool_exists` probe below is skipped.
+    if driver_is_kernel() {
+        if let Some((prop, _)) = prop_value.split_once('=') {
+            if prop == "altroot" {
+                eprintln!(
+                    "cannot set property for '{pool}': property 'altroot' can only be set during pool creation or import"
+                );
+                std::process::exit(1);
+            }
+        }
+        if vdev.is_some() {
+            kernel_unsupported("set (vdev property)");
+        }
+        let mut src = oxidefs_user::Nvlist::new();
+        src.set_string("prop", prop_value);
+        return dispatch_via_kernel(IocCmd::PoolSetProps, pool, Some(&src), json);
+    }
     let desc = CommandDescriptor {
         command: IocCmd::PoolSetProps.to_string(),
         cmd_num: ZFS_IOC_POOL_SET_PROPS,

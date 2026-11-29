@@ -10,7 +10,7 @@ use oxidefs_core::format::zfs_nicenum_bytes;
 use oxidefs_core::Txg;
 use oxidefs_ioctl::IocCmd;
 
-use crate::common::engine_mode;
+use crate::common::{driver_is_kernel, engine_mode, kernel_unsupported};
 
 /// `zfs list` parity handler: enumerates datasets from the kernel and
 /// renders a table byte-identical to `zfs list` (default or `-o` columns).
@@ -22,6 +22,13 @@ pub fn run(
     json: bool,
     mount: Option<&str>,
 ) -> Result<()> {
+    // M3 kernel driver (18_PLAN §4.1): dataset enumeration is a data-plane
+    // read (FUSE/engine-only) — the scope gap is reported (SKIP) rather
+    // than falling through to the live `zfs` wire path (which would list the
+    // wrong pools).
+    if driver_is_kernel() {
+        kernel_unsupported("list");
+    }
     if let Some(_mp) = mount {
         // Mount mode: enumerate datasets from every registered pool via
         // the FUSE backend.  We dispatch `DatasetListNext` for each pool

@@ -18,7 +18,12 @@ use oxidefs_core::dataset::SendParams;
 use oxidefs_core::Txg;
 use oxidefs_ioctl::{IocCmd, ZFS_IOC_SEND};
 
-use crate::common::{dispatch_via_fuse, engine_mode, validate_dataset_name, CommandDescriptor};
+use oxidefs_user::Nvlist;
+
+use crate::common::{
+    dispatch_via_fuse, dispatch_via_kernel, driver_is_kernel, engine_mode, kernel_unsupported,
+    validate_dataset_name, CommandDescriptor,
+};
 
 /// Engine mode: drive the real `zfs send` (C `libzfs_sendrecv`'s full
 /// path) over the registered pool ([`oxidefs_server::engine::AnyPool`],
@@ -195,6 +200,28 @@ pub fn run(
             std::process::exit(1);
         }
         validate_dataset_name(dataset.expect("checked above"))?;
+    }
+
+    // M3 kernel driver (18_PLAN §4.1): the stream sink is `path` (the `-o`
+    // file); `from` (the incremental anchor) and `raw` are optional; a
+    // resume send (`-t`) has no kernel seam and bails honestly (SKIP).
+    if driver_is_kernel() {
+        if token.is_some() {
+            kernel_unsupported("send -t");
+        }
+        let ds = dataset.expect("checked by the argument grammar");
+        let Some(out) = output else {
+            kernel_unsupported("send (no -o sink)");
+        };
+        let mut src = Nvlist::new();
+        src.set_string("path", out);
+        if let Some(from) = from {
+            src.set_string("from", from);
+        }
+        if raw {
+            src.set_bool("raw", true);
+        }
+        return dispatch_via_kernel(IocCmd::Send, ds, Some(&src), json);
     }
 
     if engine_mode() {

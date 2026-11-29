@@ -8,7 +8,7 @@
 use anyhow::Result;
 use oxidefs_core::Error;
 
-use crate::common::{engine_mode, validate_dataset_name};
+use crate::common::{driver_is_kernel, engine_mode, kernel_unsupported, validate_dataset_name};
 
 /// The C `zfs hold` usage text (stderr after `tag may not start with '.'`,
 /// rc 2) — probed byte-exact from live OpenZFS 2.4.4 (the `hold` line is
@@ -17,6 +17,11 @@ const HOLD_USAGE: &str = "usage:\n\thold [-r] <tag> <snapshot> ...\n\nFor the pr
 
 /// `ofs hold [-r] <tag> <dataset>`.
 pub fn run(tag: &str, dataset: &str, recursive: bool) -> Result<()> {
+    // M3 kernel driver (18_PLAN §4.1): there is no kernel hold `IocCmd` —
+    // the scope gap is reported (SKIP) rather than a spurious FAIL.
+    if driver_is_kernel() {
+        kernel_unsupported("hold");
+    }
     if !engine_mode() {
         eprintln!("ofs: hold is available in engine mode (set OFS_ROOT to the engine root)");
         std::process::exit(1);

@@ -10,7 +10,9 @@ use oxidefs_ioctl::{IocCmd, ZFS_IOC_POOL_STATS};
 use oxidefs_user::pool::{render_pool_status, VDEV_STATE_HEALTHY, VS_STATE};
 use oxidefs_user::{pool_names, Nvlist, PoolStatus};
 
-use crate::common::{dispatch_via_fuse, engine_mode, CommandDescriptor};
+use crate::common::{
+    dispatch_via_fuse, dispatch_via_kernel, driver_is_kernel, engine_mode, CommandDescriptor,
+};
 use crate::probe::probe_dispatch;
 
 /// `zpool status` parity handler: byte-identical output to `zpool status`
@@ -24,6 +26,13 @@ pub(crate) fn cmd_status(
 ) -> Result<()> {
     // `-v` only changes the `errors:` section when data errors exist.
     let _ = verbose;
+
+    // M3 kernel driver (18_PLAN §4.1): route `zpool status` through
+    // `/dev/oxidefs` (the real pool stats, not the M2 dispatch probe).
+    if driver_is_kernel() {
+        let pool = name.unwrap_or("");
+        return dispatch_via_kernel(IocCmd::PoolStats, pool, None, json);
+    }
 
     // M2 gate: `--dev` runs the dispatch-table probe — issue all 58 `IocCmd`
     // variants against the device and assert the M2 classification (10

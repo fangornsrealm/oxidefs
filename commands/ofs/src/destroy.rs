@@ -9,7 +9,12 @@ use anyhow::Result;
 use oxidefs_core::{Error, Txg};
 use oxidefs_ioctl::{IocCmd, ZFS_IOC_DESTROY};
 
-use crate::common::{dispatch_via_fuse, engine_mode, validate_dataset_name, CommandDescriptor};
+use oxidefs_user::Nvlist;
+
+use crate::common::{
+    dispatch_via_fuse, dispatch_via_kernel, driver_is_kernel, engine_mode, kernel_unsupported,
+    validate_dataset_name, CommandDescriptor,
+};
 
 /// `ofs destroy <name> [-r|-R] [-f] [-d]`.
 pub fn run(
@@ -21,6 +26,19 @@ pub fn run(
     mount: Option<&str>,
 ) -> Result<()> {
     validate_dataset_name(name)?;
+
+    // M3 kernel driver (18_PLAN §4.1): `recursive` / `force` are read from
+    // the payload; `-d` (defer) has no kernel seam (the handler hardcodes
+    // `defer` false) and bails honestly (SKIP).
+    if driver_is_kernel() {
+        if defer {
+            kernel_unsupported("destroy -d");
+        }
+        let mut src = Nvlist::new();
+        src.set_bool("recursive", recursive);
+        src.set_bool("force", force);
+        return dispatch_via_kernel(IocCmd::Destroy, name, Some(&src), json);
+    }
 
     let payload = serde_json::json!({
         "name": name,

@@ -11,6 +11,10 @@
 use anyhow::{bail, Result};
 use oxidefs_core::pool::PoolConfig;
 use oxidefs_ioctl::IocCmd;
+use oxidefs_user::{
+    ioctl_call_on_with_src, is_unsupported_errno, resolve_driver, Driver, Nvlist, NvpairValue,
+    OXIDEFS_DEV,
+};
 use serde::{Deserialize, Serialize};
 
 /// A single control-plane command: the [`IocCmd`] name, its numeric
@@ -111,6 +115,206 @@ pub fn dispatch_via_fuse(cmd: IocCmd, desc: &CommandDescriptor, json: bool) -> R
         println!("{}", result.payload);
     }
     Ok(())
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// M3 driver option (18_PLAN §4.1): `--driver fuse|kernel|auto`.
+//
+// `fuse`   = the in-process control-plane path (engine mode / `--mount`)
+//            — "what works today", unchanged.
+// `kernel` = the in-kernel OxideFS module: the command is routed through
+//            `/dev/oxidefs` (the existing ioctl surface).
+// `auto`   = FUSE available? (`/dev/fuse`) → fuse; else the module loaded?
+//            (`/sys/module/oxidefs` + `/dev/oxidefs`) → kernel; else error.
+//
+// `init` is called once from `main` after arg parsing and caches the resolved
+// driver + device so every control verb can consult them without threading a
+// parameter through each `run()`.
+// ─────────────────────────────────────────────────────────────────────
+use std::sync::OnceLock;
+
+static DRIVER: OnceLock<Driver> = OnceLock::new();
+static KERNEL_DEV: OnceLock<String> = OnceLock::new();
+
+/// Resolve + cache the control-plane driver. `cli_driver` is the `--driver`
+/// flag; `cli_dev` is the `--dev` device override (else `/dev/oxidefs`).
+pub fn init(cli_driver: Option<&str>, cli_dev: Option<&str>) -> Result<()> {
+    let engine_mode = std::env::var_os("OFS_ROOT").is_some();
+    let spec = cli_driver
+        .map(|s| s.to_lowercase())
+        .or_else(|| std::env::var("OFS_DRIVER").ok().map(|s| s.to_lowercase()));
+    let spec = match spec.as_deref() {
+        Some("fuse") | Some("kernel") => spec,
+        _ if engine_mode => Some("fuse".to_string()),
+        other => other.map(str::to_string),
+    };
+    let driver = resolve_driver(spec.as_deref()).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let _ = DRIVER.set(driver);
+    let dev = cli_dev
+        .map(str::to_string)
+        .unwrap_or_else(|| OXIDEFS_DEV.to_string());
+    let _ = KERNEL_DEV.set(dev);
+    Ok(())
+}
+
+/// The resolved driver, if `init` has run and the spec resolved.
+pub fn driver() -> Option<Driver> {
+    DRIVER.get().copied()
+}
+
+/// True when the control plane is routed through the in-kernel module.
+pub fn driver_is_kernel() -> bool {
+    driver() == Some(Driver::Kernel)
+}
+
+/// The kernel device path (`--dev` override, else `/dev/oxidefs`).
+pub fn kernel_dev() -> &'static str {
+    KERNEL_DEV.get().map(String::as_str).unwrap_or(OXIDEFS_DEV)
+}
+
+/// M3 kernel dispatch: route one control-plane command through
+/// `/dev/oxidefs` (the existing ioctl surface) and render the reply.
+///
+/// `src` is the command payload (the `path` / `size` / `force` / `origin`
+/// nvlist the kernel handler reads); `None` for name-only commands.
+///
+/// Exit-code contract (the harness classifies on it):
+/// - **0** — the engine ran (a live dataset op, or a rendered read reply);
+/// - **99** — the kernel reports "not yet implemented" (`ENOTSUP` /
+///   `ENOSYS` / `ENOTTY`) → the harness records **SKIP** (the scope gap is
+///   reported, not hidden);
+/// - **1** — a real failure (missing dataset, `EBUSY`, `EIO`, …) → the
+///   harness records **FAIL**.
+pub fn dispatch_via_kernel(
+    cmd: IocCmd,
+    name: &str,
+    src: Option<&Nvlist>,
+    json: bool,
+) -> Result<()> {
+    let dst = dispatch_via_kernel_reply(cmd, name, src);
+    if json {
+        let out = serde_json::json!({
+            "command": cmd.to_string(),
+            "cmd_num": format!("0x{:06x}", cmd.to_u32()),
+            "device": kernel_dev(),
+            "result": nvlist_to_json(dst.as_ref()),
+        });
+        println!("{}", serde_json::to_string_pretty(&out)?);
+    } else if let Some(dst) = dst {
+        render_nvlist(&dst, 0);
+    }
+    Ok(())
+}
+
+/// Perform the kernel ioctl for `cmd`, applying the exit-code contract
+/// (**99** = `ENOTSUP`/`ENOSYS`/`ENOTTY` → harness **SKIP**; **1** = a real
+/// failure → harness **FAIL**), and return the decoded reply nvlist — for
+/// the verbs that render their reply in a C-parity shape rather than the
+/// generic `key: value` form.
+pub fn dispatch_via_kernel_reply(cmd: IocCmd, name: &str, src: Option<&Nvlist>) -> Option<Nvlist> {
+    let dev = kernel_dev();
+    // Pack the payload (native wire format the kernel's `src_nvlist()`
+    // decodes). The `Vec` outlives the ioctl call, so its pointer stays valid.
+    let src_bytes = src.map(Nvlist::pack);
+    match ioctl_call_on_with_src(dev, name, cmd, src_bytes.as_deref(), 256 * 1024) {
+        Ok((dst, cookie, _zc)) => {
+            if cookie != 0 {
+                // In-band engine errno (the adapter sets `zc_cookie` on
+                // failure even when the syscall itself returned cleanly).
+                if is_unsupported_errno(Some(cookie as i32)) {
+                    eprintln!(
+                        "ofs: {cmd}: not yet implemented on the kernel driver (errno {cookie})"
+                    );
+                    std::process::exit(99);
+                }
+                eprintln!("ofs: {cmd} via {dev} failed (errno {cookie})");
+                std::process::exit(1);
+            }
+            dst
+        }
+        Err(e) => {
+            if is_unsupported_errno(e.errno()) {
+                eprintln!(
+                    "ofs: {cmd}: not yet implemented on the kernel driver (errno {})",
+                    e.errno().unwrap_or(-1)
+                );
+                std::process::exit(99);
+            }
+            eprintln!("ofs: {cmd} via {dev} failed: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// The kernel driver cannot serve this CLI form (a `hold` / `release` /
+/// `promote` — no `IocCmd` at all —, a resume `send -t`, a recursive
+/// `snapshot -r`, a deferred `destroy -d`, …): report the same exit code
+/// (99) as a kernel-side `ENOTSUP` so the harness classifies the op
+/// **SKIP** rather than FAIL.
+pub fn kernel_unsupported(verb: &str) -> ! {
+    eprintln!("ofs: {verb}: not yet implemented on the kernel driver");
+    std::process::exit(99);
+}
+
+/// Render a reply nvlist as indented `key: value` lines (the human path for
+/// the kernel driver's read verbs).
+fn render_nvlist(nvl: &Nvlist, depth: usize) {
+    for (k, v) in nvl.iter() {
+        let pad = "  ".repeat(depth);
+        match v {
+            NvpairValue::String(s) => println!("{pad}{k}: {s}"),
+            NvpairValue::Bool(b) => println!("{pad}{k}: {b}"),
+            NvpairValue::U64(u) => println!("{pad}{k}: {u}"),
+            NvpairValue::I64(i) => println!("{pad}{k}: {i}"),
+            NvpairValue::StringArray(a) => println!("{pad}{k}: [{}]", a.join(", ")),
+            NvpairValue::U64Array(a) => println!(
+                "{pad}{k}: [{}]",
+                a.iter().map(u64::to_string).collect::<Vec<_>>().join(", ")
+            ),
+            NvpairValue::Nvlist(n) => {
+                println!("{pad}{k}:");
+                render_nvlist(n, depth + 1);
+            }
+            NvpairValue::NvlistArray(a) => {
+                println!("{pad}{k}: [{} items]", a.len());
+                for n in a {
+                    render_nvlist(n, depth + 1);
+                }
+            }
+            other => println!("{pad}{k}: <{:?}>", other),
+        }
+    }
+}
+
+/// Convert a reply nvlist to JSON (the `-j` path for the kernel driver's
+/// read verbs).
+fn nvlist_to_json(nvl: Option<&Nvlist>) -> serde_json::Value {
+    let Some(nvl) = nvl else {
+        return serde_json::Value::Null;
+    };
+    let mut map = serde_json::Map::new();
+    for (k, v) in nvl.iter() {
+        map.insert(k.to_string(), nvpair_to_json(v));
+    }
+    serde_json::Value::Object(map)
+}
+
+fn nvpair_to_json(v: &NvpairValue) -> serde_json::Value {
+    use serde_json::json;
+    match v {
+        NvpairValue::String(s) => json!(s),
+        NvpairValue::Bool(b) => json!(b),
+        NvpairValue::U64(u) => json!(u),
+        NvpairValue::I64(i) => json!(i),
+        NvpairValue::StringArray(a) => json!(a),
+        NvpairValue::U64Array(a) => json!(a),
+        NvpairValue::Nvlist(n) => nvlist_to_json(Some(n)),
+        NvpairValue::NvlistArray(a) => json!(a
+            .iter()
+            .map(|n| nvlist_to_json(Some(n)))
+            .collect::<Vec<_>>()),
+        other => json!(format!("<{:?}>", other)),
+    }
 }
 
 #[cfg(test)]

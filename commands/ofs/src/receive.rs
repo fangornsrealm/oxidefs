@@ -13,7 +13,12 @@ use oxidefs_core::dataset::ReceiveParams;
 use oxidefs_core::{Error, Txg};
 use oxidefs_ioctl::{IocCmd, ZFS_IOC_RECEIVE};
 
-use crate::common::{dispatch_via_fuse, engine_mode, validate_dataset_name, CommandDescriptor};
+use oxidefs_user::Nvlist;
+
+use crate::common::{
+    dispatch_via_fuse, dispatch_via_kernel, driver_is_kernel, engine_mode, kernel_unsupported,
+    validate_dataset_name, CommandDescriptor,
+};
 
 /// Engine mode: drive the real `zfs receive` (C `libzfs_sendrecv`'s
 /// receive path) over the registered pool
@@ -129,6 +134,24 @@ pub fn run(
 ) -> Result<()> {
     if let Some(t) = target {
         validate_dataset_name(t)?;
+    }
+
+    // M3 kernel driver (18_PLAN §4.1): the stream source is `path` (the
+    // `-i` file), `force` (C `-F`) and `resumable` (C `-s`); the target is
+    // `zc_name`. A stream over stdin (no `-i`) has no kernel seam and bails
+    // honestly (SKIP).
+    if driver_is_kernel() {
+        let Some(t) = target else {
+            kernel_unsupported("receive (no --target)");
+        };
+        let Some(file) = input else {
+            kernel_unsupported("receive (no -i stream file)");
+        };
+        let mut src = Nvlist::new();
+        src.set_string("path", file);
+        src.set_bool("force", force || overwrite);
+        src.set_bool("resumable", resumable);
+        return dispatch_via_kernel(IocCmd::Receive, t, Some(&src), json);
     }
 
     if engine_mode() {

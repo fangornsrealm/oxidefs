@@ -5,11 +5,21 @@ use oxidefs_core::pool::PoolConfig;
 use oxidefs_core::Error;
 use oxidefs_ioctl::{IocCmd, ZFS_IOC_POOL_DESTROY};
 
-use crate::common::{CommandDescriptor, dispatch_via_fuse, engine_mode};
+use crate::common::{
+    dispatch_via_fuse, dispatch_via_kernel, driver_is_kernel, engine_mode, CommandDescriptor,
+};
 
 pub(crate) fn cmd_destroy(name: &str, force: bool, json: bool, mount: Option<&str>) -> Result<()> {
     PoolConfig::validate_name(name)
         .map_err(|e| anyhow::anyhow!("invalid pool name '{name}': {e}"))?;
+
+    // M3 kernel driver (18_PLAN §4.1): route through `/dev/oxidefs`. The
+    // kernel's `handle_pool_destroy` reads `force` || `recursive`.
+    if driver_is_kernel() {
+        let mut src = oxidefs_user::Nvlist::new();
+        src.set_bool("force", force);
+        return dispatch_via_kernel(IocCmd::PoolDestroy, name, Some(&src), json);
+    }
 
     let desc = CommandDescriptor {
         command: IocCmd::PoolDestroy.to_string(),

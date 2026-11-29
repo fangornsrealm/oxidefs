@@ -6,7 +6,9 @@ use oxidefs_core::pool::PoolConfig;
 use oxidefs_core::Error;
 use oxidefs_ioctl::{IocCmd, ZFS_IOC_POOL_EXPORT};
 
-use crate::common::{dispatch_via_fuse, engine_mode, CommandDescriptor};
+use crate::common::{
+    dispatch_via_fuse, dispatch_via_kernel, driver_is_kernel, engine_mode, CommandDescriptor,
+};
 use crate::import::list_pool_devices;
 
 pub(crate) fn cmd_export(
@@ -20,6 +22,28 @@ pub(crate) fn cmd_export(
     json: bool,
     mount: Option<&str>,
 ) -> Result<()> {
+    // M3 kernel driver (18_PLAN §4.1): route through `/dev/oxidefs` — the
+    // kernel handler flushes, writes the `POOL_STATE_EXPORTED` labels, and
+    // detaches the pool. `-a` (list) has no kernel command.
+    if driver_is_kernel() {
+        if list {
+            bail!("opool export: -a (list) is not supported by the kernel driver");
+        }
+        if names.is_empty() {
+            bail!("opool export: no pool name supplied (use `opool export -a` to list)");
+        }
+        for n in names {
+            PoolConfig::validate_name(n)
+                .map_err(|e| anyhow::anyhow!("invalid pool name '{n}': {e}"))?;
+        }
+        for n in names {
+            let mut src = oxidefs_user::Nvlist::new();
+            src.set_bool("force", force);
+            dispatch_via_kernel(IocCmd::PoolExport, n, Some(&src), json)?;
+        }
+        return Ok(());
+    }
+
     if list {
         // Engine mode: with `-d`, list the importable candidates on that
         // device directory (`spa_tryimport` probe); without it, list the

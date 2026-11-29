@@ -12,7 +12,8 @@ use oxidefs_core::Txg;
 use oxidefs_ioctl::{IocCmd, ZFS_IOC_CREATE};
 
 use crate::common::{
-    dispatch_via_fuse, engine_mode, parse_volume_size, validate_dataset_name, CommandDescriptor,
+    dispatch_via_fuse, dispatch_via_kernel, driver_is_kernel, engine_mode, kernel_unsupported,
+    parse_volume_size, validate_dataset_name, CommandDescriptor,
 };
 use oxidefs_server::engine::{
     from_hex, zvol_default_volblocksize, zvol_volsize_to_reservation, ZioCrypt, WRAPPING_KEY_LEN,
@@ -110,6 +111,17 @@ pub fn run(args: CreateArgs<'_>) -> Result<()> {
         bail!("dataset name must not be empty");
     }
     validate_dataset_name(name)?;
+
+    // M3 kernel driver (18_PLAN §4.1): route the control plane through
+    // `/dev/oxidefs`. The kernel `Create` handler reads `zc_name` and
+    // ignores the payload; a volume (`--volume`) has no data plane to
+    // create in-kernel, so it bails honestly (SKIP).
+    if driver_is_kernel() {
+        if volume {
+            kernel_unsupported("create --volume");
+        }
+        return dispatch_via_kernel(IocCmd::Create, name, None, json);
+    }
 
     let typ = if volume {
         if size.is_none() {

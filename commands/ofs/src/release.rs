@@ -10,10 +10,15 @@
 use anyhow::Result;
 use oxidefs_core::Error;
 
-use crate::common::{engine_mode, validate_dataset_name};
+use crate::common::{driver_is_kernel, engine_mode, kernel_unsupported, validate_dataset_name};
 
 /// `ofs release [-r] <tag> <dataset>`.
 pub fn run(tag: &str, dataset: &str, recursive: bool) -> Result<()> {
+    // M3 kernel driver (18_PLAN §4.1): there is no kernel release `IocCmd`
+    // — the scope gap is reported (SKIP) rather than a spurious FAIL.
+    if driver_is_kernel() {
+        kernel_unsupported("release");
+    }
     if !engine_mode() {
         eprintln!("ofs: release is available in engine mode (set OFS_ROOT to the engine root)");
         std::process::exit(1);

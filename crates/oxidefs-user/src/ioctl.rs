@@ -85,8 +85,27 @@ pub fn ioctl_call_on(
     cmd: IocCmd,
     dst_size: usize,
 ) -> IoctlResult<(Option<Nvlist>, u64, ZfsCmd)> {
+    ioctl_call_on_with_src(dev, name, cmd, None, dst_size)
+}
+
+/// Like [`ioctl_call_on`] but also transmits a **source nvlist**
+/// (`zc_nvlist_src` / `zc_nvlist_src_size`): the packed `src` bytes are the
+/// command payload the kernel reads (e.g. `path` / `size` / `force` for
+/// `ZFS_IOC_POOL_CREATE`, `path` for `ZFS_IOC_VDEV_ADD`).
+///
+/// `src` is the output of [`Nvlist::pack`] (the native wire format the
+/// kernel's `src_nvlist()` decodes with `Nvlist::unpack`). Pass `None` for
+/// commands that carry no payload (the name-only read paths, or the M2
+/// dispatch probe). The buffer stays alive for the duration of the call.
+pub fn ioctl_call_on_with_src(
+    dev: &str,
+    name: &str,
+    cmd: IocCmd,
+    src: Option<&[u8]>,
+    dst_size: usize,
+) -> IoctlResult<(Option<Nvlist>, u64, ZfsCmd)> {
     let fd = open_dev(dev)?;
-    let result = ioctl_with_retry(fd, name, cmd, dst_size);
+    let result = ioctl_with_retry(fd, name, cmd, src, dst_size);
     close_fd(fd);
     result
 }
@@ -132,13 +151,33 @@ fn open_zfs() -> IoctlResult<i32> {
 }
 
 /// Performs an ioctl call with ENOMEM retry.
+///
+/// `src` (when `Some`) is the packed source-nvlist payload: it is pinned for
+/// the whole call and its pointer / length are staged into
+/// `zc_nvlist_src` / `zc_nvlist_src_size` so the kernel can `copy_from_user`
+/// it. `None` leaves the src fields zeroed (the "no input" state).
 fn ioctl_with_retry(
     fd: i32,
     name: &str,
     cmd: IocCmd,
+    src: Option<&[u8]>,
     initial_dst_size: usize,
 ) -> IoctlResult<(Option<Nvlist>, u64, ZfsCmd)> {
     let mut zc = ZfsCmd::new(name);
+    // The src payload pointer is staged into `zc_nvlist_src` / `zc_nvlist_src_size`
+    // so the kernel can `copy_from_user` it. The caller owns the buffer and
+    // keeps it alive for the whole `ioctl_call_on_with_src` call (the
+    // `src: Option<\u0026[u8]>` is a view into the caller's packed `Vec`), so
+    // the pointer stays valid across the `ioctl(2)` below. An empty / `None`
+    // payload leaves the src fields zeroed (the "no input" state).
+    let src_bytes = src.unwrap_or(&[]);
+    zc.zc_nvlist_src = if src_bytes.is_empty() {
+        0
+    } else {
+        src_bytes.as_ptr() as u64
+    };
+    zc.zc_nvlist_src_size = src_bytes.len() as u64;
+
     let mut dst_buf: Vec<u8> = vec![0u8; initial_dst_size];
     zc.zc_nvlist_dst = dst_buf.as_ptr() as u64;
     zc.zc_nvlist_dst_size = dst_buf.len() as u64;

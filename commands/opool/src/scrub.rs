@@ -6,7 +6,10 @@ use oxidefs_core::pool::PoolConfig;
 use oxidefs_core::Error;
 use oxidefs_ioctl::{IocCmd, ZFS_IOC_POOL_SCRUB};
 
-use crate::common::{dispatch_via_fuse, engine_err_text, engine_mode, CommandDescriptor};
+use crate::common::{
+    dispatch_via_fuse, dispatch_via_kernel, driver_is_kernel, engine_err_text, engine_mode,
+    kernel_unsupported, CommandDescriptor,
+};
 use crate::status::spa_pool_status;
 
 pub(crate) fn cmd_scrub(
@@ -24,6 +27,17 @@ pub(crate) fn cmd_scrub(
     PoolConfig::validate_name(name)
         .map_err(|e| anyhow::anyhow!("invalid pool name '{name}': {e}"))?;
     validate_scrub_flags(offline, resilver, wait, status, cancel, pause, resume)?;
+
+    // M3 kernel driver (18_PLAN §4.1): the kernel runs the full scrub
+    // synchronously (start + wait — C `zpool scrub -w` semantics), so the
+    // plain start and `-w` share one command; the control forms (`-s` / `-c`
+    // / `-p` / `-r`) and `-o` / `-T` have no kernel command.
+    if driver_is_kernel() {
+        if status || cancel || pause || resume || offline || resilver {
+            kernel_unsupported("scrub (control / offline / resilver forms)");
+        }
+        return dispatch_via_kernel(IocCmd::PoolScrub, name, None, json);
+    }
 
     // Engine path (C `zpool scrub`): a real start / wait / cancel / status on
     // the SPA pool. Prints nothing on success (matching C `zpool scrub`).

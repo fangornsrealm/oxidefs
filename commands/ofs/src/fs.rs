@@ -7,7 +7,9 @@ use anyhow::{bail, Result};
 use oxidefs_core::{Error, OxideResult, Txg};
 use std::ops::DerefMut;
 
-use crate::common::{engine_mode, parse_volume_size, validate_dataset_name};
+use crate::common::{
+    driver_is_kernel, engine_mode, kernel_unsupported, parse_volume_size, validate_dataset_name,
+};
 use crate::FsOp;
 
 /// Split a dataset-root-relative `path` into (parent, leaf): the parent is
@@ -147,6 +149,12 @@ fn fs_run(
 /// `ofs fs <op>` (engine mode).  The D04 data plane over a ZPL dataset vdev:
 /// one sub-command per VFS op.
 pub fn run(op: &FsOp) -> Result<()> {
+    // M3 kernel driver (18_PLAN §4.1): the ZPL data plane (the D04 `fs` ops)
+    // is FUSE-only — there is no kernel seam for it, so the scope gap is
+    // reported (SKIP) rather than a spurious FAIL.
+    if driver_is_kernel() {
+        kernel_unsupported("fs");
+    }
     if !engine_mode() {
         eprintln!("ofs: fs I/O is available in engine mode (set OFS_ROOT to the engine root)");
         std::process::exit(1);

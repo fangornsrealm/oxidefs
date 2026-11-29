@@ -26,6 +26,7 @@
 extern crate alloc;
 
 pub mod dataset;
+pub mod driver;
 pub mod ioctl;
 pub mod pool;
 
@@ -51,6 +52,13 @@ pub use ioctl::ioctl_call;
 /// Perform a single ioctl call against an explicit device path.
 pub use ioctl::ioctl_call_on;
 
+/// Perform a single ioctl call against an explicit device path, transmitting
+/// a packed source-nvlist payload (the `zc_nvlist_src` command arguments).
+pub use ioctl::ioctl_call_on_with_src;
+
+/// The M3 control-plane driver (`fuse` / `kernel`) + its auto-detect resolver.
+pub use driver::{is_unsupported_errno, resolve_driver, Driver, OXIDEFS_DEV};
+
 /// Query pool stats via `ZFS_IOC_POOL_STATS`.
 pub use ioctl::pool_stats;
 
@@ -70,7 +78,7 @@ pub use ioctl::dataset_info;
 pub use ioctl::pool_names;
 
 // Re-export the nvlist type so callers don't need a separate dependency.
-pub use oxidefs_nvpair::Nvlist;
+pub use oxidefs_nvpair::{Nvlist, NvpairValue};
 
 // Re-export the IocCmd enum for convenience.
 pub use oxidefs_ioctl::IocCmd;

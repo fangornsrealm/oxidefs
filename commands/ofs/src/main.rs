@@ -110,6 +110,16 @@ struct Cli {
     /// CLI emits `CommandDescriptor` JSON (backward-compatible mode).
     #[arg(long, global = true, value_name = "MOUNTPOINT")]
     mount: Option<String>,
+
+    /// The control-plane driver (M3): `fuse` (the in-process engine — the
+    /// default) or `kernel` (route through the in-kernel module, M3
+    /// 18_PLAN §4.1). `auto` probes `/dev/fuse` first, then the module.
+    #[arg(long, global = true, value_name = "DRIVER")]
+    driver: Option<String>,
+
+    /// The kernel device (M3; default `/dev/oxidefs`).
+    #[arg(long, global = true, value_name = "DEV")]
+    dev: Option<String>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -624,6 +634,12 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     if cli.debug {
         env_logger::Builder::from_env(env_logger::Env::new().default_filter_or("info")).init();
+    }
+    // M3 driver option: resolve + cache the control-plane driver once, before
+    // any verb dispatches (`--driver` flag > `OFS_DRIVER` env > `auto`).
+    if let Err(e) = common::init(cli.driver.as_deref(), cli.dev.as_deref()) {
+        eprintln!("ofs: {e:#}");
+        return ExitCode::FAILURE;
     }
     match dispatch(&cli) {
         Ok(()) => ExitCode::SUCCESS,

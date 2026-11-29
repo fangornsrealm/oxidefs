@@ -10,11 +10,25 @@ use oxidefs_core::dataset::{CloneInfo, SnapshotInfo};
 use oxidefs_core::{DatasetId, Error};
 use oxidefs_ioctl::{IocCmd, ZFS_IOC_CLONE};
 
-use crate::common::{dispatch_via_fuse, engine_mode, validate_dataset_name, CommandDescriptor};
+use oxidefs_user::Nvlist;
+
+use crate::common::{
+    dispatch_via_fuse, dispatch_via_kernel, driver_is_kernel, engine_mode, validate_dataset_name,
+    CommandDescriptor,
+};
 
 /// `ofs clone <snapshot> <clone>`.
 pub fn run(snapshot: &str, clone: &str, json: bool, mount: Option<&str>) -> Result<()> {
     validate_dataset_name(clone)?;
+
+    // M3 kernel driver (18_PLAN §4.1): the origin (must carry `@`) is passed
+    // under `origin`; the target is `zc_name`. An origin without `@` fails
+    // the kernel's `InvalidArgument` (a real error, C-parity rc 1).
+    if driver_is_kernel() {
+        let mut src = Nvlist::new();
+        src.set_string("origin", snapshot);
+        return dispatch_via_kernel(IocCmd::Clone, clone, Some(&src), json);
+    }
 
     // Engine path (C `zfs clone` — silent on success): active when
     // `OFS_ROOT` names the engine root.  C opens the origin first (the

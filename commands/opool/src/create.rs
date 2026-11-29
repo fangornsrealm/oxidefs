@@ -7,7 +7,9 @@ use oxidefs_core::pool::{PoolConfig, PoolCreateParams, VdevCreateSpec, VdevKind}
 use oxidefs_core::{Error, Txg};
 use oxidefs_ioctl::{IocCmd, ZFS_IOC_POOL_CREATE};
 
-use crate::common::{dispatch_via_fuse, engine_mode, CommandDescriptor};
+use crate::common::{
+    dispatch_via_fuse, dispatch_via_kernel, driver_is_kernel, engine_mode, CommandDescriptor,
+};
 
 /// Arguments for the `opool create` command handler.
 #[derive(Debug)]
@@ -87,6 +89,22 @@ pub(crate) fn cmd_create(args: CreateArgs<'_>) -> Result<()> {
 
     PoolConfig::validate_name(name)
         .map_err(|e| anyhow::anyhow!("invalid pool name '{name}': {e}"))?;
+
+    // M3 kernel driver (18_PLAN §4.1): route through `/dev/oxidefs`. The
+    // kernel backend opens a single vdev file (`path`) truncated to `size`,
+    // so the pre-created leg's size is stat'd from the filesystem (C reads
+    // the vdev size from the file itself, `fstat`).
+    if driver_is_kernel() {
+        let mut src = oxidefs_user::Nvlist::new();
+        if let Some(path) = paths.first() {
+            src.set_string("path", path);
+            if let Some(len) = std::fs::metadata(path).ok().map(|m| m.len()) {
+                src.set_u64("size", len);
+            }
+        }
+        src.set_bool("force", force);
+        return dispatch_via_kernel(IocCmd::PoolCreate, name, Some(&src), json);
+    }
 
     let desc = CommandDescriptor {
         command: IocCmd::PoolCreate.to_string(),

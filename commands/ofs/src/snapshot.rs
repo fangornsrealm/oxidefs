@@ -9,7 +9,10 @@ use anyhow::{bail, Result};
 use oxidefs_core::Error;
 use oxidefs_ioctl::{IocCmd, ZFS_IOC_SNAPSHOT};
 
-use crate::common::{dispatch_via_fuse, engine_mode, validate_dataset_name, CommandDescriptor};
+use crate::common::{
+    dispatch_via_fuse, dispatch_via_kernel, driver_is_kernel, engine_mode, kernel_unsupported,
+    validate_dataset_name, CommandDescriptor,
+};
 
 /// C `zfs snapshot` usage text (stderr on a malformed name, rc 2) —
 /// probed from live OpenZFS (the `snapshot` line is tab-indented).
@@ -28,6 +31,25 @@ pub fn run(
     }
     for n in names {
         validate_dataset_name(n)?;
+    }
+
+    // M3 kernel driver (18_PLAN §4.1): a single `head@tag` snapshot (the
+    // kernel `Snapshot` handler reads `zc_name` and ignores the payload);
+    // recursive (`-r`) has no kernel seam and bails honestly (SKIP).
+    if driver_is_kernel() {
+        if recursive {
+            kernel_unsupported("snapshot -r");
+        }
+        let n = &names[0];
+        let full = if n.contains('@') {
+            n.clone()
+        } else {
+            let Some(tag) = tag else {
+                kernel_unsupported("snapshot (no head@tag)");
+            };
+            format!("{n}@{tag}")
+        };
+        return dispatch_via_kernel(IocCmd::Snapshot, &full, None, json);
     }
 
     let snaps: Vec<String> = names
