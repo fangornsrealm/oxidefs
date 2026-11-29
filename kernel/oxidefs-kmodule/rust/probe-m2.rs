@@ -132,11 +132,14 @@ use core::ptr::NonNull;
 
 use oxidefs_core::{OxideResult, Txg};
 use oxidefs_kernel::blockio::{BlockIo, BlockIoError};
+use oxidefs_kernel::linux::LinuxTime;
+use oxidefs_kernel::sync::Arc;
+use oxidefs_kernel::time::TimeSource;
 use oxidefs_kernel::{entropy_arc, SplitMixEntropy};
 use oxidefs_kmod_adapter::dispatch::PoolBackend;
 use oxidefs_kmod_adapter::wire::ZfsCmdWire;
-use oxidefs_kmod_adapter::{ArcCache, DslExecutor, DslPool, Nvlist};
-use oxidefs_zfs::io::BlockIoExecutor;
+use oxidefs_kmod_adapter::{Nvlist, Spa};
+use oxidefs_zfs::vdev::VdevKind;
 
 type EngineError = oxidefs_core::Error;
 
@@ -216,10 +219,11 @@ extern "C" {
 /// The `PoolBackend` for the module (mirrors `OxidefsKernelBackend`).
 struct KernelBackendProbe {
     root: String,
+    time: LinuxTime,
 }
 
 impl PoolBackend for KernelBackendProbe {
-    fn create_pool(&self, name: &str, vdev_spec: &Nvlist, txg: Txg) -> OxideResult<DslPool> {
+    fn create_pool(&self, name: &str, vdev_spec: &Nvlist) -> OxideResult<Spa> {
         let path = match vdev_spec.get_string("path") {
             Some(p) => p.to_string(),
             None => format!("{}/{}.vdev", self.root, name),
@@ -234,33 +238,64 @@ impl PoolBackend for KernelBackendProbe {
             }
         }
         let io = VdevFile(file);
-        let exec = DslExecutor::new(BlockIoExecutor::new(Box::new(io)));
-        DslPool::create(
+        let dev = Arc::from_concrete(Arc::new(io));
+        let leaves = alloc::vec![(path, VdevKind::File, dev, vdev_size)];
+        Spa::create(
             name,
-            vdev_size,
-            ArcCache::new(1 << 20),
-            exec,
+            leaves,
+            &self.time,
             entropy_arc(SplitMixEntropy::default()),
-            txg,
         )
     }
 
-    fn open_pool(&self, name: &str, vdev_spec: &Nvlist, txg: Txg) -> OxideResult<DslPool> {
+    fn open_pool(&self, name: &str, vdev_spec: &Nvlist, force: bool) -> OxideResult<Spa> {
         let path = match vdev_spec.get_string("path") {
             Some(p) => p.to_string(),
             None => format!("{}/{}.vdev", self.root, name),
         };
+        let vdev_size = vdev_spec.get_u64("size").unwrap_or(128 << 20);
         let file = unsafe { oxidefs_vdev_open(path.as_ptr() as *const core::ffi::c_char, 0) };
         let file = non_null(file)?;
         let io = VdevFile(file);
-        let exec = DslExecutor::new(BlockIoExecutor::new(Box::new(io)));
-        DslPool::open(
-            name,
-            ArcCache::new(1 << 20),
-            exec,
-            txg,
+        let dev = Arc::from_concrete(Arc::new(io));
+        Spa::import_opts(
+            alloc::vec![(path, dev, vdev_size)],
+            None,
+            None,
+            force,
             entropy_arc(SplitMixEntropy::default()),
         )
+    }
+
+    fn probe_pool(&self, vdev_spec: &Nvlist) -> OxideResult<alloc::vec::Vec<Nvlist>> {
+        let path = vdev_spec
+            .get_string("path")
+            .ok_or(EngineError::InvalidArgument)?
+            .to_string();
+        let vdev_size = vdev_spec.get_u64("size").unwrap_or(128 << 20);
+        let file = unsafe { oxidefs_vdev_open(path.as_ptr() as *const core::ffi::c_char, 0) };
+        let file = non_null(file)?;
+        let io = VdevFile(file);
+        let dev = Arc::from_concrete(Arc::new(io));
+        Spa::tryimport(alloc::vec![(path, dev, vdev_size)])
+    }
+
+    fn open_vdev(&self, path: &str) -> OxideResult<(Arc<dyn BlockIo>, u64)> {
+        // C `vdev_file_open` (add / attach leg): existing file, no
+        // truncation (a leg that already carries a pool label keeps it);
+        // size = the file's actual size (C reads it from the file).
+        let file = unsafe { oxidefs_vdev_open(path.as_ptr() as *const core::ffi::c_char, 0) };
+        let file = non_null(file).map_err(|_| EngineError::NotFound)?;
+        let size = unsafe { oxidefs_vdev_size(file.as_ptr()) };
+        if size <= 0 {
+            oxidefs_vdev_close(file.as_ptr());
+            return Err(EngineError::NotFound);
+        }
+        Ok((Arc::from_concrete(Arc::new(VdevFile(file))), size as u64))
+    }
+
+    fn time(&self) -> &dyn TimeSource {
+        &self.time
     }
 }
 
@@ -271,6 +306,7 @@ fn non_null(file: *mut core::ffi::c_void) -> OxideResult<NonNull<core::ffi::c_vo
 extern "C" {
     fn oxidefs_vdev_open(path: *const core::ffi::c_char, create: u32) -> *mut core::ffi::c_void;
     fn oxidefs_vdev_truncate(file: *mut core::ffi::c_void, len: i64) -> i32;
+    fn oxidefs_vdev_size(file: *mut core::ffi::c_void) -> i64;
 }
 
 // ── 7. the adapter dispatch entry (mirrors step 6 of dispatch) ──────────

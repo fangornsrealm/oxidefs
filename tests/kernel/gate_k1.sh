@@ -5,7 +5,7 @@
 #   1. `insmod oxidefs.ko` succeeds and `/dev/oxidefs` is present.
 #   2. `opool status` still works via `/dev/zfs` with the module loaded.
 #   3. `opool status --dev /dev/oxidefs` → all 58 `IocCmd` variants return
-#      their M2-class errno (10 implemented → errno != ENOSYS; 34
+#      their M2-class errno (25 implemented → errno != ENOSYS; 19
 #      registered-not-implemented → ENOTSUP 95; 14 unregistered → ENOTTY 25).
 #
 # Root is required; the script re-execs itself under sudo if needed.
@@ -41,6 +41,21 @@ if [[ ! -x $OPOOL ]]; then
         echo "gate_k1: building opool (cargo build -p opool)"
         (cd "$ROOT" && cargo build -p opool) || fail "cargo build -p opool"
     fi
+fi
+
+# ── Hygiene: no GOTPCREL relocations (relocation-model=static preserved) ─
+# `R_X86_64_GOTPCREL` is what `-Crelocation-model=pic` emits for `&dyn Trait`
+# vtable halves, and the kernel's `apply_relocations()` rejects it ("Invalid
+# module format" / "Unknown rela relocation"). A non-zero count means the
+# `pic` re-introduction regressed back in — fail before insmod.
+echo "=== Hygiene: oxidefs.ko carries no GOTPCREL relocations ==="
+GOTPCREL="$(readelf -rW "$MOD" 2>/dev/null | grep -c 'GOTPCREL' || true)"
+GOTPCREL="${GOTPCREL:-0}"
+if [[ $GOTPCREL -eq 0 ]]; then
+    pass "no R_X86_64_GOTPCREL relocations (relocation-model=static preserved)"
+else
+    readelf -rW "$MOD" 2>/dev/null | grep 'GOTPCREL' | head
+    fail "$GOTPCREL GOTPCREL relocation(s) in $MOD — -Crelocation-model=pic was re-introduced (the kernel's apply_relocations() rejects them)"
 fi
 
 # ── Reset to a clean state so gate 1 exercises a real insmod ───────────
@@ -86,7 +101,7 @@ fi
 
 OK_COUNT="$(grep -c ' ok$' "$OUT" || true)"
 if [[ $OK_COUNT -eq 58 ]]; then
-    pass "58/58 commands returned their M2-class errno (10 implemented / 34 ENOTSUP / 14 ENOTTY)"
+    pass "58/58 commands returned their M2-class errno (25 implemented / 19 ENOTSUP / 14 ENOTTY)"
 else
     show "$OUT"
     fail "only $OK_COUNT/58 commands returned their M2-class errno"

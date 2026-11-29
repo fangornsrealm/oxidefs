@@ -61,7 +61,7 @@ EXT="$EXT --extern oxidefs_kmod_adapter=$OUT/liboxidefs_kmod_adapter.rlib"
     -L "$CACHE/rust/" -L "$OUT" -L "$OUT/host/target/release/deps" \
     --crate-type rlib -Zunstable-options \
     -Cpanic=abort -Cembed-bitcode=n -Ccodegen-units=1 \
-    -Crelocation-model=static -Ccode-model=kernel -Cno-redzone=y -O \
+    -Crelocation-model=pic -Ccode-model=kernel -Cno-redzone=y -O \
     --cfg MODULE --cfg "kmod_kver_major=\"$MAJOR\"" --cfg "kmod_kver_minor=\"$MINOR\"" \
     $EXT \
     --extern kernel --extern pin_init \

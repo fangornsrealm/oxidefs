@@ -3,35 +3,45 @@
 //! M2 platform backend: the `PoolBackend` implementation for the kernel
 //! module (`44_PLAN_KMOD_ENGINE.md` §2.2).
 //!
-//! Two types, both thin over the C shim in `backend.c`:
+//! Three types, all thin over the C shim in `backend.c`:
 //!
 //! - [`KernelVdev`] — a `BlockIo` over an opaque C-shim vdev file handle
 //!   (`filp_open` / `kernel_read` / `kernel_write` / `vfs_fsync` / `fput`).
 //!   The handle is a raw pointer; dropping the `KernelVdev` closes the
 //!   file. `Send + Sync` because the kernel file is reference-counted and
 //!   the engine may use a pool from any thread (the engine invariant is a
-//!   `Send + Sync` `DslPool`).
+//!   `Send + Sync` `Spa`).
 //! - [`OxidefsKernelBackend`] — the `PoolBackend`: `create_pool` opens the
-//!   vdev (creating + extending it), `open_pool` opens it, and both hand a
-//!   `DslPool` to the adapter's registry (the engine's `BlockIoExecutor` /
-//!   `DslExecutor` chain over this `BlockIo`).
+//!   vdev (creating + extending it), `open_pool` opens it, and `probe_pool`
+//!   label-scans it — all over `Spa::create` / `Spa::import_opts` /
+//!   `Spa::tryimport` (the `Spa` owns the labels + vdev tree + dataset
+//!   layer `spa.dsl`, and is registered in the adapter's registry).
+//! - [`oxidefs_kernel::linux::LinuxTime`] — the `TimeSource` the pool-level
+//!   verbs that stamp on-disk timestamps (`Spa::export` labels, scrub
+//!   start/end) read through `PoolBackend::time` (in-kernel: the
+//!   `ktime_get_*_ns` shims in `ktime_shim.c`).
 //!
 //! The vdev path is `{root}/{pool}.vdev`, where `root` is the `vdev_root`
 //! module parameter (read once at module init, through the stable
 //! `oxidefs_vdev_root_path` accessor); a create/import nvlist with an
 //! explicit `path` string key overrides it (mirroring the host test
-//! backend and the C reference's `path` handling).
+//! backend and the C reference's `path` handling). `probe_pool` has no
+//! pool name, so its nvlist must carry an explicit `path`.
 
-use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
 
-use oxidefs_core::{Error as EngineError, OxideResult, Txg};
+use oxidefs_core::{Error as EngineError, OxideResult};
 use oxidefs_kernel::blockio::{BlockIo, BlockIoError};
+use oxidefs_kernel::linux::LinuxTime;
+use oxidefs_kernel::sync::Arc;
+use oxidefs_kernel::time::TimeSource;
 use oxidefs_kernel::{entropy_arc, SplitMixEntropy};
 use oxidefs_kmod_adapter::dispatch::PoolBackend;
-use oxidefs_kmod_adapter::{ArcCache, DslExecutor, DslPool, Nvlist};
-use oxidefs_zfs::io::BlockIoExecutor;
+use oxidefs_kmod_adapter::{Nvlist, Spa};
+use oxidefs_zfs::vdev::VdevKind;
 
 // ─────────────────────────────────────────────────────────────────────
 // C-shim surface (defined in `backend.c`; see that file for the semantics)
@@ -53,6 +63,7 @@ extern "C" {
     ) -> isize;
     fn oxidefs_vdev_fsync(file: *mut core::ffi::c_void) -> i32;
     fn oxidefs_vdev_truncate(file: *mut core::ffi::c_void, len: i64) -> i32;
+    fn oxidefs_vdev_size(file: *mut core::ffi::c_void) -> i64;
     fn oxidefs_vdev_close(file: *mut core::ffi::c_void);
     fn oxidefs_vdev_root_path() -> *const core::ffi::c_char;
 }
@@ -65,7 +76,7 @@ extern "C" {
 /// returned by `oxidefs_vdev_open`).
 ///
 /// `Send + Sync` (a kernel file is reference-counted; the engine may touch
-/// a pool from any thread — the engine's `DslPool` invariant). Dropping
+/// a pool from any thread — the engine's `Spa` invariant). Dropping
 /// the handle closes the file.
 pub struct KernelVdev(core::ptr::NonNull<core::ffi::c_void>);
 
@@ -131,12 +142,16 @@ impl BlockIo for KernelVdev {
 pub struct OxidefsKernelBackend {
     /// The `vdev_root` module parameter (read once at module init).
     root: String,
+    /// The module's wall-clock / monotonic source (`ktime_get_*_ns`), the
+    /// `TimeSource` the pool-level verbs stamp on-disk timestamps with.
+    time: LinuxTime,
 }
 
 impl core::fmt::Debug for OxidefsKernelBackend {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("OxidefsKernelBackend")
             .field("root", &self.root)
+            .field("time", &self.time)
             .finish()
     }
 }
@@ -155,7 +170,10 @@ impl OxidefsKernelBackend {
                 core::ffi::CStr::from_ptr(p).to_string_lossy().into_owned()
             }
         };
-        Self { root }
+        Self {
+            root,
+            time: LinuxTime::new(),
+        }
     }
 }
 
@@ -163,23 +181,27 @@ fn non_null(file: *mut core::ffi::c_void) -> OxideResult<core::ptr::NonNull<core
     core::ptr::NonNull::new(file).ok_or(EngineError::Io)
 }
 
-impl PoolBackend for OxidefsKernelBackend {
-    fn create_pool(&self, name: &str, vdev_spec: &Nvlist, txg: Txg) -> OxideResult<DslPool> {
-        // The vdev path: the explicit `path` key wins, else `{root}/{pool}.vdev`.
-        let path = match vdev_spec.get_string("path") {
-            Some(p) => p.to_string(),
-            None => {
-                // No `vdev_root` and no explicit path: fail early (the
-                // documented contract). Proceeding would open `/{pool}.vdev`
-                // on the host rootfs and run the full engine create path —
-                // whose label-init frame (768 KiB) exceeds the kernel
-                // 16 KiB task stack and would oops.
-                if self.root.is_empty() {
-                    return Err(EngineError::Io);
-                }
-                format!("{}/{}.vdev", self.root, name)
+/// Resolve the vdev path for a named pool: an explicit `path` key in the
+/// nvlist wins, else `{root}/{pool}.vdev` (an empty `root` and no explicit
+/// path fail early — the documented contract; proceeding would open
+/// `/{pool}.vdev` on the host rootfs and run the full engine path, whose
+/// deep frames exceed the kernel 16 KiB task stack and would oops).
+fn vdev_path(root: &str, name: Option<&str>, vdev_spec: &Nvlist) -> OxideResult<String> {
+    match vdev_spec.get_string("path") {
+        Some(p) => Ok(p.to_string()),
+        None => {
+            let name = name.ok_or(EngineError::InvalidArgument)?;
+            if root.is_empty() {
+                return Err(EngineError::Io);
             }
-        };
+            Ok(format!("{}/{}.vdev", root, name))
+        }
+    }
+}
+
+impl PoolBackend for OxidefsKernelBackend {
+    fn create_pool(&self, name: &str, vdev_spec: &Nvlist) -> OxideResult<Spa> {
+        let path = vdev_path(&self.root, Some(name), vdev_spec)?;
         let vdev_size = vdev_spec.get_u64("size").unwrap_or(128 << 20);
 
         let file = unsafe { oxidefs_vdev_open(path.as_ptr() as *const core::ffi::c_char, 1) };
@@ -192,40 +214,68 @@ impl PoolBackend for OxidefsKernelBackend {
         }
 
         let io = KernelVdev(file);
-        let exec = DslExecutor::new(BlockIoExecutor::new(Box::new(io)));
-        DslPool::create(
+        let dev = Arc::from_concrete(Arc::new(io));
+        let leaves = vec![(path, VdevKind::File, dev, vdev_size)];
+        // The entropy source (Component 4): the deterministic
+        // `SplitMixEntropy` fixture (C draws from `random_get_pseudo_bytes`;
+        // the oracle masks the values).
+        Spa::create(
             name,
-            vdev_size,
-            ArcCache::new(1 << 20),
-            exec,
+            leaves,
+            &self.time,
             entropy_arc(SplitMixEntropy::default()),
-            txg,
         )
     }
 
-    fn open_pool(&self, name: &str, vdev_spec: &Nvlist, txg: Txg) -> OxideResult<DslPool> {
-        let path = match vdev_spec.get_string("path") {
-            Some(p) => p.to_string(),
-            None => {
-                // Same early-fail contract as `create_pool` (see there).
-                if self.root.is_empty() {
-                    return Err(EngineError::Io);
-                }
-                format!("{}/{}.vdev", self.root, name)
-            }
-        };
+    fn open_pool(&self, name: &str, vdev_spec: &Nvlist, force: bool) -> OxideResult<Spa> {
+        let path = vdev_path(&self.root, Some(name), vdev_spec)?;
+        let vdev_size = vdev_spec.get_u64("size").unwrap_or(128 << 20);
 
         let file = unsafe { oxidefs_vdev_open(path.as_ptr() as *const core::ffi::c_char, 0) };
         let file = non_null(file)?;
 
         let io = KernelVdev(file);
-        let exec = DslExecutor::new(BlockIoExecutor::new(Box::new(io)));
-        DslPool::open(
-            name,
-            ArcCache::new(1 << 20),
-            exec,
-            txg,
+        let dev = Arc::from_concrete(Arc::new(io));
+        Spa::import_opts(
+            vec![(path, dev, vdev_size)],
+            None,
+            None,
+            force,
             entropy_arc(SplitMixEntropy::default()),
         )
+    }
+
+    fn probe_pool(&self, vdev_spec: &Nvlist) -> OxideResult<Vec<Nvlist>> {
+        // A probe has no pool name: the nvlist must name the vdev explicitly
+        // (`{root}/{pool}.vdev` has no name to derive it from).
+        let path = vdev_path(&self.root, None, vdev_spec)?;
+        let vdev_size = vdev_spec.get_u64("size").unwrap_or(128 << 20);
+
+        let file = unsafe { oxidefs_vdev_open(path.as_ptr() as *const core::ffi::c_char, 0) };
+        let file = non_null(file)?;
+
+        let io = KernelVdev(file);
+        let dev = Arc::from_concrete(Arc::new(io));
+        Spa::tryimport(vec![(path, dev, vdev_size)])
+    }
+
+    fn open_vdev(&self, path: &str) -> OxideResult<(Arc<dyn BlockIo>, u64)> {
+        // C `vdev_file_open` (add / attach leg): the file must already
+        // exist (C never creates on add) and is opened without
+        // truncation — a leg that already carries a pool label keeps it
+        // (the engine's in-use check reads it back); the size is the
+        // file's actual size (C reads it from the file, `fstat`).
+        let file = unsafe { oxidefs_vdev_open(path.as_ptr() as *const core::ffi::c_char, 0) };
+        let file = non_null(file).map_err(|_| EngineError::NotFound)?;
+        let size = unsafe { oxidefs_vdev_size(file.as_ptr()) };
+        if size <= 0 {
+            unsafe { oxidefs_vdev_close(file.as_ptr()) };
+            return Err(EngineError::NotFound);
+        }
+        Ok((Arc::from_concrete(Arc::new(KernelVdev(file))), size as u64))
+    }
+
+    fn time(&self) -> &dyn TimeSource {
+        &self.time
     }
 }

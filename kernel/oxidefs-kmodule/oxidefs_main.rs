@@ -436,8 +436,16 @@ fn engine_dispatch(name: &str, cmd: u32, arg: usize) -> Result<isize> {
         wire.set_nvlist_dst(dst_buf.as_ptr() as u64, dst_cap as u64);
     }
 
-    // The engine call (the 10 implemented commands run; the registered rest
-    // return `NotSupported` -> the `ENOTSUP` errno below).
+    // The engine call (the 16 implemented commands run; the registered rest
+    // return `-ENOTSUP` below). `dispatch` returns `0` on success or the
+    // **negative kernel errno** on failure — the `Error` (including its
+    // free-text `Other(String)` payload) was mapped to its errno and
+    // dropped **inside the adapter crate**, so nothing heap-pointer-
+    // carrying crosses the crate boundary for this module to drop. (The
+    // previous `OxideResult<()>` return let the consumer drop the `Error`;
+    // with the module frame near the 16 KiB `THREAD_SIZE` budget that was
+    // refactored away. The Gate-3 oops itself was a kernel-stack overflow,
+    // not a codegen bug — see `probes/drop_probe/RUSTC_BUG_REPORT.md`.)
     let result = oxidefs_kmod_adapter::dispatch::dispatch(
         ctx_slot(),
         backend_slot(),
@@ -446,40 +454,37 @@ fn engine_dispatch(name: &str, cmd: u32, arg: usize) -> Result<isize> {
         oxidefs_core::Txg::MINIMUM,
     );
 
-    match result {
-        Ok(()) => {
-            let reply_len = wire.nvlist_dst_size() as usize;
-            if dst_cap > 0 {
-                compat::uaccess::write_dyn(user_dst as usize, &dst_buf[..reply_len])?;
-            }
-            // Success: `zc_cookie` 0 (the client protocol), and the user
-            // `zc_nvlist_dst` restored (the wire points at the kernel
-            // buffer; the struct is about to be written back).
-            wire.set_cookie(0);
-            if dst_cap > 0 {
-                wire.set_nvlist_dst(user_dst, wire.nvlist_dst_size());
-            }
-            // Write the whole struct back to user space (the wire is
-            // heap-resident — no 13744-byte value on the stack).
-            compat::uaccess::write_dyn(arg, wire.as_bytes())?;
-            oxlog!(dbg, "ioctl: {name} (0x{:06x}) ok", cmd);
-            Ok(0)
+    if result >= 0 {
+        let reply_len = wire.nvlist_dst_size() as usize;
+        if dst_cap > 0 {
+            compat::uaccess::write_dyn(user_dst as usize, &dst_buf[..reply_len])?;
         }
-        Err(e) => {
-            let errno = oxidefs_kmod_adapter::errno::errno_of(&e);
-            oxlog!(warn, "ioctl: {name} (0x{:06x}) -> errno {errno}", cmd);
-            // The real errno is `zc_cookie` (the client protocol); on
-            // `NoSpaceLeft` the wire's `zc_nvlist_dst_size` already reports
-            // the *needed* size for the client's grow-and-retry path.
-            wire.set_cookie(errno.unsigned_abs() as u64);
-            if dst_cap > 0 {
-                wire.set_nvlist_dst(user_dst, wire.nvlist_dst_size());
-            }
-            // Best-effort write-back: the errno returned below is
-            // authoritative (the C path has the same precedence).
-            let _ = compat::uaccess::write_dyn(arg, wire.as_bytes());
-            Err(compat::err::from_errno(errno))
+        // Success: `zc_cookie` 0 (the client protocol), and the user
+        // `zc_nvlist_dst` restored (the wire points at the kernel
+        // buffer; the struct is about to be written back).
+        wire.set_cookie(0);
+        if dst_cap > 0 {
+            wire.set_nvlist_dst(user_dst, wire.nvlist_dst_size());
         }
+        // Write the whole struct back to user space (the wire is
+        // heap-resident — no 13744-byte value on the stack).
+        compat::uaccess::write_dyn(arg, wire.as_bytes())?;
+        oxlog!(dbg, "ioctl: {name} (0x{:06x}) ok", cmd);
+        Ok(0)
+    } else {
+        let errno = result;
+        oxlog!(warn, "ioctl: {name} (0x{:06x}) -> errno {errno}", cmd);
+        // The real errno is `zc_cookie` (the client protocol); on
+        // `NoSpaceLeft` the wire's `zc_nvlist_dst_size` already reports
+        // the *needed* size for the client's grow-and-retry path.
+        wire.set_cookie(errno.unsigned_abs() as u64);
+        if dst_cap > 0 {
+            wire.set_nvlist_dst(user_dst, wire.nvlist_dst_size());
+        }
+        // Best-effort write-back: the errno returned below is
+        // authoritative (the C path has the same precedence).
+        let _ = compat::uaccess::write_dyn(arg, wire.as_bytes());
+        Err(compat::err::from_errno(errno))
     }
 }
 

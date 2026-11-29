@@ -107,7 +107,9 @@ pub use errno::{
     ENOSPC, ENOSYS, ENOTDIR, ENOTEMPTY, ENOTSUP, ENOTTY, ENXIO, EPERM, EPIPE, EPROTONOSUPPORT,
     EROFS, ESTALE, ETIMEDOUT,
 };
-pub use fdio::{FdIo, FdIoError};
+#[cfg(not(feature = "no_std"))]
+pub use fdio::FileFdIo;
+pub use fdio::{fdio_from_concrete, FdIo, FdIoError};
 pub use features::KernelFeatures;
 pub use log::KernelLogger;
 pub use mem::MemAllocator;

@@ -53,6 +53,7 @@
 #include <linux/types.h>
 #include <linux/errno.h>
 #include <linux/slab.h>
+#include <linux/printk.h>
 #include <linux/fs.h>
 #include <linux/file.h>
 #include <linux/fcntl.h>
@@ -263,13 +264,35 @@ void *oxidefs_kmalloc(size_t size, size_t align)
 /**
  * oxidefs_kfree - release an `oxidefs_kmalloc` pointer.
  * @ptr: the aligned pointer `oxidefs_kmalloc` returned (or NULL).
+ *
+ * Defense in depth: a valid payload pointer is a kernel pointer (always
+ * above the user range, i.e. `>= PAGE_SIZE`) and 8-byte aligned
+ * (`kmalloc`'s own minimum alignment — the raw pointer `oxidefs_kmalloc`
+ * aligns on top of, with an offset that preserves it). A garbage value
+ * here means an upstream pointer was corrupted — exactly what the
+ * rustc 1.98.1 / LLVM 22.1.2 codegen miscompile produced: a byte-skip
+ * copy of the reply `Nvlist` dropped the odd bytes of its `{cap, ptr}`
+ * head, and the `Vec` drop glue then tried to free the corrupted
+ * pointer. See
+ * `tests/kernel/rustc-softfloat-miscompile/RUSTC_BUG_REPORT.md` for the
+ * full analysis and `rust/build-libs.sh` (`-C target-feature=-soft-float`)
+ * for the workaround. This guard logs and drops such values instead of
+ * dereferencing them and taking the machine down in `kfree`.
  */
 void oxidefs_kfree(void *ptr)
 {
 	struct ox_kmalloc_hdr *hdr;
+	unsigned long p;
 
 	if (!ptr)
 		return;
+
+	p = (unsigned long)ptr;
+	if (p < PAGE_SIZE || (p & 0x7)) {
+		pr_err("oxidefs: refusing to free invalid pointer %px (upstream pointer corruption)\n", ptr);
+		return;
+	}
+
 	hdr = (struct ox_kmalloc_hdr *)ptr - 1;
 	kfree(hdr->raw);
 }
@@ -353,6 +376,19 @@ int oxidefs_vdev_truncate(struct file *file, loff_t len)
 	pos = len - 1;
 	n = kernel_write(file, &zero, 1, &pos);
 	return (n == 1) ? 0 : -EIO;
+}
+
+/**
+ * oxidefs_vdev_size - the vdev file's current size in bytes.
+ * @file: the open vdev.
+ *
+ * C reads a vdev's size from the file itself (`fstat`); in-kernel the
+ * module-safe accessor is the inode's size (an `i_size_read` inline —
+ * no `fstat` needed).
+ */
+loff_t oxidefs_vdev_size(struct file *file)
+{
+	return i_size_read(file_inode(file));
 }
 
 /**

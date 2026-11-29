@@ -1577,7 +1577,13 @@ impl Spa {
             if self.fanout_legs.iter().any(|f| Arc::ptr_eq(f, dst)) {
                 continue; // already up to date
             }
-            let data_size = dst_psize.saturating_sub(VDEV_LABEL_START_SIZE);
+            // The copy region is the **intersection** of both legs' data
+            // regions: a destination leg larger than the source must not
+            // make the copy read past the source's end (C copies the
+            // source's data region — the new leg's surplus stays
+            // unallocated).
+            let data_size =
+                core::cmp::min(source.1, *dst_psize).saturating_sub(VDEV_LABEL_START_SIZE);
             resilver_full_region(&source.0, dst, VDEV_LABEL_START_SIZE, data_size)
                 .map_err(zio_err)?;
         }

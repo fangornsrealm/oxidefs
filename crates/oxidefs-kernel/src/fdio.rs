@@ -21,8 +21,12 @@
 
 use core::fmt;
 
+use crate::sync::{Arc, ArcInner};
+
 #[cfg(not(feature = "no_std"))]
 use std::collections::BTreeMap;
+#[cfg(not(feature = "no_std"))]
+use std::io::{Read, Write};
 #[cfg(not(feature = "no_std"))]
 use std::sync::Mutex;
 #[cfg(not(feature = "no_std"))]
@@ -393,6 +397,163 @@ impl<I: FdIo> FdIo for Limiting<I> {
     }
     fn write(&self, fd: u64, buf: &[u8]) -> Result<usize, FdIoError> {
         self.inner.write(fd, buf)
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// `Arc<dyn FdIo>` (trait-object streaming seam)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Blanket `FdIo` implementation for an `Arc<dyn FdIo>`: delegates to the
+/// boxed backend. This lets a streaming seam be stored as
+/// `Arc<dyn FdIo>` and then handed around / shared without re-erasing on
+/// every call.
+impl FdIo for Arc<dyn FdIo> {
+    fn read(&self, fd: u64, buf: &mut [u8]) -> Result<usize, FdIoError> {
+        (**self).read(fd, buf)
+    }
+    fn write(&self, fd: u64, buf: &[u8]) -> Result<usize, FdIoError> {
+        (**self).write(fd, buf)
+    }
+}
+
+/// Coerce a concrete `Arc<T: FdIo>` into an `Arc<dyn FdIo>` without a heap
+/// copy.
+///
+/// The kernel `Arc` does not implement `CoerceUnsized`, so the conversion
+/// reinterprets the shared allocation through its raw pointer. This is
+/// **sound for any pointee alignment** (not just pointer-aligned types)
+/// because the soundness does not depend on `ArcInner<T>` and
+/// `ArcInner<dyn FdIo>` having identical layouts:
+///
+/// * `ArcInner` stores the exact [`core::alloc::Layout`] the allocation was
+///   made with as a fixed-size field *ahead of* the unsized `data` field
+///   (`ArcInner::layout`). That field sits at the same byte offset in every
+///   `ArcInner<…>` instantiation (concrete and trait-object alike), so the
+///   `Arc<dyn FdIo>` that takes over the raw pointer reads back the layout
+///   the concrete allocation was actually made with.
+/// * [`Arc::drop`](crate::sync::Arc) deallocates with **that stored layout**,
+///   never a layout reconstructed from the pointee at drop time. So the
+///   dealloc uses the exact layout the alloc used — even if the pointee's
+///   alignment differs from the trait object's.
+///
+/// Defined as a **freestanding function** (not an inherent
+/// `Arc<dyn FdIo>::from_concrete` method) so the name does not collide with
+/// [`crate::blockio`]'s `Arc<dyn BlockIo>::from_concrete`: an unqualified
+/// `Arc::from_concrete` is ambiguous across the workspace once two traits
+/// each expose a `from_concrete` associated function. `oxidefs-zfs` makes the
+/// same choice with `space_sink_from_concrete`.
+pub fn fdio_from_concrete<T: FdIo + 'static>(t: Arc<T>) -> Arc<dyn FdIo> {
+    let raw = t.into_raw();
+    // SAFETY: the cast reinterprets the allocation's pointer as
+    // `*const ArcInner<dyn FdIo>`. The fixed-size prefix fields
+    // (`count`, `weak` and, critically, `layout`) are at identical offsets in
+    // `ArcInner<T>` and `ArcInner<dyn FdIo>` (both `#[repr(C)]` with the same
+    // leading fixed-size fields, and `layout` precedes the unsized `data`),
+    // so `Arc::drop` — which only ever touches those prefix fields and
+    // deallocates with the stored `layout` — is well-formed for the
+    // trait-object type. `raw` is a valid live `ArcInner<T>` allocation with
+    // a non-zero strong count.
+    let coerced = raw as *const ArcInner<dyn FdIo>;
+    // SAFETY: `coerced` was produced by `Arc::into_raw` of a live,
+    // non-freed allocation; see the trait-object safety notes above.
+    unsafe { Arc::from_raw(coerced) }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Userspace file backend (`std`-gated; never in the kernel path)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// A [`FdIo`] backed by a real [`std::fs::File`], standing in for the stream
+/// file descriptor a `zfs send` / `zfs receive` transfers to (the `file` vdev
+/// analogue for the byte-stream path: the target/origin of a pool send/recv).
+///
+/// The [`std::fs::File`] sits behind a [`std::sync::Mutex`] so the `&self`
+/// trait methods can seek and transfer without a `&mut self` receiver, and the
+/// impl stays `Send + Sync` for the `dyn FdIo` surface.
+///
+/// The `fd` argument of every [`FdIo`] call is **ignored**: this backend
+/// carries exactly one descriptor (the file it was constructed with), so the
+/// per-call handle is a no-op. Use [`crate::fdio::RawFdIo`] when the caller
+/// must supply the descriptor per call.
+///
+/// `std`-gated: compiled only in host builds; the `no_std` kernel path uses
+/// the OS `vfs_read`/`vfs_write` layer instead and never links this.
+#[cfg(not(feature = "no_std"))]
+pub struct FileFdIo {
+    file: std::sync::Mutex<std::fs::File>,
+}
+
+#[cfg(not(feature = "no_std"))]
+impl std::fmt::Debug for FileFdIo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FileFdIo").finish()
+    }
+}
+
+#[cfg(not(feature = "no_std"))]
+impl FileFdIo {
+    /// Open (creating and truncating) a file as a fresh stream sink/origin.
+    pub fn create(path: &std::path::Path) -> std::io::Result<Self> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)?;
+        Ok(Self {
+            file: std::sync::Mutex::new(file),
+        })
+    }
+
+    /// Open an existing file (no truncation) as a stream.
+    pub fn open(path: &std::path::Path) -> std::io::Result<Self> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)?;
+        Ok(Self {
+            file: std::sync::Mutex::new(file),
+        })
+    }
+
+    /// Open an existing file (no truncation) as a **read-only** stream (a
+    /// receive-source / probe path that must not write).
+    pub fn open_ro(path: &std::path::Path) -> std::io::Result<Self> {
+        let file = std::fs::OpenOptions::new().read(true).open(path)?;
+        Ok(Self {
+            file: std::sync::Mutex::new(file),
+        })
+    }
+
+    /// The current size of the backing file in bytes.
+    pub fn size(&self) -> std::io::Result<u64> {
+        let f = self.file.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(f.metadata()?.len())
+    }
+}
+
+#[cfg(not(feature = "no_std"))]
+impl FdIo for FileFdIo {
+    fn read(&self, _fd: u64, buf: &mut [u8]) -> Result<usize, FdIoError> {
+        let mut f = self.file.lock().unwrap_or_else(|e| e.into_inner());
+        // Method-call syntax auto-derefs `MutexGuard<File>` to `File` (the
+        // `Read` impl lives on `File`, reached through `DerefMut`). `read`
+        // maps EOF (0 bytes) to `Ok(0)`; a true error (closed/empty read)
+        // surfaces as `UnexpectedEof` → `Eof` (a *normal* end of stream, per
+        // the trait contract).
+        match f.read(buf) {
+            Ok(n) => Ok(n),
+            Err(e) => Err(map_io_error(e)),
+        }
+    }
+
+    fn write(&self, _fd: u64, buf: &[u8]) -> Result<usize, FdIoError> {
+        let mut f = self.file.lock().unwrap_or_else(|e| e.into_inner());
+        match f.write(buf) {
+            Ok(n) => Ok(n),
+            Err(e) => Err(map_io_error(e)),
+        }
     }
 }
 

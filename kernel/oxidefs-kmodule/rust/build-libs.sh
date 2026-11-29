@@ -115,7 +115,7 @@ REG=${REG%/}
 # (`movaps` in `handle_pool_create` at -O), and it converted any f64 math
 # to illegal SSE2 (verified: `fdiv` lowers to `divsd` without soft-float,
 # to a `__divdf3` libcall with it). Verified clean with this flag: 0
-+ stride-2 byte runs AND 0 SSE instructions in the adapter .o at both
+# stride-2 byte runs AND 0 SSE instructions in the adapter .o at both
 # -O0 and -O (`tests/kernel/rustc-softfloat-miscompile/scan.py`), no new undefined symbols,
 # `tests/kernel/gate_k1.sh` green (58/58 dispatches, POOL_TRYIMPORT OK).
 KFL="--target=$TARGET --sysroot=/dev/null -L $CACHE/rust/ -L $OUT --crate-type rlib -Zunstable-options -Cpanic=abort -Cembed-bitcode=n -Ccodegen-units=1 -Crelocation-model=static -Ccode-model=kernel -Cno-redzone=y -C target-feature=-sse,-sse2 -O"

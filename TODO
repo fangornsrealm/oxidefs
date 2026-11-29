@@ -1,7 +1,7 @@
 # Open Points in order of priority
 
 - implement fully functional Linux kernel module
-- implement full FUSE driver module to mount OxideFS in the OS
+- implement full FUSE driver module to mount OxideFS in the OS and keep the /dev/FUSE interface just for internal testing.
 - implement Zstd compress as no_std pure rust code and remove the feature using external code
 - implement FreeBSD specific code in oxidefs-kernel unless it is already covered by rust capabilities
 - implement FreeBSD kernel driver
