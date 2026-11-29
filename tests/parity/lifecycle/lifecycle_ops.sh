@@ -193,6 +193,10 @@ lc_op_create_files() {
     fi
     LC_SCRUB_MD5="$(md5sum "$ref_scrub" | cut -d' ' -f1)"
     [ -n "$LC_SCRUB_MD5" ] || fail "generate zz_scrub.bin reference"
+    # Durable across ops (each op runs in its own subshell — the env var
+    # alone would not survive): the later scrub_rebuild / z2ox interop
+    # assert against this reference.
+    printf '%s\n' "$LC_SCRUB_MD5" > "$CELL_DIR/scrub-md5.txt"
 
     # (relpath, seed, bytes) — the deterministic reproducible payloads.
     local rows="d1/file_a.txt|lc-a|8192 d1/d2/mid.txt|lc-mid|4096 d1/d2/d3/keep.txt|lc-keep|16384 d4/file_b.txt|lc-b|8192 zz_scrub.bin|-|0"
@@ -884,7 +888,16 @@ lc_op_scrub_after_attach() {
         [ -n "$scan" ] || fail "no scan: line after scrub: $OUT"
         assert_contains "scrub repaired 0B (clean)" "repaired 0B" "$scan"
     else
-        lc_opool scrub "$POOL" -w; assert_rc 0 "$RC" "opool scrub -w the new mirror"
+        lc_opool scrub "$POOL" -w
+        assert_rc 0 "$RC" "opool scrub -w the new mirror"
+        if [ "$LC_RESOLVED_DRIVER" = kernel ]; then
+            # Kernel PoolScrub IS the full synchronous scrub — rc 0 above is
+            # the -w bar (the engine's "repaired 0B" scan-shape assert is
+            # engine-rendered output — SKIP).
+            printf '  SKIP  scan-shape assert (kernel PoolStats reply is the raw nvlist surface)\n'
+            ok "topology: the new mirror scrubs clean (kernel: synchronous scrub green)"
+            return 0
+        fi
         lc_opool status "$POOL"; assert_rc 0 "$RC" "status after scrub"
         local n; n="$(printf '%s\n' "$OUT" | grep -cE '^[[:space:]]+mirror-[0-9]+[[:space:]]+ONLINE')"
         [ "$n" = 1 ] || fail "after scrub: expected 1 ONLINE mirror, got $n: $OUT"
@@ -921,6 +934,14 @@ lc_op_add_mixed_size_vdevs() {
         assert_rc 0 "$RC" "opool add $small (SSD leg)"
         lc_opool add "$POOL" "$big"
         assert_rc 0 "$RC" "opool add $big (HDD leg)"
+        if [ "$LC_RESOLVED_DRIVER" = kernel ]; then
+            # The two single-leg VdevAdds are the in-kernel bar (green
+            # above); the status-tree shape + the data read-back are
+            # engine/FUSE surface (raw nvlist reply / data plane) — SKIP.
+            printf '  SKIP  status-tree shape + data read-back (kernel leg: raw nvlist surface / no data plane)\n'
+            ok "topology: mirror + 2 mixed-size single tops (kernel: both adds green)"
+            return 0
+        fi
         lc_opool status "$POOL"
         assert_rc 0 "$RC" "status after add"
         assert_contains "added single top (SSD) in the config tree" "$small" "$OUT"
@@ -967,6 +988,17 @@ lc_op_attach_second_leg() {
     else
         lc_opool attach "$POOL" "${DEVS[0]}" "$new"
         assert_rc 0 "$RC" "opool attach (single→mirror)"
+        if [ "$LC_RESOLVED_DRIVER" = kernel ]; then
+            # The kernel VdevAttach RESILVERs SYNCHRONOUSLY (no mid-RESILVER
+            # `replacing` window), and the PoolStats reply is the raw nvlist
+            # surface (not the zpool-status shape) — the attach + wait
+            # command bars are the in-kernel bar; the shape asserts SKIP.
+            lc_opool wait "$POOL"
+            assert_rc 0 "$RC" "opool wait (settle RESILVER)"
+            printf '  SKIP  status-shape asserts (kernel PoolStats reply is the raw nvlist surface, not the zpool-status shape)\n'
+            ok "topology: single became a mirror (kernel: attach + wait green)"
+            return 0
+        fi
         # Mid-RESILVER: the pool names a `replacing` top with BOTH legs until
         # `opool wait` settles it into a mirror (K7-D8; the Rust mirror's
         # lifecycle_single asserts this exact shape).
@@ -1027,6 +1059,10 @@ lc_op_corrupt_leg() {
     bad="$(dd if="$LC_LOCATED_LEG" bs=1 skip="$LC_LOCATED_OFF" count="$LC_CORRUPT_LEN" 2>/dev/null | md5sum | cut -d' ' -f1)"
     good="$(dd if="$ref" bs=1 count="$LC_CORRUPT_LEN" 2>/dev/null | md5sum | cut -d' ' -f1)"
     [ "$bad" != "$good" ] || fail "corruption not observable at offset $LC_LOCATED_OFF on $(basename "$LC_LOCATED_LEG")"
+    # Durable across ops (each op runs in its own subshell — the env vars
+    # alone would not survive): scrub_rebuild repairs + re-checks this
+    # exact region.
+    printf '%s %s %s\n' "$LC_LOCATED_OFF" "$LC_CORRUPT_LEN" "$LC_LOCATED_LEG" > "$CELL_DIR/locate.txt"
     ok "corrupted ${LC_CORRUPT_LEN} B at offset $LC_LOCATED_OFF on $(basename "$LC_LOCATED_LEG")"
 }
 
@@ -1045,6 +1081,11 @@ lc_op_scrub_rebuild() {
     case "$LC_VDEV" in single) fail "scrub_rebuild on a single cell (redundant only)" ;; esac
     : > "$FP_SCRUB"
     local ref="$WORK/zz_scrub.bin"
+    # The corrupt_leg op's located region (its own subshell — restored from
+    # the durable file).
+    if [ -f "$CELL_DIR/locate.txt" ]; then
+        read -r LC_LOCATED_OFF LC_CORRUPT_LEN LC_LOCATED_LEG < "$CELL_DIR/locate.txt"
+    fi
 
     if [ "$BACKEND" = zfs ]; then
         # primarycache=none keeps the data out of the ARC so the scrub
@@ -1080,7 +1121,7 @@ lc_op_scrub_rebuild() {
         ok "data dataset mounted (auto on import)"
         local mp; mp="$(lc_zfs_mp)"
         local md5; md5="$("${SUDO[@]}" md5sum "$mp/zz_scrub.bin" 2>/dev/null | cut -d' ' -f1)"
-        assert_eq "data md5 intact after repair" "$LC_SCRUB_MD5" "$md5"
+        assert_eq "data md5 intact after repair" "$(lc_scrub_md5)" "$md5"
         # Second scrub clean.
         lc_run_c 120 "zpool scrub -w (2nd)" zpool scrub -w "$POOL"
         assert_rc 0 "$RC" "second scrub -w (clean)"
@@ -1111,7 +1152,7 @@ lc_op_scrub_rebuild() {
         lc_ofs_read_md5 "$POOL/data" zz_scrub.bin
         assert_rc 0 "$RC" "read zz_scrub.bin after repair"
         local md5; md5="$MD5"
-        assert_eq "data md5 intact after repair" "$LC_SCRUB_MD5" "$md5"
+        assert_eq "data md5 intact after repair" "$(lc_scrub_md5)" "$md5"
         # Second scrub clean.
         lc_opool scrub "$POOL" -w
         assert_rc 0 "$RC" "second scrub -w (clean)"

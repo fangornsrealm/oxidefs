@@ -8,7 +8,8 @@ use oxidefs_core::{Error, Txg};
 use oxidefs_ioctl::{IocCmd, ZFS_IOC_POOL_CREATE};
 
 use crate::common::{
-    dispatch_via_fuse, dispatch_via_kernel, driver_is_kernel, engine_mode, CommandDescriptor,
+    dispatch_via_fuse, dispatch_via_kernel, driver_is_kernel, engine_mode, kernel_unsupported,
+    CommandDescriptor,
 };
 
 /// Arguments for the `opool create` command handler.
@@ -95,6 +96,13 @@ pub(crate) fn cmd_create(args: CreateArgs<'_>) -> Result<()> {
     // so the pre-created leg's size is stat'd from the filesystem (C reads
     // the vdev size from the file itself, `fstat`).
     if driver_is_kernel() {
+        // The kernel backend opens a SINGLE vdev file (path + size): a
+        // mirror / raidz / multi-leg create has no in-kernel path (V3 = the
+        // single-leg cell). Bail 99 (harness SKIP) — silently creating a
+        // single-leg pool from the first leg would be a topology lie.
+        if mirror || raidz || paths.len() > 1 {
+            kernel_unsupported("create (mirror / raidz / multi-leg)");
+        }
         let mut src = oxidefs_user::Nvlist::new();
         if let Some(path) = paths.first() {
             src.set_string("path", path);

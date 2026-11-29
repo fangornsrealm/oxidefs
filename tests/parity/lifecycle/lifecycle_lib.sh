@@ -38,6 +38,26 @@ mkdir -p "$WORK" 2>/dev/null || true
 
 SUDO=( ${SUDO_CMD:-} )
 
+# ── M3 driver leg (18_PLAN §4.1) ─────────────────────────────────────────────
+# lifecycle_run.sh resolves LC_DRIVER (fuse|kernel|auto) into
+# LC_RESOLVED_DRIVER before any op runs; the default (fuse) keeps the other
+# harness scripts (stepwise / features) that source this lib byte-identical.
+LC_RESOLVED_DRIVER="${LC_RESOLVED_DRIVER:-fuse}"
+LC_KERNEL_DEV="/dev/oxidefs"
+
+# rc 99 = the CLI's "not yet implemented on the kernel driver" contract
+# (ENOTSUP/ENOSYS/ENOTTY — the 25-vs-58 scope gap). On the kernel leg an op
+# is a UNIT: the first 99 ends it as SKIP (the driver loop records it), not
+# FAIL. The op runs in its own subshell, so `exit 99` is the clean "op done,
+# classify SKIP" signal — a later assert in the same op would run against an
+# unmet precondition (a read-back of data the data plane never wrote) and
+# FAIL falsely.
+lc_kernel_rc99() { # <desc> — consults the global RC
+    [ "$LC_RESOLVED_DRIVER" = kernel ] && [ "$RC" -eq 99 ] || return 0
+    printf '  SKIP  %s (kernel driver: not implemented)\n' "$1"
+    exit 99
+}
+
 # ── basic vocabulary ────────────────────────────────────────────────────
 ok() { printf '  ok    %s\n' "$*"; }
 
@@ -57,6 +77,10 @@ lc_gap_set() {
     LC_CELL_GAP="$1"
     printf '  GAP   %s — cell compromised, remaining ops skipped\n' "$1"
     printf '%s\n' "$1" >> "$RESULTS_DIR/gaps_${CELL:-unknown}.txt"
+    # Durable across the per-op subshells (the LC_CELL_GAP env var alone
+    # dies with the op's subshell): the driver loop reads this to SKIP the
+    # remaining ops.
+    printf '%s\n' "$1" > "${CELL_DIR:-$RESULTS_DIR}/gap-mark"
     return 0
 }
 
@@ -120,16 +144,29 @@ lc_dmesg_guard() {
 
 # oxide runners: OFS_ROOT env + CWD forced to the workspace root (l3x
 # protocol: vdev paths resolve against CWD — we pass absolute paths too).
+# Kernel leg: NO OFS_ROOT (it would force the in-process control-plane path)
+# — the CLI is told `--driver=kernel --dev /dev/oxidefs` explicitly, and a
+# rc 99 ends the op as SKIP (lc_kernel_rc99).
 lc_opool() {
-    OUT="$(cd "$ROOT" && env OFS_ROOT="${OFS_ROOT_DIR:?}" "$BIN/opool" "$@" 2>"$WORK/err.txt")"
+    if [ "$LC_RESOLVED_DRIVER" = kernel ]; then
+        OUT="$(cd "$ROOT" && env -u OFS_ROOT "$BIN/opool" --driver=kernel --dev "$LC_KERNEL_DEV" "$@" 2>"$WORK/err.txt")"
+    else
+        OUT="$(cd "$ROOT" && env OFS_ROOT="${OFS_ROOT_DIR:?}" "$BIN/opool" "$@" 2>"$WORK/err.txt")"
+    fi
     RC=$?
     ERR="$(cat "$WORK/err.txt")"
+    lc_kernel_rc99 "opool $*"
 }
 
 lc_ofs() {
-    OUT="$(cd "$ROOT" && env OFS_ROOT="${OFS_ROOT_DIR:?}" "$BIN/ofs" "$@" 2>"$WORK/err.txt")"
+    if [ "$LC_RESOLVED_DRIVER" = kernel ]; then
+        OUT="$(cd "$ROOT" && env -u OFS_ROOT "$BIN/ofs" --driver=kernel --dev "$LC_KERNEL_DEV" "$@" 2>"$WORK/err.txt")"
+    else
+        OUT="$(cd "$ROOT" && env OFS_ROOT="${OFS_ROOT_DIR:?}" "$BIN/ofs" "$@" 2>"$WORK/err.txt")"
+    fi
     RC=$?
     ERR="$(cat "$WORK/err.txt")"
+    lc_kernel_rc99 "ofs $*"
 }
 
 # lc_ofs_read_md5 <dataset> <path> → MD5=<hash> RC=<ofs rc>.
@@ -140,8 +177,13 @@ lc_ofs() {
 lc_ofs_read_md5() {
     local ds="$1" p="$2" tf
     tf="$(mktemp "$WORK/.readtmp.XXXXXX")"
-    ( cd "$ROOT" && env OFS_ROOT="${OFS_ROOT_DIR:?}" "$BIN/ofs" fs read "$ds" "$p" ) > "$tf" 2> "$WORK/err.txt"
+    if [ "$LC_RESOLVED_DRIVER" = kernel ]; then
+        ( cd "$ROOT" && env -u OFS_ROOT "$BIN/ofs" --driver=kernel --dev "$LC_KERNEL_DEV" fs read "$ds" "$p" ) > "$tf" 2> "$WORK/err.txt"
+    else
+        ( cd "$ROOT" && env OFS_ROOT="${OFS_ROOT_DIR:?}" "$BIN/ofs" fs read "$ds" "$p" ) > "$tf" 2> "$WORK/err.txt"
+    fi
     RC=$?
+    lc_kernel_rc99 "ofs fs read $ds/$p"
     if [ "$RC" -ne 0 ]; then
         MD5=""
         ERR="$(cat "$WORK/err.txt")"
@@ -192,6 +234,14 @@ lc_pattern() {
     done
 }
 
+# lc_scrub_md5 — the cell's zz_scrub.bin reference md5 (persisted by
+# create_files to $CELL_DIR/scrub-md5.txt; ops run in their own subshells,
+# so the LC_SCRUB_MD5 env var alone would not survive across ops — the file
+# is the durable carrier).
+lc_scrub_md5() {
+    printf '%s' "$(cat "$CELL_DIR/scrub-md5.txt" 2>/dev/null)"
+}
+
 # ── the fingerprint (the normalized cross-backend state snapshot) ───────
 # Layout (lc-fingerprint v1):
 #   CELL  cell=<id> vdev=<type> builder=<backend> pool=<name>
@@ -211,6 +261,13 @@ lc_fp_tree() {
         [ "$RC" -eq 0 ] || fail "fingerprint tree (zfs): rc=$RC err=${ERR:-}"
         printf '%s\n' "$OUT" | tr '\t' '|' | LC_ALL=C sort
     else
+        if [ "$LC_RESOLVED_DRIVER" = kernel ]; then
+            # The kernel driver has no dataset-listing command (`ofs list` is
+            # FUSE-only) — the TREE section is SKIP (one-sided; the
+            # state-parity row records it, not FAIL).
+            printf '  SKIP  fingerprint TREE (kernel leg: no dataset listing command)\n'
+            return 0
+        fi
         lc_ofs list --pool "$POOL" --snaps -o name,type,origin
         [ "$RC" -eq 0 ] || fail "fingerprint tree (oxide): rc=$RC err=${ERR:-}"
         printf '%s\n' "$OUT" | awk 'NF >= 3 && $1 != "NAME" {print $1 "|" $2 "|" $3}' | LC_ALL=C sort
@@ -235,6 +292,12 @@ lc_fp_files() {
                 "$("${SUDO[@]}" md5sum "$f" | cut -d' ' -f1)"
         done
     else
+        if [ "$LC_RESOLVED_DRIVER" = kernel ]; then
+            # The fs data plane (ls/stat/read) is FUSE-only — the FILES
+            # section is SKIP (one-sided; the state-parity row records it).
+            printf '  SKIP  fingerprint FILES (kernel leg: the fs data plane is FUSE-only)\n'
+            return 0
+        fi
         lc_fp_walk_files_oxide ""
     fi
 }

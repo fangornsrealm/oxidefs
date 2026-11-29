@@ -19,7 +19,14 @@
 #                         live evidence in README.md).
 #
 # Usage:
-#   lifecycle_run.sh [--vdev=NAME|all] [--cell=NAME]
+#   lifecycle_run.sh [--vdev=NAME|all] [--cell=NAME] [--driver=fuse|kernel|auto]
+#
+# --driver: fuse (the in-process engine over /dev/fuse — the full surface,
+#          the default behavior), kernel (the in-kernel oxidefs.ko module
+#          over /dev/oxidefs — the control-plane bar; a CLI 99 ends the op
+#          as a documented SKIP, and the z2ox/ox2z interop phases are SKIP),
+#          auto (prefer fuse; fall back to kernel only if the module is
+#          already loaded; never loads it).
 #
 # Exit: 0 all PASS/SKIP/EXPECTED-FAIL; 1 on any FAIL.
 set -u
@@ -38,14 +45,20 @@ mkdir -p "$RESULTS"
 # ── arguments ────────────────────────────────────────────────────────────
 VDEV_FILTER="all"
 CELL_FILTER=""
+LC_DRIVER="auto"
 while [ $# -gt 0 ]; do
     case "$1" in
         --vdev=*)   VDEV_FILTER="${1#--vdev=}" ;;
         --cell=*)   CELL_FILTER="${1#--cell=}" ;;
+        --driver=*) LC_DRIVER="${1#--driver=}" ;;
         *) printf 'unknown argument: %s\n' "$1" >&2; exit 2 ;;
     esac
     shift
 done
+case "$LC_DRIVER" in
+    fuse|kernel|auto) : ;;
+    *) printf 'driver must be fuse|kernel|auto\n' >&2; exit 2 ;;
+esac
 case "$VDEV_FILTER" in
     all) VDEV_TYPES=(single mirror raidz1 raidz2 raidz3) ;;
     single|mirror|raidz1|raidz2|raidz3) VDEV_TYPES=("$VDEV_FILTER") ;;
@@ -63,6 +76,77 @@ fi
 # The lib's `SUDO=( ${SUDO_CMD:-} )` ran at source-time, BEFORE this block
 # set SUDO_CMD — re-derive now (bash arrays do not update retroactively).
 SUDO=( ${SUDO_CMD:-} )
+
+# ── driver resolution (M3: the fuse|kernel|auto leg) ─────────────────────
+# Explicit fuse/kernel honor the choice; auto prefers FUSE (the full
+# surface) and falls back to the in-kernel control plane ONLY when the
+# module is already loaded — auto never loads it (the V3 kernel leg passes
+# --driver=kernel explicitly). The lib defaults LC_RESOLVED_DRIVER to
+# fuse, so the stepwise/features harnesses that source it are untouched.
+case "$LC_DRIVER" in
+    fuse)   LC_RESOLVED_DRIVER=fuse ;;
+    kernel) LC_RESOLVED_DRIVER=kernel ;;
+    auto)
+        if [ -e /dev/fuse ]; then
+            LC_RESOLVED_DRIVER=fuse
+        elif [ -d /sys/module/oxidefs ] && [ -e "$LC_KERNEL_DEV" ]; then
+            LC_RESOLVED_DRIVER=kernel
+        else
+            printf 'auto: no driver available (/dev/fuse absent and oxidefs.ko not loaded) — pass --driver=fuse|kernel, or load the module first (make -C kernel/oxidefs-kmodule insmod)\n' >&2
+            exit 1
+        fi
+        ;;
+esac
+export LC_DRIVER LC_RESOLVED_DRIVER
+printf '== driver: %s (resolved: %s) ==\n' "$LC_DRIVER" "$LC_RESOLVED_DRIVER"
+
+# ── kernel-leg preflight + teardown guard (M3) ───────────────────────────
+# The kernel leg needs oxidefs.ko loaded; load it only when ABSENT and
+# record that we did — the teardown rmmods ONLY a module this run loaded
+# (a user's pre-loaded module is left in place). The EXIT trap asserts the
+# module refcount is 0 at script exit (a live /dev/oxidefs fd would wedge
+# the rmmod and leak engine state — a hard FAIL, the G4 protocol), then
+# does the rmmod. Staged, not executed here: both paths need root.
+LC_KERNEL_LOADED_BY_US=0
+LC_KERNEL_TEARDOWN_DONE=0
+lc_kernel_refcount() {
+    "${SUDO[@]}" lsmod 2>/dev/null | awk '$1 == "oxidefs" {print $3; exit}'
+}
+lc_kernel_teardown() {
+    [ "$LC_KERNEL_TEARDOWN_DONE" = 1 ] && return 0
+    LC_KERNEL_TEARDOWN_DONE=1
+    [ "$LC_RESOLVED_DRIVER" = kernel ] || return 0
+    local ref
+    ref="$(lc_kernel_refcount)"
+    if [ -n "$ref" ] && [ "$ref" -ne 0 ]; then
+        printf '  FAIL  oxidefs module refcount %s at exit — a /dev/oxidefs fd is still open (an op leaked the engine handle)\n' "$ref"
+        printf 'kernel-leg: oxidefs module refcount %s at exit (open /dev/oxidefs fd)\n' "$ref" >> "$RESULTS/FAILURES"
+        return 1
+    fi
+    if [ "$LC_KERNEL_LOADED_BY_US" = 1 ]; then
+        printf '  kernel teardown: rmmod oxidefs (this run loaded it)\n'
+        if ! "${SUDO[@]}" rmmod oxidefs; then
+            printf '  FAIL  rmmod oxidefs failed\n'
+            printf 'kernel-leg: rmmod oxidefs failed\n' >> "$RESULTS/FAILURES"
+            return 1
+        fi
+        printf '  ok    oxidefs module unloaded (refcount 0)\n'
+    else
+        printf '  ok    oxidefs refcount 0 at exit (pre-loaded module left in place)\n'
+    fi
+    return 0
+}
+trap 'lc_kernel_teardown' EXIT
+if [ "$LC_RESOLVED_DRIVER" = kernel ]; then
+    if [ ! -d /sys/module/oxidefs ]; then
+        KO="$ROOT/kernel/oxidefs-kmodule/oxidefs.ko"
+        [ -f "$KO" ] || { printf 'kernel leg: oxidefs.ko missing — build it first (make -C kernel/oxidefs-kmodule)\n' >&2; exit 1; }
+        printf '  kernel preflight: insmod oxidefs.ko (teardown will rmmod it)\n'
+        "${SUDO[@]}" insmod "$KO" || { printf 'kernel leg: insmod failed\n' >&2; exit 1; }
+        LC_KERNEL_LOADED_BY_US=1
+    fi
+    [ -e "$LC_KERNEL_DEV" ] || { printf 'kernel leg: %s missing after module load\n' "$LC_KERNEL_DEV" >&2; exit 1; }
+fi
 
 # ── binaries ─────────────────────────────────────────────────────────────
 if [ ! -x "$BIN/ofs" ] || [ ! -x "$BIN/opool" ]; then
@@ -214,7 +298,7 @@ lc_interop_z2ox() {
     local want_a; want_a="$(lc_pattern lc-a 8192 | md5sum | cut -d' ' -f1)"
     assert_eq "z2ox: C reads d1/file_a.txt intact" "$want_a" "$md5_a"
     local md5_s; md5_s="$("${SUDO[@]}" md5sum "$mp/zz_scrub.bin" 2>/dev/null | cut -d' ' -f1)"
-    assert_eq "z2ox: C reads zz_scrub.bin intact" "$LC_SCRUB_MD5" "$md5_s"
+    assert_eq "z2ox: C reads zz_scrub.bin intact" "$(lc_scrub_md5)" "$md5_s"
 
     # Teardown: C destroys the pool (must be imported — C rejects
     # destroy of an exported pool).
@@ -371,35 +455,96 @@ run_cell() {
 
     printf '== cell %s (vdev=%s builder=%s pool=%s) ==\n' "$CELL" "$vdev" "$builder" "$POOL"
 
-    # The op pass (a subshell so one red cell doesn't kill the matrix).
-    local rc=0
-    (
-        DEVS=( $DEVS_STR )
-        EXTRA_DEVS=( $EXTRA_STR )
-        local op
-        while IFS= read -r op; do
-            if [ -n "${LC_CELL_GAP:-}" ]; then
-                printf '  op: %s → SKIP (cell compromised: %s)\n' "$op" "$LC_CELL_GAP"
-                continue
-            fi
-            printf '  op: %s\n' "$op"
-            "lc_op_$op" || exit 1
-        done < <(lc_ops_for "$vdev")
-        # The interop phase (builder-specific).
-        if [ "$builder" = zfs ]; then
-            lc_interop_z2ox
-        else
-            lc_interop_ox2z
-            local i2z=$?
-            case "$i2z" in
-                0|12) : ;;                            # PASS / K8a-closure PASS
-                10) exit 10 ;;                        # WEDGE
-                11) exit 11 ;;                        # EXPECTED-FAIL
-                *) exit 1 ;;
-            esac
+    # The op pass: each op in its OWN subshell (one red op must not kill
+    # the matrix, and the kernel leg's `exit 99` ends the OP, not the
+    # cell):
+    #   rc 0           → the op is green, next op;
+    #   rc 99          → the kernel driver's 99/SKIP contract (the CLI's
+    #                    ENOTSUP/ENOSYS/ENOTTY class, lc_kernel_rc99):
+    #                    record the op SKIP and mark the cell's preconditions
+    #                    unmet — the remaining ops SKIP (they would assert
+    #                    against state the data plane never established);
+    #   rc other       → a hard FAIL (fail() in the op): record, stop the
+    #                    pass (a red cell's state is not evidence).
+    # Cross-op state now rides durable files, not env vars (which die with
+    # the op's subshell): scrub-md5.txt (create_files → scrub_rebuild /
+    # z2ox), locate.txt (corrupt_leg → scrub_rebuild), gap-mark
+    # (lc_gap_set → this loop).
+    local rc=0 op op_rc
+    local skip_reason=""
+    while IFS= read -r op; do
+        if [ -z "$skip_reason" ] && [ -f "$CELL_DIR/gap-mark" ]; then
+            skip_reason="cell compromised: $(head -1 "$CELL_DIR/gap-mark")"
         fi
-    )
-    rc=$?
+        if [ -n "$skip_reason" ]; then
+            printf '  op: %s → SKIP (%s)\n' "$op" "$skip_reason"
+            continue
+        fi
+        printf '  op: %s\n' "$op"
+        (
+            DEVS=( $DEVS_STR )
+            EXTRA_DEVS=( $EXTRA_STR )
+            "lc_op_$op"
+        )
+        op_rc=$?
+        case "$op_rc" in
+            0)  : ;;
+            99)
+                lc_record "$CELL" "op:$op" "SKIP"
+                skip_reason="kernel leg: op $op hit the 99/SKIP contract — later ops' preconditions are unmet"
+                ;;
+            *)
+                lc_record "$CELL" "op:$op" "FAIL"
+                rc=1
+                break
+                ;;
+        esac
+    done < <(lc_ops_for "$vdev")
+
+    # The interop phase (builder-specific) — only when the op pass did not
+    # hard-FAIL (the old flow: a red pass never reached it).
+    # Kernel leg: a documented SKIP for the phase — both z2ox and ox2z are
+    # cross-backend DATA-PLANE bars (L3x/K8a), unreachable on the
+    # control-plane kernel leg (not a FAIL, not a partial run).
+    if [ "$rc" -eq 0 ]; then
+        if [ "$LC_RESOLVED_DRIVER" = kernel ]; then
+            if [ "$builder" = zfs ]; then
+                printf '  --- interop z2ox → SKIP (kernel leg: the cross-backend data-plane bar) ---\n'
+                lc_record "$CELL" "interop-z2ox" "SKIP"
+            else
+                printf '  --- interop ox2z → SKIP (kernel leg: the cross-backend data-plane bar) ---\n'
+                lc_record "$CELL" "interop-ox2z" "SKIP"
+            fi
+        elif [ "$builder" = zfs ]; then
+            ( lc_interop_z2ox )
+            rc=$?
+        else
+            (
+                lc_interop_ox2z
+                local i2z=$?
+                case "$i2z" in
+                    0|12) : ;;                            # PASS / K8a-closure PASS
+                    10) exit 10 ;;                        # WEDGE
+                    11) exit 11 ;;                        # EXPECTED-FAIL
+                    *) exit 1 ;;
+                esac
+            )
+            rc=$?
+        fi
+    fi
+
+    # Kernel leg, oxide cell: the pass ended at the first 99/SKIP (the
+    # data plane is unreachable), so the registry's `fingerprint` op was
+    # skipped as a remaining op — capture the state anyway (best-effort;
+    # the kernel branches of the fingerprint are fail-safe: SKIP markers
+    # in TREE/FILES, real TOPOLOGY/SCRUB) so the state-parity bar has the
+    # sections BOTH sides carry. A hard-FAIL cell skips this (its state is
+    # unreliable → the parity row is SKIP).
+    if [ "$LC_RESOLVED_DRIVER" = kernel ] && [ "$builder" = oxide ] \
+       && [ "$rc" -eq 0 ] && [ ! -f "$FP_FILE" ]; then
+        printf '  fingerprint (kernel leg: best-effort state capture)\n'
+        ( lc_write_fingerprint ) || true
+    fi
 
     # Teardown (leaves artifacts on FAIL for forensics). The destroy is
     # timeout-bounded (a wedged module must not hang the harness either).
@@ -504,7 +649,38 @@ for vdev in "${VDEV_TYPES[@]}"; do
     fp_zfs="$RESULTS/fp_lc_${vdev}_zfs.txt"
     if [ -f "$fp_ox" ] && [ -f "$fp_zfs" ]; then
         printf '== cell state-parity-%s (oxide-built vs zfs-built) ==\n' "$vdev"
-        if (
+        if [ "$LC_RESOLVED_DRIVER" = kernel ]; then
+            # Kernel leg: the oxide fingerprint's TREE/FILES sections are
+            # one-sided SKIP markers (no dataset listing / no fs data plane
+            # on the kernel driver), and a 99-compromised cell may carry no
+            # scrub events while the zfs cell does — a one-sided section is
+            # a SKIP row (not a FAIL). The sections BOTH sides actually
+            # carry (TOPOLOGY; SCRUB when non-empty on both) are the bar.
+            s= sa= sb=
+            pfail=0
+            for s in TREE FILES TOPOLOGY SCRUB; do
+                sa="$(lc_fp_section "$fp_ox" "$s" | LC_ALL=C sort)"
+                sb="$(lc_fp_section "$fp_zfs" "$s" | LC_ALL=C sort)"
+                if printf '%s\n' "$sa" | grep -qE '^[[:space:]]+SKIP[[:space:]]' \
+                   || printf '%s\n' "$sb" | grep -qE '^[[:space:]]+SKIP[[:space:]]'; then
+                    lc_record "parity-$vdev" "state-parity-$s" "SKIP"
+                elif { [ -z "$sa" ] && [ -n "$sb" ]; } || { [ -n "$sa" ] && [ -z "$sb" ]; }; then
+                    lc_record "parity-$vdev" "state-parity-$s" "SKIP"
+                elif [ "$sa" = "$sb" ]; then
+                    printf '  ok    fingerprint section %s: identical across backends\n' "$s"
+                else
+                    printf '  FAIL  fingerprint section %s MISMATCH:\n' "$s"
+                    printf '%s\n' "state-parity-$vdev: section $s mismatch (kernel leg)" >> "$RESULTS/FAILURES"
+                    pfail=1
+                fi
+            done
+            if [ "$pfail" = 0 ]; then
+                lc_record "parity-$vdev" "state-parity" "PASS"
+            else
+                lc_record "parity-$vdev" "state-parity" "FAIL"
+                FAILS=$((FAILS + 1))
+            fi
+        elif (
             LC_FILES_NOV=1
             lc_compare_fp "$fp_ox" "$fp_zfs" "zz_scrub.bin" "TREE FILES TOPOLOGY SCRUB"
         ); then
@@ -520,6 +696,10 @@ for vdev in "${VDEV_TYPES[@]}"; do
 done
 
 # ── roll-up ──────────────────────────────────────────────────────────────
+# Kernel leg: the refcount-0 guard + the rmmod-of-what-we-loaded (the EXIT
+# trap is the safety net for early exits; this explicit call folds a red
+# teardown into the roll-up below). FUSE leg: a no-op.
+lc_kernel_teardown || :
 printf '\n== lifecycle results (%s) ==\n' "$RESULTS/summary.tsv"
 cat "$RESULTS/summary.tsv"
 if [ "$FAILS" -gt 0 ] || [ -s "$RESULTS/FAILURES" ]; then

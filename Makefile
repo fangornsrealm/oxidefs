@@ -147,8 +147,10 @@ parity-algs:
 # Root required for the zfs backend. See tests/parity/lifecycle/README.md.
 #   make parity-lifecycle                 all 5 vdev types
 #   make parity-lifecycle LC_VDEV=mirror  one vdev type (single|mirror|raidz1|raidz2|raidz3)
+#   LC_DRIVER=fuse|kernel|auto            the oxide cell's driver leg (default auto →
+#                                         FUSE if /dev/fuse exists, else the loaded module)
 parity-lifecycle:
-	bash tests/parity/lifecycle/lifecycle_run.sh $(if $(LC_VDEV),--vdev=$(LC_VDEV),)
+	bash tests/parity/lifecycle/lifecycle_run.sh $(if $(LC_VDEV),--vdev=$(LC_VDEV),) $(if $(LC_DRIVER),--driver=$(LC_DRIVER),)
 
 # Userspace-kernel unit tests (70_PLAN_userspace_kernel_unit_tests.md §7/§8):
 #   L0 (G1) — nvpair/core/ioctl/safe unit suites + ZfsCmd offset const-asserts
