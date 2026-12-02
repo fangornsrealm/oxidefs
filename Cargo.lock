@@ -634,7 +634,9 @@ dependencies = [
  "oxidefs-kernel",
  "oxidefs-safe",
  "oxidefs-server",
+ "oxidefs-zfs",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -762,6 +764,20 @@ name = "oxidefs-zstd"
 version = "0.1.0"
 dependencies = [
  "proptest",
+]
+
+[[package]]
+name = "oxidefsd"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "env_logger",
+ "log",
+ "oxidefs-core",
+ "oxidefs-fuse",
+ "oxidefs-kernel",
+ "oxidefs-server",
 ]
 
 [[package]]

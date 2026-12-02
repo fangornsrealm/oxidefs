@@ -15,6 +15,7 @@ members = [
     "crates/oxidefs-user",
     "commands/opool",
     "commands/ofs",
+    "commands/oxidefsd",
 ]
 
 [workspace.package]

@@ -1,0 +1,27 @@
+[package]
+name = "oxidefsd"
+description = "OxideFS FUSE daemon — mounts a real ZPL dataset (oxidefs-zfs engine) through /dev/fuse as a full loadable filesystem driver"
+authors = ["OxideFS Developers"]
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "oxidefsd"
+path = "src/main.rs"
+
+[dependencies]
+# Internal OxideFS crates
+oxidefs-core = { workspace = true }
+oxidefs-kernel = { workspace = true }
+oxidefs-fuse = { workspace = true }
+oxidefs-server = { workspace = true }
+
+# CLI and error handling
+clap = { version = "4", features = ["derive"] }
+anyhow = { workspace = true }
+
+# Logging
+log = { workspace = true }
+env_logger = { workspace = true }

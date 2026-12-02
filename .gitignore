@@ -43,6 +43,10 @@ kernel/oxidefs-kmodule/*.mod.o
 kernel/oxidefs-kmodule/Module.symvers
 kernel/oxidefs-kmodule/modules.order
 kernel/oxidefs-kmodule/.*.cmd
+kernel/oxidefs-kmodule/*.s
+kernel/oxidefs-kmodule/*.out
+kernel/oxidefs-kmodule/oxk*
+kernel/oxidefs-kmodule/.oxk*
 
 # build driver logs (see kernel/Makefile 'build' / 'matrix')
 kernel/build-*.log

@@ -57,6 +57,7 @@
 //! `// SAFETY:` comment at each site.
 
 pub mod data;
+pub mod full;
 pub mod protocol;
 
 // Re-export the core types that FUSE callbacks return / consume, so
@@ -147,6 +148,11 @@ pub struct RunOptions {
     /// disconnect (the `fusermount -u` / `umount` path) rather than a
     /// hard error.
     pub treat_disconnect_as_ok: bool,
+    /// The FUSE file descriptor to read from / write to. When `None`,
+    /// the fd is derived from the `FUSE_DEVICE_FD` environment variable
+    /// (the `fusermount3 -s` launch convention), or — as a fallback —
+    /// `/dev/fuse` is opened directly (the legacy path).
+    pub fuse_fd: Option<std::os::unix::io::RawFd>,
 }
 
 impl Default for RunOptions {
@@ -154,6 +160,7 @@ impl Default for RunOptions {
         Self {
             fuse_dev: "/dev/fuse",
             treat_disconnect_as_ok: true,
+            fuse_fd: None,
         }
     }
 }
@@ -341,6 +348,151 @@ impl<'a> DropGuard<'a> {
 impl Drop for DropGuard<'_> {
     fn drop(&mut self) {
         self.ctx.end_request();
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Full driver run loop (protocol2 + data2 over /dev/fuse)
+// ─────────────────────────────────────────────────────────────────────
+
+/// Main FUSE message loop for the **full driver**.
+///
+/// Like [`run`], this opens `/dev/fuse` (or `opts.fuse_dev`), performs
+/// the `FUSE_INIT` handshake, and enters the read-dispatch-write loop —
+/// but it dispatches every opcode through the full driver
+/// ([`full::data2::dispatch`]) against a real ZPL dataset ([`full::session::FuseSession`])
+/// instead of the legacy `SafePool` shim.
+///
+/// # Freeze-and-stop
+///
+/// A panic anywhere in the process is a fatal event: the process-wide
+/// panic handler (installed by
+/// [`oxidefs_server::install_freeze_and_stop_hook`]) freezes every
+/// registered pool in its last correct state and aborts the daemon,
+/// and every subsequent FUSE request returns `-EIO`.
+pub fn run_full(
+    ctx: FuseContext,
+    session: full::session::FuseSession,
+    opts: RunOptions,
+) -> OxideResult<()> {
+    use oxidefs_kernel::fdio::{FdIo, FdIoError};
+    use std::os::unix::io::AsRawFd;
+
+    use full::protocol2 as p2;
+
+    let shared = std::sync::Arc::new(ctx);
+    oxidefs_server::install_freeze_and_stop_hook(&shared);
+    let ctx: &FuseContext = &*shared;
+
+    // ── Open /dev/fuse ───────────────────────────────────────────────
+    // `file` stays alive for the whole mount: dropping it closes the fd.
+    // Two modes: (a) `opts.fuse_fd` / `FUSE_DEVICE_FD` — the daemon was
+    // launched by `fusermount3 -s`, which created the mount and hands us
+    // the device fd (no open/close of `/dev/fuse` at all); (b) the
+    // legacy path — open `/dev/fuse` directly.
+    let fuse_fd = match opts.fuse_fd {
+        Some(fd) => fd,
+        None => {
+            // `fusermount3 -s` sets FUSE_DEVICE_FD in the child's env.
+            let env_fd = std::env::var_os("FUSE_DEVICE_FD")
+                .and_then(|v| v.to_str().and_then(|s| s.parse().ok()));
+            match env_fd {
+                Some(fd) => fd,
+                None => {
+                    let file = std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(opts.fuse_dev)
+                        .map_err(|e| {
+                            Error::from_errno(e.raw_os_error().unwrap_or(oxidefs_kernel::errno::ENXIO))
+                                .unwrap_or(Error::Io)
+                        })?;
+                    let fd = file.as_raw_fd() as u64;
+                    // Keep the `File` alive (so the fd stays open) for the
+                    // whole mount.
+                    std::mem::forget(file);
+                    fd as std::os::unix::io::RawFd
+                }
+            }
+        }
+    };
+    let fd = fuse_fd as u64;
+    let io = oxidefs_kernel::fdio::RawFdIo;
+
+    // ── FUSE_INIT handshake ──────────────────────────────────────────
+    let mut init_buf = vec![0u8; p2::IN_HEADER_SIZE + 256];
+    let n = io.read(fd, &mut init_buf).map_err(|e| fdio_err(e, "FUSE_INIT read"))?;
+    if n < p2::IN_HEADER_SIZE {
+        return Err(Error::Io);
+    }
+    let req = p2::parse_message(&init_buf[..n])?;
+    if req.header.opcode != p2::OP_INIT {
+        return Err(Error::InvalidArgument);
+    }
+
+    // Dispatch the INIT through the full session (negotiate + reply).
+    let mut session = session;
+    let reply = match req.payload {
+        full::protocol2::Message::Init(init) => session.init(&init),
+        _ => Err(Error::InvalidArgument),
+    };
+    if let Err(e) = reply {
+        let mut outbuf = vec![0u8; p2::OUT_HEADER_SIZE];
+        let _ = p2::encode_reply(&mut outbuf, req.header.unique, -e.to_errno(), &[]);
+        let _ = io.write_all(fd, &outbuf);
+        return Err(e);
+    }
+    let reply = reply?;
+    let payload = reply.to_bytes();
+    let mut outbuf = vec![0u8; p2::OUT_HEADER_SIZE + payload.len()];
+    let len = p2::encode_reply(&mut outbuf, req.header.unique, 0, &payload);
+    io.write_all(fd, &outbuf[..len]).map_err(|e| fdio_err(e, "FUSE_INIT reply"))?;
+
+    // ── Main loop ────────────────────────────────────────────────────
+    let mut req_buf = vec![0u8; p2::MAX_MSG_SIZE];
+    loop {
+        let n = match io.read(fd, &mut req_buf) {
+            Ok(0) => return Ok(()),
+            Err(FdIoError::Eof) => return Ok(()),
+            Err(FdIoError::Canceled | FdIoError::ConnectionAborted) => {
+                if opts.treat_disconnect_as_ok {
+                    return Ok(());
+                }
+                return Err(Error::Io);
+            }
+            Err(e) => return Err(fdio_err(e, "request read")),
+            Ok(n) => n,
+        };
+        if ctx.is_aborted() {
+            // Freeze-and-stop: refuse every request with EIO.
+            let mut errbuf = vec![0u8; p2::OUT_HEADER_SIZE];
+            if let Ok(msg) = p2::parse_message(&req_buf[..n]) {
+                let _ = p2::encode_reply(&mut errbuf, msg.header.unique, -oxidefs_kernel::errno::EIO, &[]);
+            } else {
+                let _ = p2::encode_reply(&mut errbuf, 1, -oxidefs_kernel::errno::EIO, &[]);
+            }
+            let _ = io.write_all(fd, &errbuf);
+            continue;
+        }
+        let req = match p2::parse_message(&req_buf[..n]) {
+            Ok(m) => m,
+            Err(_) => {
+                let mut errbuf = vec![0u8; p2::OUT_HEADER_SIZE];
+                let _ = p2::encode_reply(&mut errbuf, 1, -oxidefs_kernel::errno::EINVAL, &[]);
+                let _ = io.write_all(fd, &errbuf);
+                continue;
+            }
+        };
+        ctx.begin_request();
+        let guard = DropGuard::new(ctx);
+        let reply = full::data2::dispatch(&mut session, &req);
+        if reply.err < 0 {
+            ctx.record_error();
+        }
+        let mut outbuf = vec![0u8; p2::OUT_HEADER_SIZE + reply.payload.len()];
+        let len = p2::encode_reply(&mut outbuf, req.header.unique, reply.err, &reply.payload);
+        let _ = io.write_all(fd, &outbuf[..len]);
+        drop(guard);
     }
 }
 

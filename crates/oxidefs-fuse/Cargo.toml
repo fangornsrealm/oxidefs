@@ -23,8 +23,12 @@ oxidefs-safe = { workspace = true }
 # tunables (shared with every other front-end).
 oxidefs-server = { workspace = true }
 
+# The ZFS engine (Zfs VFS ops) — the backing store for the full FUSE driver.
+oxidefs-zfs = { workspace = true }
+
 log = { workspace = true }
 
 [dev-dependencies]
 env_logger = { workspace = true }
 serde_json = { workspace = true }
+tempfile = { workspace = true }
