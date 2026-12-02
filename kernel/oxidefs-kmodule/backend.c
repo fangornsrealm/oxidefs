@@ -251,13 +251,23 @@ void *oxidefs_kmalloc(size_t size, size_t align)
 
 	total = size + align + sizeof(struct ox_kmalloc_hdr);
 	raw = kmalloc(total, GFP_KERNEL);
-	if (!raw)
+	if (!raw) {
+		/* DIAG: a NULL here turns into the Rust alloc-error handler's
+		 * infinite loop (a hang). Log + dump the stack so we can see the
+		 * caller if this is what kills the box. */
+		pr_emerg("oxidefs DIAG: oxkmalloc FAILED size=%zu align=%zu total=%zu\n",
+			  size, align, total);
+		dump_stack();
 		return NULL;
+	}
 
 	a = (unsigned long)raw;
 	aligned = (void *)(((a + sizeof(struct ox_kmalloc_hdr)) + align - 1) & ~(align - 1));
 	hdr = (struct ox_kmalloc_hdr *)aligned - 1;
 	hdr->raw = raw;
+	/* DIAG: allocation tracing (low volume at module init). */
+	pr_info("oxidefs DIAG: oxkmalloc size=%zu align=%zu -> %px\n",
+		  size, align, aligned);
 	return aligned;
 }
 
@@ -269,15 +279,16 @@ void *oxidefs_kmalloc(size_t size, size_t align)
  * above the user range, i.e. `>= PAGE_SIZE`) and 8-byte aligned
  * (`kmalloc`'s own minimum alignment — the raw pointer `oxidefs_kmalloc`
  * aligns on top of, with an offset that preserves it). A garbage value
- * here means an upstream pointer was corrupted — exactly what the
- * rustc 1.98.1 / LLVM 22.1.2 codegen miscompile produced: a byte-skip
- * copy of the reply `Nvlist` dropped the odd bytes of its `{cap, ptr}`
- * head, and the `Vec` drop glue then tried to free the corrupted
- * pointer. See
- * `tests/kernel/rustc-softfloat-miscompile/RUSTC_BUG_REPORT.md` for the
- * full analysis and `rust/build-libs.sh` (`-C target-feature=-soft-float`)
- * for the workaround. This guard logs and drops such values instead of
- * dereferencing them and taking the machine down in `kfree`.
+ * here means a pointer crossed the FFI corrupted — the class of bug that
+ * already took this box down on 2026-11-30: a `struct file *` that was
+ * really an `ERR_PTR` from `filp_open` crossed the C↔Rust boundary
+ * unchecked and was dereferenced in `kernel_write` (the
+ * `rw_verify_area` oops captured in `.oxk_journal.txt`,
+ * `oxidefs_vdev_truncate` ← `create_pool`). That path is hardened in-tree
+ * now (`oxidefs_vdev_open` maps `IS_ERR → NULL`; `oxidefs_file_valid`
+ * guards every vdev op), but this guard stays as a backstop: it logs and
+ * drops a bogus pointer instead of handing it to `kfree` and taking the
+ * machine down.
  */
 void oxidefs_kfree(void *ptr)
 {
@@ -293,8 +304,30 @@ void oxidefs_kfree(void *ptr)
 		return;
 	}
 
+	/* DIAG: free tracing. */
+	pr_info("oxidefs DIAG: oxkfree ptr=%px\n", ptr);
 	hdr = (struct ox_kmalloc_hdr *)ptr - 1;
 	kfree(hdr->raw);
+}
+
+/**
+ * oxidefs_alloc_failed - diagnostic hook for the Rust alloc-error handler.
+ * @size: the requested byte count.
+ * @align: the requested alignment.
+ *
+ * The Rust `__rust_alloc_error_handler` is a silent infinite loop by design
+ * (a NULL allocation in kernel context is unrecoverable). Without this hook,
+ * an OOM-driven hang is indistinguishable from any other silent box-killer.
+ * Emitting an emerg + a stack trace here pins "the module OOM'd" as the
+ * cause and shows the exact caller (the kernel slab / pin-init / engine path
+ * that requested the allocation). Called from the Rust handler, which cannot
+ * use the textually-scoped `oxlog!` macro.
+ */
+void oxidefs_alloc_failed(size_t size, size_t align)
+{
+	pr_emerg("oxidefs DIAG: RUST ALLOC FAILED size=%zu align=%zu (OOM handler about to hang)\n",
+		  size, align);
+	dump_stack();
 }
 
 /* ─────────────────────────────────────────────────────────────────────
@@ -306,19 +339,44 @@ void oxidefs_kfree(void *ptr)
  * ───────────────────────────────────────────────────────────────────── */
 
 /**
+ * oxidefs_file_valid - true if @f is a usable `struct file`.
+ * @f: the handle (may be NULL or an `ERR_PTR`).
+ *
+ * A usable handle is a real kernel object pointer: neither NULL nor an
+ * `ERR_PTR`. `filp_open` returns `ERR_PTR(-errno)` on failure (contrary to
+ * the old assumption that it only ever returns NULL to modules), and the
+ * Rust side maps only *NULL* to its `Io` error — an `ERR_PTR` slips past
+ * that `NonNull` check and, if dereferenced, takes the machine down in
+ * `rw_verify_area` on a corrupted `struct file *`. Treat both NULL and
+ * `ERR_PTR` as "no usable handle".
+ */
+static inline int oxidefs_file_valid(struct file *f)
+{
+	return !IS_ERR_OR_NULL(f);
+}
+
+/**
  * oxidefs_vdev_open - open a vdev file for pool create/open.
  * @path: absolute path (from `oxidefs_vdev_root` or the `path` nvlist key).
  * @create: 1 = `O_CREAT` (pool create: make the file if missing),
  *          0 = plain open (pool import).
  *
- * Returns the `struct file` (NULL on failure — `filp_open` never returns
- * ERR_PTR to modules; the Rust side maps NULL to the engine's `Io` error).
+ * Returns the `struct file`, or NULL on failure. `filp_open` returns
+ * `ERR_PTR(-errno)` on failure (NOT NULL, as previously assumed), so this
+ * maps `IS_ERR` to NULL: the Rust side maps NULL to the engine's `Io`
+ * error, and this is what keeps an `ERR_PTR` from crossing the FFI and
+ * being dereferenced as a live file (the `rw_verify_area` oops).
  */
 struct file *oxidefs_vdev_open(const char *path, unsigned int create)
 {
-	int flags = O_RDWR | (create ? O_CREAT : 0);
+	int flags = O_RDWR | O_LARGEFILE | (create ? O_CREAT : 0);
+	struct file *f = filp_open(path, flags, 0644);
 
-	return filp_open(path, flags, 0644);
+	if (IS_ERR(f)) {
+		pr_err("oxidefs: vdev_open(%s) failed: %ld\n", path, PTR_ERR(f));
+		return NULL;
+	}
+	return f;
 }
 
 /**
@@ -329,6 +387,10 @@ struct file *oxidefs_vdev_open(const char *path, unsigned int create)
  */
 ssize_t oxidefs_vdev_read(struct file *file, void *buf, size_t len, loff_t *pos)
 {
+	if (!oxidefs_file_valid(file)) {
+		pr_err("oxidefs: vdev_read on invalid handle %px\n", file);
+		return -EIO;
+	}
 	return kernel_read(file, buf, len, pos);
 }
 
@@ -339,6 +401,10 @@ ssize_t oxidefs_vdev_read(struct file *file, void *buf, size_t len, loff_t *pos)
  */
 ssize_t oxidefs_vdev_write(struct file *file, const void *buf, size_t len, loff_t *pos)
 {
+	if (!oxidefs_file_valid(file)) {
+		pr_err("oxidefs: vdev_write on invalid handle %px\n", file);
+		return -EIO;
+	}
 	return kernel_write(file, buf, len, pos);
 }
 
@@ -350,6 +416,10 @@ ssize_t oxidefs_vdev_write(struct file *file, const void *buf, size_t len, loff_
  */
 int oxidefs_vdev_fsync(struct file *file)
 {
+	if (!oxidefs_file_valid(file)) {
+		pr_err("oxidefs: vdev_fsync on invalid handle %px\n", file);
+		return -EIO;
+	}
 	return vfs_fsync(file, 0);
 }
 
@@ -371,6 +441,10 @@ int oxidefs_vdev_truncate(struct file *file, loff_t len)
 	char zero = 0;
 	ssize_t n;
 
+	if (!oxidefs_file_valid(file)) {
+		pr_err("oxidefs: vdev_truncate on invalid handle %px\n", file);
+		return -EIO;
+	}
 	if (len <= 0)
 		return 0;
 	pos = len - 1;
@@ -388,6 +462,10 @@ int oxidefs_vdev_truncate(struct file *file, loff_t len)
  */
 loff_t oxidefs_vdev_size(struct file *file)
 {
+	if (!oxidefs_file_valid(file)) {
+		pr_err("oxidefs: vdev_size on invalid handle %px\n", file);
+		return -EIO;
+	}
 	return i_size_read(file_inode(file));
 }
 
@@ -396,6 +474,11 @@ loff_t oxidefs_vdev_size(struct file *file)
  */
 void oxidefs_vdev_close(struct file *file)
 {
+	/* fput(NULL) is safe, but an ERR_PTR handle is not — skip it. The
+	 * primary path is oxidefs_vdev_open converting IS_ERR to NULL, so this
+	 * is only reached with a real handle (or NULL). */
+	if (!oxidefs_file_valid(file))
+		return;
 	fput(file);
 }
 

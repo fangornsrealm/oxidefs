@@ -146,10 +146,12 @@ lc_dmesg_guard() {
 # protocol: vdev paths resolve against CWD — we pass absolute paths too).
 # Kernel leg: NO OFS_ROOT (it would force the in-process control-plane path)
 # — the CLI is told `--driver=kernel --dev /dev/oxidefs` explicitly, and a
-# rc 99 ends the op as SKIP (lc_kernel_rc99).
+# rc 99 ends the op as SKIP (lc_kernel_rc99). The device node is
+# root:root 0600, so the CLI runs under ${SUDO[@]} (empty when already
+# root; lifecycle_run.sh re-derives SUDO after resolving SUDO_CMD).
 lc_opool() {
     if [ "$LC_RESOLVED_DRIVER" = kernel ]; then
-        OUT="$(cd "$ROOT" && env -u OFS_ROOT "$BIN/opool" --driver=kernel --dev "$LC_KERNEL_DEV" "$@" 2>"$WORK/err.txt")"
+        OUT="$(cd "$ROOT" && "${SUDO[@]}" env -u OFS_ROOT "$BIN/opool" --driver=kernel --dev "$LC_KERNEL_DEV" "$@" 2>"$WORK/err.txt")"
     else
         OUT="$(cd "$ROOT" && env OFS_ROOT="${OFS_ROOT_DIR:?}" "$BIN/opool" "$@" 2>"$WORK/err.txt")"
     fi
@@ -160,7 +162,7 @@ lc_opool() {
 
 lc_ofs() {
     if [ "$LC_RESOLVED_DRIVER" = kernel ]; then
-        OUT="$(cd "$ROOT" && env -u OFS_ROOT "$BIN/ofs" --driver=kernel --dev "$LC_KERNEL_DEV" "$@" 2>"$WORK/err.txt")"
+        OUT="$(cd "$ROOT" && "${SUDO[@]}" env -u OFS_ROOT "$BIN/ofs" --driver=kernel --dev "$LC_KERNEL_DEV" "$@" 2>"$WORK/err.txt")"
     else
         OUT="$(cd "$ROOT" && env OFS_ROOT="${OFS_ROOT_DIR:?}" "$BIN/ofs" "$@" 2>"$WORK/err.txt")"
     fi
@@ -178,7 +180,7 @@ lc_ofs_read_md5() {
     local ds="$1" p="$2" tf
     tf="$(mktemp "$WORK/.readtmp.XXXXXX")"
     if [ "$LC_RESOLVED_DRIVER" = kernel ]; then
-        ( cd "$ROOT" && env -u OFS_ROOT "$BIN/ofs" --driver=kernel --dev "$LC_KERNEL_DEV" fs read "$ds" "$p" ) > "$tf" 2> "$WORK/err.txt"
+        ( cd "$ROOT" && "${SUDO[@]}" env -u OFS_ROOT "$BIN/ofs" --driver=kernel --dev "$LC_KERNEL_DEV" fs read "$ds" "$p" ) > "$tf" 2> "$WORK/err.txt"
     else
         ( cd "$ROOT" && env OFS_ROOT="${OFS_ROOT_DIR:?}" "$BIN/ofs" fs read "$ds" "$p" ) > "$tf" 2> "$WORK/err.txt"
     fi

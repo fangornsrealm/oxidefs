@@ -1,6 +1,23 @@
 # OxideFS kernel: LLVM X86 soft-float `memcpy` mis-lowering (data loss)
 
-**Status (2026-11-29): root cause pinned, build fixed, module boots.**
+**Status (2026-12-01) — the compiler bug is real, but the causal claim is
+RETRACTED.** The analysis below stands and was re-verified on the host's
+clang 22.1.8 (the same LLVM rustc 1.98.1 ships): `clang -O3 -S min_sf.ll`
+still emits the even-byte-only copy. But the claim that this
+mis-lowering produced this project's kernel oops is **retracted**: the
+one captured oops (2026-11-30 06:00:50, in
+`kernel/oxidefs-kmodule/.oxk_journal.txt`) has the backtrace
+`rw_verify_area` ← `kernel_write` ← `oxidefs_vdev_truncate` ←
+`create_pool`, faulting at `file + 4` with `file = 0xffffffffffffffb5`
+(`ERR_PTR(-75)`) — a kernel `ERR_PTR` from `filp_open` that crossed the
+C↔Rust FFI unchecked. That is a different code path (and era) from a
+corrupted reply copy, and it is fixed in-tree (`backend.c`:
+`oxidefs_vdev_open` maps `IS_ERR → NULL`; `oxidefs_file_valid` guards
+every vdev op). **Do not debug this project's box-kills against this
+tory.** The `-sse,-sse2` build flag stays as defense-in-depth against
+this real (but untriggered) compiler bug.
+
+**Status (2026-11-29): build fixed, module boots.**
 Upstream bug report drafted in [`BUG_UPSTREAM_LLVM.md`](BUG_UPSTREAM_LLVM.md)
 (not yet filed — needs a GitHub account).
 
@@ -13,11 +30,13 @@ at **-O1 or above** (and, in the real adapter, also at -O0) mis-lowers to a
 the first 16 payload bytes are stored (plus the trailing qword) — 8 of 16
 bytes are **silently dropped**. No warning, no crash at the copy site.
 
-In this project the victim was the 24-byte `Result<Nvlist, Error>` sret
-payload copy in `dispatch::handle_pool_tryimport`
-(`crates/oxidefs-kmod-adapter/src/lib.rs`): the corrupted `{cap, ptr}` head
-reached `Vec<Nvpair>::drop` → `kfree(corrupt ptr)` → **kernel oops on
-`ZFS_IOC_POOL_TRYIMPORT`**.
+In this project the *suspected* victim was the 24-byte
+`Result<Nvlist, Error>` sret payload copy in `dispatch::handle_pool_tryimport`
+(`crates/oxidefs-kmod-adapter/src/lib.rs`): a corrupted `{cap, ptr}` head
+would reach `Vec<Nvpair>::drop` → `kfree(corrupt ptr)`. **Attribution
+retracted (2026-12-01, see Status above):** no such oops appears in the
+captured journal — the one oops on record (2026-11-30) is the
+`rw_verify_area` / `ERR_PTR` one from the vdev `truncate` path.
 
 ## Minimal repro (7 lines, no Rust required)
 

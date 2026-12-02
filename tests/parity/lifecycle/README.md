@@ -28,6 +28,49 @@ Status vocabulary (recorded to `results/summary.tsv`):
 (a `GAP` row = a documented OxideFS gap; the cell completed and the row
 flips to PASS when the gap is fixed).
 
+## Driver legs (M3 — `--driver=fuse|kernel|auto`)
+
+The oxide cell's control plane can run on two drivers
+(`lifecycle_run.sh --driver=…`, or `LC_DRIVER`):
+
+- **fuse** (default behavior) — the in-process engine over `/dev/fuse`:
+  the full surface, `OFS_ROOT` set, no kernel module.
+- **kernel** — the in-kernel `oxidefs.ko` module over `/dev/oxidefs`:
+  `lc_opool`/`lc_ofs` pass `--driver=kernel --dev /dev/oxidefs` (no
+  `OFS_ROOT`). A CLI exit **99** (the kernel `ENOTSUP`/`ENOSYS`/`ENOTTY`
+  class, the 25-of-58 scope gap) ends the op as a **documented SKIP** — and
+  because a SKIPed op's state is a precondition for the later ops, the
+  remaining ops SKIP too (not FAIL). The cross-backend interop phases
+  (z2ox/ox2z) SKIP on the kernel leg (data-plane bars).
+- **auto** — prefer FUSE; fall back to the module only if it is ALREADY
+  loaded (auto never loads it).
+
+Kernel-leg lifecycle (root required): the harness **insmods only a module
+this run loaded** (a pre-loaded module is left in place), asserts the
+module **refcount is 0 at exit** (a live `/dev/oxidefs` fd wedges the rmmod
+— hard FAIL), then rmmods. The EXIT trap is the safety net for early exits.
+
+### The `--repeat N` stress bar (the box-kill fluke test)
+
+`--repeat=N` (or `LC_REPEAT=N`) runs the whole matrix N times. On the
+kernel leg every iteration is a **fresh insmod → ops → rmmod cycle** — the
+module init and the rmmod/unload window are re-exercised every time. The
+`kernel/oxidefs-kmodule/.oxk_evidence/PENDING_EVIDENCE` flag is **armed at
+the start of each kernel-leg iteration and disarmed by a clean one**, so a
+box death mid-iteration is auto-captured on the next boot by
+`oxidefs-evidence.service` (dead-boot journal + the continuous
+`journalctl -kf` live log) even if the test shell dies with the reset. A
+FAILing iteration stops the run (a red state is not evidence) and leaves
+the flag armed. Acceptance criterion (user, 2026-12-01): **N clean cycles
+without a box reset → the historical box-kill stands as a fluke**.
+
+```sh
+make parity-lifecycle LC_DRIVER=kernel LC_VDEV=single LC_REPEAT=100
+# lean stress (the box-risky leg only; skips the zfs cell + parity rows):
+bash tests/parity/lifecycle/lifecycle_run.sh \
+    --driver=kernel --vdev=single --cell=lc_single_ox --repeat=100
+```
+
 ### The op registry (per vdev type)
 
 `lifecycle_ops.sh:lc_ops_for <vdev>` is the single source of truth. The shared

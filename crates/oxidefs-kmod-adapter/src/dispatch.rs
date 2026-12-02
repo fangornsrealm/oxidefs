@@ -1750,13 +1750,13 @@ macro_rules! dispatch_payload {
 /// in-kernel task stack was already near its 16 KiB budget and the
 /// `Error` drop glued a heap free onto the consumer's frame. Note that
 /// the oops which first motivated this refactor was **not** a stack
-/// overflow: it was a confirmed rustc 1.98.1 / LLVM 22.1.2 codegen
-/// miscompile — a byte-skip 24-byte copy under the kernel target's
-/// `+soft-float` feature at `-O`, corrupting the reply `Nvlist` before
-/// its drop. See
-/// `tests/kernel/rustc-softfloat-miscompile/RUSTC_BUG_REPORT.md` for the
-/// full analysis, and `kernel/oxidefs-kmodule/rust/build-libs.sh`
-/// (`-C target-feature=-soft-float`) for the workaround.)
+/// overflow and **not** a compiler bug: it was a kernel `ERR_PTR` from
+/// `filp_open` crossing the C↔Rust FFI unchecked and being dereferenced
+/// as a `struct file *` (the `rw_verify_area` oops captured in
+/// `kernel/oxidefs-kmodule/.oxk_journal.txt`, 2026-11-30 —
+/// `oxidefs_vdev_truncate` ← `create_pool`). That path is hardened
+/// in-tree now (`oxidefs_vdev_open` maps `IS_ERR → NULL`;
+/// `oxidefs_file_valid` guards every vdev op in `backend.c`).)
 ///
 /// # Failure errnos
 ///
@@ -2626,6 +2626,53 @@ mod tests {
                 result, -ENOTSUP,
                 "command 0x{code:04x} should be NotSupported, got: {result}"
             );
+        }
+    }
+
+    /// K1 sweep replay (box-safe engine-logic check): drive **every**
+    /// implemented `ZFS_IOC_*` command through [`dispatch`] with an **empty**
+    /// input nvlist and a non-existent pool name (`"probe"`) — exactly the
+    /// shape `opool status --dev` (`probe_dispatch`) sends against the kernel
+    /// module. Under AddressSanitizer this catches any heap OOB / UAF in the
+    /// shallow handlers + nvlist decode/encode + `ZfsCmdWire` that the kernel
+    /// K1 sweep exercises, with **zero** risk to the box. (With the
+    /// `FileBlockIo` test backend the pool ops go *deeper* than the kernel's
+    /// empty-root early-fail, so this also covers the deep `Spa` paths.)
+    #[test]
+    fn k1_sweep_empty_nvlist_all_implemented() {
+        let (ctx, backend, _dir) = setup();
+        let cmds = [
+            ZFS_IOC_POOL_STATS,
+            ZFS_IOC_POOL_CONFIGS,
+            ZFS_IOC_CREATE,
+            ZFS_IOC_DESTROY,
+            ZFS_IOC_SNAPSHOT,
+            ZFS_IOC_TMP_SNAPSHOT,
+            ZFS_IOC_CLONE,
+            ZFS_IOC_DESTROY_SNAPS,
+            ZFS_IOC_DATASET_LIST_NEXT,
+            ZFS_IOC_SNAPSHOT_LIST_NEXT,
+            ZFS_IOC_POOL_DESTROY,
+            ZFS_IOC_POOL_CREATE,
+            ZFS_IOC_POOL_IMPORT,
+            ZFS_IOC_POOL_EXPORT,
+            ZFS_IOC_POOL_TRYIMPORT,
+            ZFS_IOC_POOL_SCRUB,
+            ZFS_IOC_VDEV_ADD,
+            ZFS_IOC_VDEV_REMOVE,
+            ZFS_IOC_VDEV_ATTACH,
+            ZFS_IOC_SET_PROP,
+            ZFS_IOC_INHERIT_PROP,
+            ZFS_IOC_SEND,
+            ZFS_IOC_RECV,
+            ZFS_IOC_POOL_SET_PROPS,
+            ZFS_IOC_POOL_GET_PROPS,
+        ];
+        for cmd in cmds {
+            let (mut wire, _buf) = make_wire("probe", 4096);
+            // The kernel maps the returned errno and drops the `Error` inside
+            // the crate; we only need the call to run clean (no OOB/UAF).
+            let _ = dispatch(&ctx, &backend, cmd, &mut wire, Txg::MINIMUM);
         }
     }
 

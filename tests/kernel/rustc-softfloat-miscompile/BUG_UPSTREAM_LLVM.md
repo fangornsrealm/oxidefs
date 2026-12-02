@@ -151,7 +151,15 @@ produces today as a workaround.
 ## Real-world impact
 
 A 24-byte `Result<T, E>`-style sret payload copy in a Linux kernel module
-compiled with rustc (kernel target `+soft-float`) lost 8 bytes of the head;
-the corrupted pointer reached `kfree` and oopsed the kernel. (OxideFS
-`oxidefs-kmod-adapter`, rustc 1.98.1 / LLVM 22.1.8; see the repo's
-`tests/kernel/rustc-softfloat-miscompile/` for the full analysis.)
+compiled with rustc (kernel target `+soft-float`) loses 8 bytes of the
+head; a corrupted pointer reaching `kfree` oopses the kernel. (OxideFS
+`oxidefs-kmod-adapter` build, rustc 1.98.1 / LLVM 22.1.8; the repo's
+`tests/kernel/rustc-softfloat-miscompile/` tracks the project-side
+analysis.)
+
+**Correction (2026-12-01):** the only kernel oops captured in that
+project (2026-11-30, `rw_verify_area` ← `kernel_write` ←
+`oxidefs_vdev_truncate` ← `create_pool`) was a kernel `ERR_PTR` from
+`filp_open` crossing the C↔Rust FFI unchecked — **not** this
+mis-lowering. The "corrupted pointer reached `kfree`" attribution is
+retracted; this report stands as the compiler-level analysis only.

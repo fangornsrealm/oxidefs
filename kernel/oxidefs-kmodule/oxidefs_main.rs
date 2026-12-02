@@ -100,6 +100,7 @@ use alloc::vec;
 extern "C" {
     fn oxidefs_kmalloc(size: usize, align: usize) -> *mut core::ffi::c_void;
     fn oxidefs_kfree(ptr: *mut core::ffi::c_void);
+    fn oxidefs_alloc_failed(size: usize, align: usize);
 }
 
 /// The module's global allocator: the `alloc` chain over the C shim.
@@ -123,7 +124,11 @@ static OXIDEFS_GLOBAL_ALLOC: KmallocGlobal = KmallocGlobal;
 
 #[no_mangle]
 fn _RNvCs19qJvbSQqYX_7___rustc26___rust_alloc_error_handler(_size: usize, _align: usize) -> ! {
-    // OOM (a null `oxidefs_kmalloc`): unrecoverable in kernel context.
+    // OOM (a null allocation): unrecoverable in kernel context. Log + dump the
+    // stack BEFORE hanging so an OOM-driven box-killer is distinguishable from
+    // any other silent hang (and shows the requesting caller). The C hook
+    // cannot use the textually-scoped `oxlog!` macro, so it is a C function.
+    unsafe { oxidefs_alloc_failed(_size, _align) };
     loop {
         unsafe { core::hint::unreachable_unchecked() };
     }
@@ -444,8 +449,12 @@ fn engine_dispatch(name: &str, cmd: u32, arg: usize) -> Result<isize> {
     // carrying crosses the crate boundary for this module to drop. (The
     // previous `OxideResult<()>` return let the consumer drop the `Error`;
     // with the module frame near the 16 KiB `THREAD_SIZE` budget that was
-    // refactored away. The Gate-3 oops itself was a kernel-stack overflow,
-    // not a codegen bug — see `probes/drop_probe/RUSTC_BUG_REPORT.md`.)
+    // refactored away. The oops which first motivated this refactor was a
+    // kernel `ERR_PTR` from `filp_open` crossing the C↔Rust FFI unchecked
+    // and being dereferenced as a `struct file *` — the `rw_verify_area`
+    // oops in `.oxk_journal.txt` (`oxidefs_vdev_truncate` ←
+    // `create_pool`), now hardened in `backend.c` (`oxidefs_vdev_open`
+    // maps `IS_ERR → NULL`; `oxidefs_file_valid` guards every vdev op).)
     let result = oxidefs_kmod_adapter::dispatch::dispatch(
         ctx_slot(),
         backend_slot(),
@@ -505,7 +514,10 @@ impl compat::misc::DeviceOps for OxidefsOps {
     /// access-check / open factory the kernel `open` vtable hook runs).
     fn create(device: &Device) -> Result<Self, Error> {
         let dev = ARef::from(device);
-        oxlog!(dbg, "/dev/oxidefs opened");
+        // DIAG (INFO so it survives the log level): count per-open creations
+        // so a live probe shows how many of the K1 59 opens completed before
+        // a hang (vs. dying after the last ioctl / during rmmod).
+        oxlog!(info, "/dev/oxidefs opened (per-open create)\n");
         Ok(OxidefsOps { dev })
     }
 
@@ -549,6 +561,12 @@ impl Drop for EngineFree {
     #[allow(static_mut_refs)]
     fn drop(&mut self) {
         unsafe {
+            // DIAG: the K1 box-kills land *after* the full ioctl sweep,
+            // i.e. during `rmmod`. These markers pin the exact unload step a
+            // hang occurs in (drop-ctx vs drop-backend vs done) on the next
+            // live observation. INFO level so it survives the kernel log level
+            // (the DBG per-ioctl markers are filtered out of the dying boot).
+            oxlog!(info, "unload: dropping CTX_SLOT (OxidefsContext)\n");
             // The ctx's pools hold the vdev files (the backend's open
             // handles), so the ctx (and its pools) is dropped *before* the
             // backend; both free their memory through the module allocator.
@@ -556,10 +574,15 @@ impl Drop for EngineFree {
                 core::ptr::drop_in_place(CTX_SLOT as *mut oxidefs_kmod_adapter::OxidefsContext);
                 CTX_SLOT = core::ptr::null();
             }
+            oxlog!(
+                info,
+                "unload: dropped CTX_SLOT; dropping BACKEND_SLOT (OxidefsKernelBackend)\n"
+            );
             if !BACKEND_SLOT.is_null() {
                 core::ptr::drop_in_place(BACKEND_SLOT as *mut backend::OxidefsKernelBackend);
                 BACKEND_SLOT = core::ptr::null();
             }
+            oxlog!(info, "unload: both slots freed\n");
         }
     }
 }

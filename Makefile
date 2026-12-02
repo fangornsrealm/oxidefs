@@ -149,8 +149,12 @@ parity-algs:
 #   make parity-lifecycle LC_VDEV=mirror  one vdev type (single|mirror|raidz1|raidz2|raidz3)
 #   LC_DRIVER=fuse|kernel|auto            the oxide cell's driver leg (default auto →
 #                                         FUSE if /dev/fuse exists, else the loaded module)
+#   LC_REPEAT=N                           run the whole matrix N times (the box-kill
+#                                         stress bar; kernel leg: a fresh insmod → ops →
+#                                         rmmod cycle per iteration, evidence-flag armed
+#                                         per iteration — a clean iteration disarms it)
 parity-lifecycle:
-	bash tests/parity/lifecycle/lifecycle_run.sh $(if $(LC_VDEV),--vdev=$(LC_VDEV),) $(if $(LC_DRIVER),--driver=$(LC_DRIVER),)
+	bash tests/parity/lifecycle/lifecycle_run.sh $(if $(LC_VDEV),--vdev=$(LC_VDEV),) $(if $(LC_DRIVER),--driver=$(LC_DRIVER),) $(if $(LC_REPEAT),--repeat=$(LC_REPEAT),)
 
 # Userspace-kernel unit tests (70_PLAN_userspace_kernel_unit_tests.md §7/§8):
 #   L0 (G1) — nvpair/core/ioctl/safe unit suites + ZfsCmd offset const-asserts

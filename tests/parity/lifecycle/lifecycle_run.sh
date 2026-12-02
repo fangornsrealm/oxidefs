@@ -20,6 +20,7 @@
 #
 # Usage:
 #   lifecycle_run.sh [--vdev=NAME|all] [--cell=NAME] [--driver=fuse|kernel|auto]
+#                    [--repeat=N]
 #
 # --driver: fuse (the in-process engine over /dev/fuse — the full surface,
 #          the default behavior), kernel (the in-kernel oxidefs.ko module
@@ -27,6 +28,15 @@
 #          as a documented SKIP, and the z2ox/ox2z interop phases are SKIP),
 #          auto (prefer fuse; fall back to kernel only if the module is
 #          already loaded; never loads it).
+#
+# --repeat=N: run the whole vdev matrix N times (the box-kill stress bar).
+#          Kernel leg: every iteration is a FRESH insmod → ops → rmmod
+#          cycle, so the module init AND the rmmod/unload window are
+#          re-exercised each time — and the .oxk_evidence/PENDING_EVIDENCE
+#          flag is armed for the iteration's duration, so a box death
+#          mid-iteration is auto-captured on the next boot (the
+#          oxidefs-evidence.service kit). A clean iteration disarms it.
+#          A FAILing iteration stops the run (a red state is not evidence).
 #
 # Exit: 0 all PASS/SKIP/EXPECTED-FAIL; 1 on any FAIL.
 set -u
@@ -46,11 +56,13 @@ mkdir -p "$RESULTS"
 VDEV_FILTER="all"
 CELL_FILTER=""
 LC_DRIVER="auto"
+LC_REPEAT="${LC_REPEAT:-1}"
 while [ $# -gt 0 ]; do
     case "$1" in
         --vdev=*)   VDEV_FILTER="${1#--vdev=}" ;;
         --cell=*)   CELL_FILTER="${1#--cell=}" ;;
         --driver=*) LC_DRIVER="${1#--driver=}" ;;
+        --repeat=*) LC_REPEAT="${1#--repeat=}" ;;
         *) printf 'unknown argument: %s\n' "$1" >&2; exit 2 ;;
     esac
     shift
@@ -58,6 +70,9 @@ done
 case "$LC_DRIVER" in
     fuse|kernel|auto) : ;;
     *) printf 'driver must be fuse|kernel|auto\n' >&2; exit 2 ;;
+esac
+case "$LC_REPEAT" in
+    ''|*[!0-9]*|0) printf 'repeat must be a positive integer\n' >&2; exit 2 ;;
 esac
 case "$VDEV_FILTER" in
     all) VDEV_TYPES=(single mirror raidz1 raidz2 raidz3) ;;
@@ -137,7 +152,12 @@ lc_kernel_teardown() {
     return 0
 }
 trap 'lc_kernel_teardown' EXIT
-if [ "$LC_RESOLVED_DRIVER" = kernel ]; then
+# Per-iteration form (the --repeat stress driver calls this every cycle):
+# insmod only when the module is ABSENT, and reset the teardown one-shot so
+# this iteration's rmmod runs. A pre-loaded module is left in place (its
+# teardown is the user's, not the harness').
+lc_kernel_preflight() {
+    [ "$LC_RESOLVED_DRIVER" = kernel ] || return 0
     if [ ! -d /sys/module/oxidefs ]; then
         KO="$ROOT/kernel/oxidefs-kmodule/oxidefs.ko"
         [ -f "$KO" ] || { printf 'kernel leg: oxidefs.ko missing — build it first (make -C kernel/oxidefs-kmodule)\n' >&2; exit 1; }
@@ -146,7 +166,8 @@ if [ "$LC_RESOLVED_DRIVER" = kernel ]; then
         LC_KERNEL_LOADED_BY_US=1
     fi
     [ -e "$LC_KERNEL_DEV" ] || { printf 'kernel leg: %s missing after module load\n' "$LC_KERNEL_DEV" >&2; exit 1; }
-fi
+    LC_KERNEL_TEARDOWN_DONE=0
+}
 
 # ── binaries ─────────────────────────────────────────────────────────────
 if [ ! -x "$BIN/ofs" ] || [ ! -x "$BIN/opool" ]; then
@@ -624,8 +645,17 @@ run_cell() {
     return 1
 }
 
-# ── the matrix ───────────────────────────────────────────────────────────
+# ── the matrix (the --repeat N stress driver) ─────────────────────────────
+# One iteration = one full pass of the vdev matrix (both cells + parity).
+# FAILS accumulates across iterations; the repeat driver compares it
+# per-iteration to decide clean vs stop.
 FAILS=0
+CLEAN_ITERS=0
+# The evidence kit (durable across resets; the boot-capture service arms on
+# PENDING_EVIDENCE). Only touched on the kernel leg.
+EVID_DIR="$ROOT/kernel/oxidefs-kmodule/.oxk_evidence"
+EVID_FLAG="$EVID_DIR/PENDING_EVIDENCE"
+run_matrix() {
 for vdev in "${VDEV_TYPES[@]}"; do
     # Prune the PREVIOUS run's fingerprints before the cells of this vdev
     # run: if a cell FAILs this run (no fingerprint persisted), the
@@ -694,6 +724,48 @@ for vdev in "${VDEV_TYPES[@]}"; do
         lc_record "parity-$vdev" "state-parity" "SKIP"
     fi
 done
+}
+for rep in $(seq 1 "$LC_REPEAT"); do
+    if [ "$LC_REPEAT" -gt 1 ]; then
+        printf '\n== repeat %s/%s ==\n' "$rep" "$LC_REPEAT"
+    fi
+    if [ "$LC_RESOLVED_DRIVER" = kernel ]; then
+        # Fresh insmod → ops → rmmod cycle (the module init AND the
+        # rmmod/unload window are re-exercised every iteration), and the
+        # evidence flag arms the boot-time capture for the iteration's
+        # duration: a box death mid-iteration is auto-captured on the next
+        # boot even if this shell is killed by the reset.
+        lc_kernel_preflight
+        if [ -d "$EVID_DIR" ]; then
+            printf 'lifecycle_run %s: iteration %s/%s in progress (driver=kernel vdev=%s cell=%s) @ %s\n' \
+                "$$" "$rep" "$LC_REPEAT" "$VDEV_FILTER" "${CELL_FILTER:-all}" \
+                "$(date '+%Y-%m-%d %H:%M:%S %Z')" > "$EVID_FLAG"
+        fi
+    fi
+    fails_before=$FAILS
+    run_matrix
+    if [ "$LC_RESOLVED_DRIVER" = kernel ]; then
+        # Per-iteration teardown (rmmod what this run loaded — the unload
+        # window), then the verdict: a clean iteration disarms the flag.
+        t_rc=0
+        lc_kernel_teardown || t_rc=1
+        if [ "$FAILS" -eq "$fails_before" ] && [ "$t_rc" -eq 0 ]; then
+            rm -f "$EVID_FLAG" 2>/dev/null || true
+            CLEAN_ITERS=$((CLEAN_ITERS + 1))
+            printf 'repeat %s/%s: clean (module refcount 0%s, evidence flag disarmed)\n' \
+                "$rep" "$LC_REPEAT" "$([ "$LC_KERNEL_LOADED_BY_US" = 1 ] && printf ', rmmod' )"
+        else
+            printf 'repeat %s/%s: NOT clean — stopping (evidence flag left armed for the next boot)\n' "$rep" "$LC_REPEAT"
+            break
+        fi
+    else
+        if [ "$FAILS" -ne "$fails_before" ]; then
+            printf 'repeat %s/%s: FAIL — stopping (a red state is not evidence)\n' "$rep" "$LC_REPEAT"
+            break
+        fi
+        CLEAN_ITERS=$((CLEAN_ITERS + 1))
+    fi
+done
 
 # ── roll-up ──────────────────────────────────────────────────────────────
 # Kernel leg: the refcount-0 guard + the rmmod-of-what-we-loaded (the EXIT
@@ -702,6 +774,12 @@ done
 lc_kernel_teardown || :
 printf '\n== lifecycle results (%s) ==\n' "$RESULTS/summary.tsv"
 cat "$RESULTS/summary.tsv"
+if [ "$LC_REPEAT" -gt 1 ]; then
+    printf '\n== stress bar: %s/%s iterations clean on this boot ==\n' "$CLEAN_ITERS" "$LC_REPEAT"
+    if [ "$CLEAN_ITERS" -eq "$LC_REPEAT" ]; then
+        printf 'stress: %s full cycles completed with no box reset during the run — per the acceptance criterion the box-kill stands as a fluke (raise --repeat to push the bar)\n' "$CLEAN_ITERS"
+    fi
+fi
 if [ "$FAILS" -gt 0 ] || [ -s "$RESULTS/FAILURES" ]; then
     printf 'FAILURES:\n'
     sed 's/^/  /' "$RESULTS/FAILURES"

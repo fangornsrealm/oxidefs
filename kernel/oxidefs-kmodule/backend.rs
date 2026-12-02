@@ -28,6 +28,7 @@
 //! backend and the C reference's `path` handling). `probe_pool` has no
 //! pool name, so its nvlist must carry an explicit `path`.
 
+use alloc::ffi::CString;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
@@ -204,7 +205,11 @@ impl PoolBackend for OxidefsKernelBackend {
         let path = vdev_path(&self.root, Some(name), vdev_spec)?;
         let vdev_size = vdev_spec.get_u64("size").unwrap_or(128 << 20);
 
-        let file = unsafe { oxidefs_vdev_open(path.as_ptr() as *const core::ffi::c_char, 1) };
+        // `oxidefs_vdev_open` → C `filp_open` reads a NUL-terminated C string
+        // from kernel memory. A Rust `String` is *not* NUL-terminated, so pass
+        // a `CString` (bytes + trailing NUL) and keep it alive across the call.
+        let cpath = CString::new(path.as_str()).map_err(|_| EngineError::InvalidArgument)?;
+        let file = unsafe { oxidefs_vdev_open(cpath.as_ptr(), 1) };
         let file = non_null(file)?;
         unsafe {
             if oxidefs_vdev_truncate(file.as_ptr(), vdev_size as i64) < 0 {
@@ -231,7 +236,10 @@ impl PoolBackend for OxidefsKernelBackend {
         let path = vdev_path(&self.root, Some(name), vdev_spec)?;
         let vdev_size = vdev_spec.get_u64("size").unwrap_or(128 << 20);
 
-        let file = unsafe { oxidefs_vdev_open(path.as_ptr() as *const core::ffi::c_char, 0) };
+        // `filp_open` reads a NUL-terminated C string; a Rust `String` is not
+        // NUL-terminated, so hand it a `CString` kept alive across the call.
+        let cpath = CString::new(path.as_str()).map_err(|_| EngineError::InvalidArgument)?;
+        let file = unsafe { oxidefs_vdev_open(cpath.as_ptr(), 0) };
         let file = non_null(file)?;
 
         let io = KernelVdev(file);
@@ -251,7 +259,10 @@ impl PoolBackend for OxidefsKernelBackend {
         let path = vdev_path(&self.root, None, vdev_spec)?;
         let vdev_size = vdev_spec.get_u64("size").unwrap_or(128 << 20);
 
-        let file = unsafe { oxidefs_vdev_open(path.as_ptr() as *const core::ffi::c_char, 0) };
+        // `filp_open` reads a NUL-terminated C string; a Rust `String` is not
+        // NUL-terminated, so hand it a `CString` kept alive across the call.
+        let cpath = CString::new(path.as_str()).map_err(|_| EngineError::InvalidArgument)?;
+        let file = unsafe { oxidefs_vdev_open(cpath.as_ptr(), 0) };
         let file = non_null(file)?;
 
         let io = KernelVdev(file);
@@ -265,7 +276,10 @@ impl PoolBackend for OxidefsKernelBackend {
         // truncation — a leg that already carries a pool label keeps it
         // (the engine's in-use check reads it back); the size is the
         // file's actual size (C reads it from the file, `fstat`).
-        let file = unsafe { oxidefs_vdev_open(path.as_ptr() as *const core::ffi::c_char, 0) };
+        // `filp_open` reads a NUL-terminated C string; a Rust `String`/`&str`
+        // is not NUL-terminated, so hand it a `CString` kept alive across call.
+        let cpath = CString::new(path).map_err(|_| EngineError::InvalidArgument)?;
+        let file = unsafe { oxidefs_vdev_open(cpath.as_ptr(), 0) };
         let file = non_null(file).map_err(|_| EngineError::NotFound)?;
         let size = unsafe { oxidefs_vdev_size(file.as_ptr()) };
         if size <= 0 {
