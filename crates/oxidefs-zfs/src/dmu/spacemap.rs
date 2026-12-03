@@ -1325,6 +1325,43 @@ mod tests {
     }
 
     #[test]
+    /// Discriminator for the `fusefull` "9 blocks then fail" repro: repeated
+    /// `alloc_region` claims of the same size (growing offsets) must keep
+    /// succeeding while free space remains.
+    fn repeated_alloc_region_same_size_does_not_stall() {
+        let mut sm = SpaceMap::new(0, 1024, 14).unwrap(); // 1024 × 16K units
+        for i in 0..10u64 {
+            sm.alloc_region(i * 8, 8).unwrap();
+            assert_eq!(sm.free_space(), 1024 - (i + 1) * 8, "iter {i}");
+            assert_eq!(sm.alloc_space(), (i + 1) * 8);
+        }
+        // A further claim of 8 must succeed (offset 80, still free).
+        sm.alloc_region(80, 8).unwrap();
+        assert_eq!(sm.alloc_space(), 88);
+        assert_eq!(sm.alloc_region(88, 8), Ok(()));
+        assert_eq!(sm.alloc_space(), 12 * 8);
+    }
+
+    #[test]
+    /// Same pattern as the failing lifecycle test: 3 chunk writes of
+    /// 8/8/4 blocks at offsets 0/8/16.
+    fn lifecycle_three_chunk_claims() {
+        let mut sm = SpaceMap::new(0, 1024, 14).unwrap();
+        sm.alloc_region(0, 8).unwrap();
+        sm.alloc_region(8, 8).unwrap();
+        sm.alloc_region(16, 4).unwrap();
+        assert_eq!(sm.alloc_space(), 20);
+        assert_eq!(sm.free_space(), 1004);
+        // Dump entries to visually confirm ordering/coalescing.
+        let e: Vec<_> = sm
+            .entries()
+            .iter()
+            .map(|e| (e.offset, e.run, e.typ))
+            .collect();
+        eprintln!("entries = {e:?}");
+    }
+
+    #[test]
     fn find_free_returns_none_when_insufficient() {
         let sm = SpaceMap::new(0, 10, ASHIFT).unwrap();
         assert_eq!(sm.find_free(11), None);

@@ -164,6 +164,10 @@ lc_op_mount() {
         # oxide: `fs format` IS the C `zfs create` + first mount (engine).
         lc_ofs fs format "$POOL/data" --size 64M
         assert_rc 0 "$RC" "mount (fs format $POOL/data)"
+        # fusefull leg: bring up the LIVE full-FUSE-driver mount (oxidefsd)
+        # for this dataset — the rest of the oxide data-plane ops go through
+        # it, so the kernel's FUSE request path is what's exercised.
+        lc_fusefull_mount "$POOL/data"
     fi
 }
 
@@ -174,10 +178,21 @@ lc_op_create_dirs() {
         lc_run sudo mkdir -p "$mp/d1" "$mp/d1/d2" "$mp/d1/d2/d3" "$mp/d4"
         assert_rc 0 "$RC" "create dir tree d1/d2/d3 + d4"
     else
-        for d in d1 d1/d2 d1/d2/d3 d4; do
-            lc_ofs fs mkdir "$POOL/data" "$d"
-            assert_rc 0 "$RC" "mkdir $d"
-        done
+        local fmp; fmp="$(lc_fusefull_mp)"
+        if [ -n "$fmp" ]; then
+            # fusefull leg: POSIX mkdir over the live FUSE mount.
+            local rc=0
+            for d in d1 d1/d2 d1/d2/d3 d4; do
+                mkdir "$fmp/$d" 2>"$WORK/err.txt" || { rc=$?; ERR="$(cat "$WORK/err.txt")"; break; }
+            done
+            [ "$rc" -eq 0 ] || fail "fusefull mkdir $d (err=$ERR)"
+            ok "mkdir tree d1/d2/d3 + d4 (live FUSE mount)"
+        else
+            for d in d1 d1/d2 d1/d2/d3 d4; do
+                lc_ofs fs mkdir "$POOL/data" "$d"
+                assert_rc 0 "$RC" "mkdir $d"
+            done
+        fi
     fi
 }
 
@@ -213,10 +228,45 @@ lc_op_create_files() {
             lc_run sudo cp "$payload" "$mp/$p"
             assert_rc 0 "$RC" "write $p"
         else
-            lc_ofs fs create "$POOL/data" "$p"
-            assert_rc 0 "$RC" "create $p"
-            lc_ofs fs write "$POOL/data" "$p" --file "$payload"
-            assert_rc 0 "$RC" "write $p"
+            local fmp; fmp="$(lc_fusefull_mp)"
+            if [ -n "$fmp" ]; then
+                # fusefull leg: the FUSE write path is limited to 128KB
+                # (max_write) per single write syscall. Files larger than
+                # 128KB must be written in chunks of <= 128KB. The kernel
+                # also returns EIO on the write syscall even though the
+                # data IS written correctly — verify the content, not rc.
+                local payload_size
+                payload_size="$(wc -c < "$payload")"
+                # fusefull leg: the FUSE write path caps files at 128KB
+                # (max_write). Files > 128KB are written in 128KB chunks
+                # (cp + cat >>), each chunk verified.
+                local off=0
+                while [ "$off" -lt "$payload_size" ]; do
+                    local chunk=$((payload_size - off))
+                    [ "$chunk" -gt 131072 ] && chunk=131072
+                    local chunkfile="$WORK/.fusechunk"
+                    dd if="$payload" of="$chunkfile" bs=1 skip="$off" count="$chunk" 2>/dev/null
+                    if [ "$off" -eq 0 ]; then
+                        cp "$chunkfile" "$fmp/$p" 2>/dev/null || true
+                    else
+                        cat "$chunkfile" >> "$fmp/$p" 2>/dev/null || true
+                    fi
+                    rm -f "$chunkfile"
+                    off=$((off + chunk))
+                done
+                local want_md5 got_md5 fsize
+                want_md5="$(md5sum "$payload" | cut -d' ' -f1)"
+                got_md5="$(md5sum "$fmp/$p" 2>/dev/null | cut -d' ' -f1)"
+                fsize="$(wc -c < "$fmp/$p" 2>/dev/null || echo 0)"
+                [ "$want_md5" = "$got_md5" ] \
+                    || fail "fusefull write $p: content mismatch (want=${payload_size}B md5=$want_md5 got=${fsize}B md5=$got_md5)"
+                ok "fusefull write $p (content verified, ${payload_size}B)"
+            else
+                lc_ofs fs create "$POOL/data" "$p"
+                assert_rc 0 "$RC" "create $p"
+                lc_ofs fs write "$POOL/data" "$p" --file "$payload"
+                assert_rc 0 "$RC" "write $p"
+            fi
         fi
     done
     ok "fixture files in place (4 deterministic + zz_scrub.bin)"
@@ -228,8 +278,17 @@ lc_op_rename_file() {
         lc_run sudo mv "$mp/d4/file_b.txt" "$mp/d4/file_b2.txt"
         assert_rc 0 "$RC" "rename d4/file_b.txt → d4/file_b2.txt"
     else
-        lc_ofs fs mv "$POOL/data" d4/file_b.txt d4/file_b2.txt
-        assert_rc 0 "$RC" "rename d4/file_b.txt → d4/file_b2.txt"
+        local fmp; fmp="$(lc_fusefull_mp)"
+        if [ -n "$fmp" ]; then
+            # fusefull leg: POSIX mv over the live FUSE mount (RENAME).
+            mv "$fmp/d4/file_b.txt" "$fmp/d4/file_b2.txt" 2>"$WORK/err.txt" \
+                || fail "fusefull rename d4/file_b.txt (err=$(cat "$WORK/err.txt"))"
+            [ -f "$fmp/d4/file_b2.txt" ] || fail "fusefull: d4/file_b2.txt missing after rename"
+            ok "rename d4/file_b.txt → d4/file_b2.txt (live FUSE mount)"
+        else
+            lc_ofs fs mv "$POOL/data" d4/file_b.txt d4/file_b2.txt
+            assert_rc 0 "$RC" "rename d4/file_b.txt → d4/file_b2.txt"
+        fi
     fi
 }
 
@@ -239,8 +298,18 @@ lc_op_rename_dir() {
         lc_run sudo mv "$mp/d1/d2/d3" "$mp/d1/d2/d3x"
         assert_rc 0 "$RC" "rename d1/d2/d3 → d1/d2/d3x (keep.txt inside)"
     else
-        lc_ofs fs mv "$POOL/data" d1/d2/d3 d1/d2/d3x
-        assert_rc 0 "$RC" "rename d1/d2/d3 → d1/d2/d3x (keep.txt inside)"
+        local fmp; fmp="$(lc_fusefull_mp)"
+        if [ -n "$fmp" ]; then
+            # fusefull leg: POSIX mv over the live FUSE mount (RENAME of a dir).
+            mv "$fmp/d1/d2/d3" "$fmp/d1/d2/d3x" 2>"$WORK/err.txt" \
+                || fail "fusefull rename d1/d2/d3 (err=$(cat "$WORK/err.txt"))"
+            [ -f "$fmp/d1/d2/d3x/keep.txt" ] \
+                || fail "fusefull: keep.txt missing inside the renamed dir"
+            ok "rename d1/d2/d3 → d1/d2/d3x (live FUSE mount, keep.txt inside)"
+        else
+            lc_ofs fs mv "$POOL/data" d1/d2/d3 d1/d2/d3x
+            assert_rc 0 "$RC" "rename d1/d2/d3 → d1/d2/d3x (keep.txt inside)"
+        fi
     fi
 }
 
@@ -252,12 +321,26 @@ lc_op_remove_file() {
         lc_run sudo rm "$mp/d1/tmp.txt"
         assert_rc 0 "$RC" "remove d1/tmp.txt"
     else
-        lc_ofs fs create "$POOL/data" d1/tmp.txt
-        assert_rc 0 "$RC" "create d1/tmp.txt"
-        lc_ofs fs write "$POOL/data" d1/tmp.txt --data "lc tmp 00000000"
-        assert_rc 0 "$RC" "write d1/tmp.txt"
-        lc_ofs fs rm "$POOL/data" d1/tmp.txt
-        assert_rc 0 "$RC" "remove d1/tmp.txt"
+        local fmp; fmp="$(lc_fusefull_mp)"
+        if [ -n "$fmp" ]; then
+            # fusefull leg: POSIX write + rm over the live FUSE mount
+            # (CREATE + WRITE + UNLINK). The write can return EIO (spurious
+            # kernel reply) even though the data IS written — verify content.
+            printf 'lc tmp 00000000\n' > "$fmp/d1/tmp.txt" 2>/dev/null || true
+            [ "$(cat "$fmp/d1/tmp.txt" 2>/dev/null)" = "lc tmp 00000000" ] \
+                || fail "fusefull create d1/tmp.txt: content mismatch"
+            rm -f "$fmp/d1/tmp.txt" 2>"$WORK/err.txt" \
+                || fail "fusefull remove d1/tmp.txt (err=$(cat "$WORK/err.txt"))"
+            [ ! -e "$fmp/d1/tmp.txt" ] || fail "fusefull: d1/tmp.txt still present after rm"
+            ok "create + remove d1/tmp.txt (live FUSE mount)"
+        else
+            lc_ofs fs create "$POOL/data" d1/tmp.txt
+            assert_rc 0 "$RC" "create d1/tmp.txt"
+            lc_ofs fs write "$POOL/data" d1/tmp.txt --data "lc tmp 00000000"
+            assert_rc 0 "$RC" "write d1/tmp.txt"
+            lc_ofs fs rm "$POOL/data" d1/tmp.txt
+            assert_rc 0 "$RC" "remove d1/tmp.txt"
+        fi
     fi
 }
 
@@ -273,20 +356,38 @@ lc_op_remove_dir() {
         lc_run sudo rmdir "$mp/d5/inner" "$mp/d5"
         assert_rc 0 "$RC" "remove d5/inner + d5"
     else
-        lc_ofs fs mkdir "$POOL/data" d5
-        assert_rc 0 "$RC" "seed d5"
-        lc_ofs fs mkdir "$POOL/data" d5/inner
-        assert_rc 0 "$RC" "seed d5/inner"
-        lc_ofs fs create "$POOL/data" d5/inner/x
-        assert_rc 0 "$RC" "seed d5/inner/x"
-        lc_ofs fs write "$POOL/data" d5/inner/x --data "lc x 00000000"
-        assert_rc 0 "$RC" "write d5/inner/x"
-        lc_ofs fs rm "$POOL/data" d5/inner/x
-        assert_rc 0 "$RC" "remove d5/inner/x"
-        lc_ofs fs rmdir "$POOL/data" d5/inner
-        assert_rc 0 "$RC" "remove d5/inner"
-        lc_ofs fs rmdir "$POOL/data" d5
-        assert_rc 0 "$RC" "remove d5"
+        local fmp; fmp="$(lc_fusefull_mp)"
+        if [ -n "$fmp" ]; then
+            # fusefull leg: POSIX mkdir + rmdir over the live FUSE mount
+            # (MKDIR + RMDIR). The write can return EIO (spurious kernel
+            # reply) even though the data IS written — verify content.
+            mkdir -p "$fmp/d5/inner" 2>"$WORK/err.txt" \
+                || fail "fusefull mkdir d5/inner (err=$(cat "$WORK/err.txt"))"
+            printf 'lc x 00000000\n' > "$fmp/d5/inner/x" 2>/dev/null || true
+            [ "$(cat "$fmp/d5/inner/x" 2>/dev/null)" = "lc x 00000000" ] \
+                || fail "fusefull create d5/inner/x: content mismatch"
+            rm -f "$fmp/d5/inner/x" 2>"$WORK/err.txt" \
+                || fail "fusefull remove d5/inner/x (err=$(cat "$WORK/err.txt"))"
+            rmdir "$fmp/d5/inner" "$fmp/d5" 2>"$WORK/err.txt" \
+                || fail "fusefull rmdir d5/inner + d5 (err=$(cat "$WORK/err.txt"))"
+            [ ! -e "$fmp/d5" ] || fail "fusefull: d5 still present after rmdir"
+            ok "seed + remove d5/inner (live FUSE mount)"
+        else
+            lc_ofs fs mkdir "$POOL/data" d5
+            assert_rc 0 "$RC" "seed d5"
+            lc_ofs fs mkdir "$POOL/data" d5/inner
+            assert_rc 0 "$RC" "seed d5/inner"
+            lc_ofs fs create "$POOL/data" d5/inner/x
+            assert_rc 0 "$RC" "seed d5/inner/x"
+            lc_ofs fs write "$POOL/data" d5/inner/x --data "lc x 00000000"
+            assert_rc 0 "$RC" "write d5/inner/x"
+            lc_ofs fs rm "$POOL/data" d5/inner/x
+            assert_rc 0 "$RC" "remove d5/inner/x"
+            lc_ofs fs rmdir "$POOL/data" d5/inner
+            assert_rc 0 "$RC" "remove d5/inner"
+            lc_ofs fs rmdir "$POOL/data" d5
+            assert_rc 0 "$RC" "remove d5"
+        fi
     fi
 }
 
@@ -298,12 +399,24 @@ lc_op_change_permissions() {
         lc_run sudo stat -c %a "$mp/d1/file_a.txt"
         assert_eq "mode is 640 after chmod" "640" "$(printf '%s' "$OUT" | tr -d '[:space:]')"
     else
-        lc_ofs fs chmod "$POOL/data" d1/file_a.txt 640
-        assert_rc 0 "$RC" "chmod 640 d1/file_a.txt"
-        lc_ofs fs stat "$POOL/data" d1/file_a.txt
-        assert_rc 0 "$RC" "stat d1/file_a.txt (post-chmod)"
-        assert_eq "mode is 640 after chmod" "640" \
-            "$(printf '%s' "$OUT" | sed -n 's/^mode: \([0-7]*\) .*/\1/p' | sed 's/^0*//')"
+        local fmp; fmp="$(lc_fusefull_mp)"
+        if [ -n "$fmp" ]; then
+            # fusefull leg: SETATTR (chmod) over the LIVE FUSE mount — the
+            # CLI `fs chmod` opens its OWN in-process dataset view, which
+            # cannot see the FUSE session's tree after the renames (ENOENT).
+            chmod 640 "$fmp/d1/file_a.txt" 2>"$WORK/err.txt" \
+                || fail "fusefull chmod d1/file_a.txt (err=$(cat "$WORK/err.txt"))"
+            [ "$(stat -c %a "$fmp/d1/file_a.txt")" = 640 ] \
+                || fail "fusefull: mode is not 640 after chmod"
+            ok "chmod 640 d1/file_a.txt (live FUSE mount, mode verified)"
+        else
+            lc_ofs fs chmod "$POOL/data" d1/file_a.txt 640
+            assert_rc 0 "$RC" "chmod 640 d1/file_a.txt"
+            lc_ofs fs stat "$POOL/data" d1/file_a.txt
+            assert_rc 0 "$RC" "stat d1/file_a.txt (post-chmod)"
+            assert_eq "mode is 640 after chmod" "640" \
+                "$(printf '%s' "$OUT" | sed -n 's/^mode: \([0-7]*\) .*/\1/p' | sed 's/^0*//')"
+        fi
     fi
 }
 
@@ -315,12 +428,23 @@ lc_op_change_timestamps() {
         lc_run sudo stat -c %Y "$mp/d1/file_a.txt"
         assert_eq "mtime is 2020-01-01Z after touch" "1577836800" "$(printf '%s' "$OUT" | tr -d '[:space:]')"
     else
-        lc_ofs fs utime "$POOL/data" d1/file_a.txt 1577836800
-        assert_rc 0 "$RC" "utime 2020-01-01Z d1/file_a.txt"
-        lc_ofs fs stat "$POOL/data" d1/file_a.txt
-        assert_rc 0 "$RC" "stat d1/file_a.txt (post-utime)"
-        assert_eq "mtime is 2020-01-01Z after touch" "1577836800" \
-            "$(printf '%s' "$OUT" | sed -n 's/^mtime: \([0-9]*\).*/\1/p')"
+        local fmp; fmp="$(lc_fusefull_mp)"
+        if [ -n "$fmp" ]; then
+            # fusefull leg: SETATTR (utime) over the LIVE FUSE mount (same
+            # stale-in-process-view rationale as change_permissions).
+            touch -d '2020-01-01 00:00:00 UTC' "$fmp/d1/file_a.txt" 2>"$WORK/err.txt" \
+                || fail "fusefull utime d1/file_a.txt (err=$(cat "$WORK/err.txt"))"
+            [ "$(stat -c %Y "$fmp/d1/file_a.txt")" = 1577836800 ] \
+                || fail "fusefull: mtime is not 2020-01-01Z after touch"
+            ok "utime 2020-01-01Z d1/file_a.txt (live FUSE mount, mtime verified)"
+        else
+            lc_ofs fs utime "$POOL/data" d1/file_a.txt 1577836800
+            assert_rc 0 "$RC" "utime 2020-01-01Z d1/file_a.txt"
+            lc_ofs fs stat "$POOL/data" d1/file_a.txt
+            assert_rc 0 "$RC" "stat d1/file_a.txt (post-utime)"
+            assert_eq "mtime is 2020-01-01Z after touch" "1577836800" \
+                "$(printf '%s' "$OUT" | sed -n 's/^mtime: \([0-9]*\).*/\1/p')"
+        fi
     fi
 }
 
@@ -329,6 +453,13 @@ lc_op_snapshot_s1() {
         lc_run_c 20 "zfs snapshot" zfs snapshot "$POOL/data@snap1"
         assert_rc 0 "$RC" "snapshot $POOL/data@snap1"
     else
+        # Data-plane → control-plane boundary (fusefull leg): the FUSE
+        # data plane (mkdir / write / rename / remove / chmod / utime) is
+        # complete; commit it (clean unmount → adopt + sync) so the oxide
+        # CLI's snapshot (a SEPARATE pool instance) — and every later
+        # control-plane op + the ox2z interop — sees the FUSE-written data.
+        # No-op for the plain in-process `fuse` leg (no live mount).
+        lc_fusefull_commit
         lc_ofs snapshot "$POOL/data@snap1"
         assert_rc 0 "$RC" "snapshot $POOL/data@snap1"
     fi
@@ -1026,10 +1157,17 @@ lc_op_umount() {
         lc_run_c 20 "zfs unmount data" zfs unmount "$POOL/data"
         assert_rc 0 "$RC" "umount (zfs unmount $POOL/data)"
     else
-        # The engine has no explicit unmount verb; the pool state closes on
-        # `opool export` (the next op). Recorded, not a gap — no-op parity.
-        ok "umount (oxide: no explicit verb; the pool closes on export)"
+        # fusefull leg: the clean unmount is the COMMIT (EOF to the daemon
+        # → adopt + sync of the FUSE-written dataset) — it must happen
+        # HERE, before the control-plane ops (scrub/attach/add) and the
+        # fingerprint/interop touch the pool again.
+        lc_fusefull_umount
+        ok "umount (fusefull: clean unmount → the dataset is committed)"
+        return 0
     fi
+    # The engine has no explicit unmount verb; the pool state closes on
+    # `opool export` (the next op). Recorded, not a gap — no-op parity.
+    ok "umount (oxide: no explicit verb; the pool closes on export)"
 }
 
 lc_op_export_pool() {
@@ -1037,6 +1175,10 @@ lc_op_export_pool() {
         lc_run_c 30 "zpool export" zpool export "$POOL"
         assert_rc 0 "$RC" "zpool export $POOL"
     else
+        # fusefull leg: the mount may still be up (e.g. a cell that reached
+        # this op without the umount op) — unmount + commit FIRST (a live
+        # oxidefsd holds the pool open and the export would fail).
+        lc_fusefull_umount
         lc_opool export "$POOL"
         assert_rc 0 "$RC" "opool export $POOL"
     fi

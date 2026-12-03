@@ -108,7 +108,13 @@ pub fn dispatch(session: &mut FuseSession, msg: &InMessage) -> DataReply2 {
         // ── data path ───────────────────────────────────────────────
         Message::Open(o) => session.open(msg.header.nodeid, o.flags),
         Message::Read(r) => session.read(r.fh, r.offset, r.size as u64),
-        Message::Write(w) => session.write(w.fh, w.offset, &msg.raw),
+        Message::Write(w) => {
+            let r = session.write(w.fh, w.offset, &msg.raw);
+            if let Err(ref e) = r {
+                log::warn!("fusefull: WRITE fh={} offset={} len={} → {e:?}", w.fh, w.offset, msg.raw.len());
+            }
+            r
+        }
         Message::Release(r) => session.release(r.fh),
         Message::Fsync(r) => session.fsync(r.fh),
         Message::Flush(r) => session.flush(r.fh),
@@ -123,7 +129,13 @@ pub fn dispatch(session: &mut FuseSession, msg: &InMessage) -> DataReply2 {
 
         // ── create / teardown ───────────────────────────────────────
         Message::Create(c) => match &msg.name {
-            Some(name) => session.create(msg.header.nodeid, name, c.mode, c.umask, c.flags),
+            Some(name) => {
+                let r = session.create(msg.header.nodeid, name, c.mode, c.umask, c.flags);
+                if let Err(ref e) = r {
+                    log::warn!("fusefull: CREATE nodeid={} name={} mode={:#o} → {e:?}", msg.header.nodeid, name, c.mode);
+                }
+                r
+            }
             None => Err(oxidefs_core::Error::InvalidArgument),
         },
         Message::BatchForget(_, nodes) => session.batch_forget(nodes),

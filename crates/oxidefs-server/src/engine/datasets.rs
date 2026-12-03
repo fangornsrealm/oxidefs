@@ -208,7 +208,7 @@ impl Pool {
                             let _ = zfs.free_object_gated(obj, txg, gate);
                         }
                     }
-                    let _sb = zfs.close();
+                    let (_sb, _reg) = zfs.close();
                 }
                 if !self.holder_referenced(root, &holder) {
                     remove_file_quiet(&path);
@@ -240,7 +240,7 @@ impl Pool {
         for &(_, obj) in map {
             let _ = zfs.free_object_gated(obj, txg, gate);
         }
-        let _sb = zfs.close();
+        let (_sb, _reg) = zfs.close();
     }
 
     /// Is the holder (its vdev file) still referenced by a live dataset
@@ -940,7 +940,7 @@ impl Pool {
         }
         let mut zfs = zpl_mount(root, &full, fallback)?;
         let slot = zfs.snapshot_txg()?;
-        let _sb = zfs.close();
+        let (_sb, _reg) = zfs.close();
         Ok(slot)
     }
 
@@ -969,7 +969,7 @@ impl Pool {
         let pairs: Vec<(u64, u64)> = own.iter().copied().map(|o| (o, o)).collect();
         let mut zfs = zpl_mount(self.root(), &holder, txg)?;
         let snap_map = zfs.materialize_clone(&pairs, gate)?;
-        let _sb = zfs.close();
+        let (_sb, _reg) = zfs.close();
         let sidecar = Sidecar {
             kind: SidecarKind::Snapshot,
             dataset: snap_full.to_string(),
@@ -1011,7 +1011,7 @@ impl Pool {
                 // objects minus the holder's live descriptors' objects.
                 let zfs = zpl_mount(root, head_full, Txg::MINIMUM)?;
                 let all = zfs.data_object_ids(Txg::MINIMUM)?;
-                let _sb = zfs.close();
+                let (_sb, _reg) = zfs.close();
                 let taken: Vec<u64> = origin_sidecars(root, head_full)?
                     .iter()
                     .flat_map(|s| s.map.iter().map(|&(_, o)| o))
@@ -1143,7 +1143,7 @@ impl Pool {
             let origin_map = sc.map.clone();
             let mut zfs = zpl_mount(root, &holder, txg)?;
             let clone_map = zfs.materialize_clone(&origin_map, gate)?;
-            let _sb = zfs.close();
+            let (_sb, _reg) = zfs.close();
             let sidecar = Sidecar {
                 kind: SidecarKind::Clone,
                 dataset: target_full.clone(),
@@ -1268,7 +1268,7 @@ impl Pool {
         for &(_, obj) in map {
             let _ = zfs.claim_object(obj, txg, gate);
         }
-        let _sb = zfs.close();
+        let (_sb, _reg) = zfs.close();
     }
 
     // -- user holds (C `zfs hold` / `zfs release`) ------------------------

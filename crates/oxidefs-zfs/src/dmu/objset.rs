@@ -727,16 +727,22 @@ impl Objset {
             self.sb.cow_homes.remove(&(self.id, objid));
         }
 
-        self.record_mut().objects.remove(&objid);
+        // The record may be absent from the superblock (a cloned-sb open —
+        // the `DslPool` destroy path, `free_dataset_objset_objects` — where
+        // the record already went and only the in-memory registry is being
+        // walked): drop the id from the in-memory claim set + dnode cache,
+        // and from the durable record too when it is present.
+        if let Some(rec) = self.sb.objset_mut(self.id) {
+            rec.objects.remove(&objid);
+            rec.claimed.remove(&objid);
+        }
         self.dnodes.remove(&objid);
-        // The id is a hole again (C `dmu_object_alloc` reuses freed dnodes):
-        // drop the claim so the next hand-out can take it (G4) — durably too.
         self.claimed.remove(&objid);
-        self.record_mut().claimed.remove(&objid);
         self.refresh_used();
-
-        // Durable: the superblock reflects the freed space.
-        self.sb.persist(txg, executor)?;
+        // NB: no `sb.persist` here (a cloned-sb open — the `DslPool` destroy
+        // path, `free_dataset_objset_objects` — would write through that sb's
+        // executor into the dataset's own objset; the caller adopts the
+        // closed sb back instead).
         Ok(freed_bytes)
     }
 
@@ -772,21 +778,44 @@ impl Objset {
         executor: &impl ZioExecutor,
     ) -> OxideResult<u64> {
         // Ensure the dnode is in memory (load it if the object is durable but
-        // not yet held).
+        // not yet held). A cloned-sb open (the `DslPool` destroy path) may
+        // carry a record whose `objects` map is empty (a claimed id the data
+        // plane handed out but never materialized) — the `record()` panics
+        // are avoided, and a missing dnode degrades to the empty state (no
+        // blocks to free, no record to zero) rather than an error.
         if !self.dnodes.contains_key(&objid) {
             let offset = self
-                .record()
-                .objects
-                .get(&objid)
+                .sb
+                .objset(self.id)
+                .and_then(|r| r.objects.get(&objid))
                 .copied()
-                .ok_or(Error::NotFound)?;
-            self.load_dnode(objid, offset, arc, txg, executor)?;
+                .unwrap_or(0);
+            if offset != 0 {
+                // A C-view record (an A→B imported pool) is a slot inside a
+                // shared dnode-array block — the `load_dnode` read path fails
+                // loudly on a non-legacy (`large_dnode`) record, so a
+                // large-dnode object's block free degrades to the no-record
+                // path (the data blocks are not freed — a documented gap;
+                // the record zeroing below is the C-view path that still
+                // works). A raw (B→A) record loads without the check.
+                if self.sb.c_views.contains_key(&(self.id, objid)) {
+                    // C-view: degrade to the no-record path (offset 0).
+                } else if let Err(e) = self.load_dnode(objid, offset, arc, txg, executor) {
+                    return Err(e);
+                }
+            }
         }
-        let dn = self
-            .dnodes
-            .get(&objid)
-            .expect("object present in the registry")
-            .clone();
+        // A claimed id never materialized (no dnode, absent from the
+        // registry) has no blocks to free — synthesize the empty state
+        // (offset 0 marks the no-record path below).
+        let dn = match self.dnodes.get(&objid).cloned() {
+            Some(d) => d,
+            None => {
+                let d = Arc::new(*Dnode::from_phys(self.id, objid, 0, &DnodePhys::zeroed()));
+                self.dnodes.insert(objid, Arc::clone(&d));
+                d
+            }
+        };
         // The birth gate (C `dnode_free_object`): free only the blocks born
         // after `snap_txg`; the shared (born `<= snap_txg`) ones survive.
         let freed = dn.free_object(txg, snap_txg);
@@ -805,7 +834,9 @@ impl Objset {
         if is_c_view {
             self.sync_c_view_in_place(objid, &[0u8; DNODE_BYTES as usize], arc, txg, executor)?;
             self.sb.c_views.remove(&(self.id, objid));
-        } else {
+        } else if dnode_offset != 0 {
+            // `dnode_offset == 0` = the synthesized no-record path (a claimed
+            // id never materialized): nothing to zero, no home to return.
             dn.zero_phys_for_free();
             self.sync_dnode_record(
                 objid,
@@ -820,14 +851,19 @@ impl Objset {
             self.sb.cow_homes.remove(&(self.id, objid));
         }
 
-        self.record_mut().objects.remove(&objid);
+        // Same absent-record tolerance as `free_object` (a cloned-sb open's
+        // record already went; the in-memory registry is what's walked).
+        if let Some(rec) = self.sb.objset_mut(self.id) {
+            rec.objects.remove(&objid);
+            rec.claimed.remove(&objid);
+        }
         self.dnodes.remove(&objid);
         self.claimed.remove(&objid);
-        self.record_mut().claimed.remove(&objid);
         self.refresh_used();
-
-        // Durable: the superblock reflects the freed space.
-        self.sb.persist(txg, executor)?;
+        // NB: no `sb.persist` here (a cloned-sb open — the `DslPool` destroy
+        // path, `free_dataset_objset_objects` — would write through that sb's
+        // executor into the dataset's own objset; the caller adopts the
+        // closed sb back instead).
         Ok(freed_bytes)
     }
 
@@ -1736,7 +1772,9 @@ impl Objset {
     /// Recompute the durable `used` as the sum of every dnode's space.
     fn refresh_used(&mut self) {
         let used = self.dnodes.values().map(|dn| dn.space(true)).sum::<u64>();
-        self.record_mut().used = used;
+        if let Some(rec) = self.sb.objset_mut(self.id) {
+            rec.used = used;
+        }
     }
 
     /// Allocate a fresh dnode for `objid` (C `dnode_allocate`): reserve pool
@@ -1897,7 +1935,28 @@ impl Objset {
     ///
     /// - [`Error::NoSpaceLeft`] — the pool is full for the record (COW path);
     /// - the mapped ZIO error on a read / write failure.
-    fn sync_c_view_in_place(
+    /// Zero / rewrite a C-view record's array slot in place. `pub` so the
+    /// `DslPool` destroy path (the in-pool data-plane space free,
+    /// `free_dataset_objset_objects`) can zero a freed record directly —
+    /// the re-pack does not re-pack freed records, so a stale
+    /// `dn_type`/`dn_nlevels` would survive into a re-hand-out slot.
+    /// Follow the durable-root contract in the docs above (a data-objset
+    /// rewrite marks `data_dirty`, which the destroy's own `sync` honours).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotFound`] — no C-view for `(id, objid)` (not a C-view
+    ///   record);
+    /// - [`Error::NoSpaceLeft`] — the COW path's fresh home;
+    /// - the mapped ZIO error on a read / write failure.
+    ///
+    /// # Panics
+    ///
+    /// Only if the ARC write fails in a way the ZIO layer reports as an
+    /// invariant (the `expect` in `refresh_c_view_block`) — the same panic
+    /// class as every other in-place C-view rewrite.
+    #[track_caller]
+    pub fn sync_c_view_in_place(
         &mut self,
         objid: u64,
         dnode_bytes: &[u8],
@@ -1910,7 +1969,7 @@ impl Objset {
             .c_views
             .get(&(self.id, objid))
             .copied()
-            .expect("C-view present");
+            .ok_or(Error::NotFound)?;
         // The ARC key names the **array block** (index `objid /` DNODES_PER_ARRAY_BLOCK
         // `) — the same key `load_dnode` reads at.
         let zb = Zbookmark::from_parts(self.id, 0, 0, objid / DNODES_PER_ARRAY_BLOCK);

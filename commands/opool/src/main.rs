@@ -100,10 +100,14 @@ struct Cli {
     dev: Option<String>,
 
     /// Select the control-plane driver: `fuse` (the in-process engine path —
-    /// "what works today", the default), `kernel` (route the command through
-    /// `/dev/oxidefs`), or `auto` (FUSE if `/dev/fuse` is present, else the
-    /// loaded kernel module). See `18_Integrate_..._Lifecycle_Tests.md` §4.1.
-    #[arg(long, global = true, value_name = "fuse|kernel|auto")]
+    /// the FUSE *backend*, the default), `fuse_full` (the full FUSE loadable
+    /// filesystem driver — `oxidefsd` over `/dev/fuse`, the data plane
+    /// through a real FUSE mount), `kernel` (route the command through
+    /// `/dev/oxidefs`), `freebsd` (the FreeBSD in-kernel OxideFS module —
+    /// prepared, not yet implemented), or `auto` (FUSE if `/dev/fuse` is
+    /// present, else the loaded kernel module). See
+    /// `18_Integrate_..._Lifecycle_Tests.md` §4.1.
+    #[arg(long, global = true, value_name = "fuse|fuse_full|kernel|freebsd|auto")]
     driver: Option<String>,
 }
 

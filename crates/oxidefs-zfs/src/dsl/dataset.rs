@@ -94,6 +94,15 @@ pub struct DslDataset {
     /// share). The `Zilog` itself (816 B, the biggest field) is heap-boxed
     /// for the same kernel-stack reason as [`Self::ds`].
     pub zil: Mutex<Box<Zilog>>,
+    /// The in-memory object registry of this dataset's data objset —
+    /// `objid → dnode offset` — captured at the data-plane open
+    /// (`open_dataset_objset`, the `ZplMount` FUSE seam). Survives the
+    /// record reclaim's `sb.objsets` removal so the space-side close of the
+    /// in-pool data plane (`free_dataset_objset_objects`, run after the
+    /// reclaim) can still free the dataset's objects and return their blocks
+    /// to the pool's space allocator. `None` = the data plane never opened
+    /// this dataset's objset (a C-created dataset OX did not mount).
+    pub objset_registry: Option<BTreeMap<u64, u64>>,
     /// The stored properties (C: the props ZAP; MVP: the header extras).
     pub props: DslProps,
     /// Named user holds: `tag → hold time (seconds)` (C `dsl_userhold`;
@@ -189,6 +198,7 @@ impl DslDataset {
             snapnames: BTreeMap::new(),
             bookmarks: BTreeMap::new(),
             deadlist: Deadlist::new(),
+            objset_registry: None,
             features: BTreeMap::new(),
             origin_name: String::new(),
             vol_obj: 0,
@@ -754,6 +764,7 @@ impl DslDataset {
             snapnames: BTreeMap::new(),
             bookmarks: BTreeMap::new(),
             deadlist: Deadlist::new(),
+            objset_registry: None,
             features: BTreeMap::new(),
             origin_name: String::new(),
             vol_obj: 0,

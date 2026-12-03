@@ -90,7 +90,7 @@ pub(crate) fn init(cli_driver: Option<&str>, cli_dev: Option<&str>) -> Result<()
         .map(|s| s.to_lowercase())
         .or_else(|| std::env::var("OFS_DRIVER").ok().map(|s| s.to_lowercase()));
     let spec = match spec.as_deref() {
-        Some("fuse") | Some("kernel") => spec,
+        Some("fuse") | Some("fuse_full") | Some("kernel") | Some("freebsd") => spec,
         _ if engine_mode => Some("fuse".to_string()),
         other => other.map(str::to_string),
     };

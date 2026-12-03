@@ -147,8 +147,17 @@ parity-algs:
 # Root required for the zfs backend. See tests/parity/lifecycle/README.md.
 #   make parity-lifecycle                 all 5 vdev types
 #   make parity-lifecycle LC_VDEV=mirror  one vdev type (single|mirror|raidz1|raidz2|raidz3)
-#   LC_DRIVER=fuse|kernel|auto            the oxide cell's driver leg (default auto →
-#                                         FUSE if /dev/fuse exists, else the loaded module)
+#   LC_DRIVER=fuse|fusefull|kernel|freebsd|auto
+#                                     the oxide cell's driver leg (default auto →
+#                                     FUSE if /dev/fuse exists, else the loaded module)
+#                                     fuse     = in-process FUSE MVP (opool/ofs CLI)
+#                                     fusefull = the FULL FUSE loadable driver (oxfuser
+#                                               helper + target/debug/oxidefsd; needs the
+#                                               `fuse` kernel module + fusermount3)
+#                                     kernel   = the in-kernel oxidefs.ko module (Linux)
+#                                     freebsd  = the FreeBSD oxidefs kmod (NOT YET
+#                                               AVAILABLE — on Linux the oxide cell is a
+#                                               documented SKIP, the zfs cell still runs)
 #   LC_REPEAT=N                           run the whole matrix N times (the box-kill
 #                                         stress bar; kernel leg: a fresh insmod → ops →
 #                                         rmmod cycle per iteration, evidence-flag armed

@@ -31,7 +31,8 @@ use clap::Parser;
 use oxidefs_core::{Error, OxideResult, Txg};
 use oxidefs_fuse::{FuseContext, RunOptions};
 use oxidefs_fuse::full::session::FuseSession;
-use oxidefs_server::engine::{zpl_create, zpl_mount};
+use oxidefs_server::engine::{from_hex, zpl_create, zpl_mount, zpl_mount_in_pool_keyed};
+use oxidefs_server::spa_engine::SpaPool;
 
 /// Default dataset size for `--create` when `--size` is not given (8 MiB —
 /// enough for the ZPL bootstrap + a modest tree; a real mount should pass a
@@ -65,6 +66,12 @@ struct Args {
     #[arg(long, value_name = "BYTES")]
     size: Option<u64>,
 
+    /// The dataset's raw root key (hex, 32 bytes for AES-256) — required
+    /// when mounting an **encrypted** in-pool dataset (`<pool>/<ds>`);
+    /// ignored for standalone datasets and unencrypted in-pool datasets.
+    #[arg(long = "dataset-key", value_name = "HEX")]
+    dataset_key: Option<String>,
+
     /// The FUSE device path (standalone mode; default `/dev/fuse`).
     #[arg(long, value_name = "PATH", default_value = "/dev/fuse")]
     fuse_dev: String,
@@ -72,6 +79,17 @@ struct Args {
     /// Treat EPIPE / ECONNABORTED / EOF as a clean disconnect.
     #[arg(long, default_value_t = true)]
     disconnect_ok: bool,
+
+    /// The FUSE fd (a mount-helper such as `oxfuser` set this and already
+    /// did the INIT handshake). Defaults to `FUSE_DEVICE_FD` from the
+    /// environment, or `None` (open `/dev/fuse` directly).
+    #[arg(long, value_name = "FD")]
+    fuse_fd: Option<i32>,
+
+    /// When `true`, do **not** perform the `FUSE_INIT` handshake — the
+    /// caller (a mount-helper such as `oxfuser`) already did it.
+    #[arg(long)]
+    skip_init: bool,
 
     /// Enable debug logging to stderr.
     #[arg(short = 'D', long)]
@@ -92,18 +110,68 @@ fn resolve_mountpoint(args: &Args) -> Option<PathBuf> {
         .or_else(|| args.mountpoint.clone())
 }
 
-/// Build the `Zfs` engine for `args.dataset`: create it (`--create`) or open
-/// it.
-fn open_engine(args: &Args, root: &PathBuf) -> OxideResult<oxidefs_server::engine::Zfs> {
-    let size = args.size.unwrap_or(DEFAULT_SIZE);
+/// Open a **standalone** (vdev-backed) dataset: create it (`--create`) or
+/// open the existing vdev. Returns the [`Zfs`] with `None` pool parts (a
+/// standalone vdev is write-through, so there is nothing to commit).
+fn open_engine_standalone(
+    args: &Args,
+    root: &PathBuf,
+    size: u64,
+) -> OxideResult<(oxidefs_server::engine::Zfs, Option<(SpaPool, u64)>)> {
     if args.create {
-        zpl_create(root, &args.dataset, size, Txg::MINIMUM)
-    } else {
-        match zpl_mount(root, &args.dataset, Txg::MINIMUM) {
-            Ok(zfs) => Ok(zfs),
-            Err(Error::NotFound) if args.create => zpl_create(root, &args.dataset, size, Txg::MINIMUM),
+        return Ok((zpl_create(root, &args.dataset, size, Txg::MINIMUM)?, None));
+    }
+    match zpl_mount(root, &args.dataset, Txg::MINIMUM) {
+        Ok(zfs) => Ok((zfs, None)),
+        Err(Error::NotFound) if args.create => Ok((zpl_create(root, &args.dataset, size, Txg::MINIMUM)?, None)),
+        Err(e) => Err(e),
+    }
+}
+
+/// Build the `Zfs` engine for `args.dataset`, returning it alongside the
+/// pool + dsobj needed to commit its writes on a clean unmount (`Some` for
+/// an in-pool dataset, `None` for a standalone one — its vdev is already
+/// durable).
+///
+/// A `<pool>/<ds>` name (containing `/`) is an in-pool (C-layout) dataset:
+/// the in-pool surface is tried first, and on a miss (pool / dataset not
+/// found) it falls back to the standalone vdev surface — the same in-pool-
+/// first ordering `ofs fs` uses. A slashless name is standalone-only.
+fn open_engine(
+    args: &Args,
+    root: &PathBuf,
+) -> OxideResult<(oxidefs_server::engine::Zfs, Option<(SpaPool, u64)>)> {
+    let size = args.size.unwrap_or(DEFAULT_SIZE);
+
+    // The raw root key (hex), when supplied — only the in-pool (encrypted)
+    // path consumes it; a standalone dataset ignores it.
+    let root_key: Option<Vec<u8>> = match &args.dataset_key {
+        Some(hex) => {
+            let hex = hex.trim().to_string();
+            if hex.is_empty() {
+                None
+            } else {
+                Some(from_hex(&hex).map_err(|_| Error::InvalidArgument)?)
+            }
+        }
+        None => None,
+    };
+
+    if args.dataset.contains('/') {
+        // In-pool (C-layout) surface first.
+        match zpl_mount_in_pool_keyed(root, &args.dataset, Txg::MINIMUM, root_key.as_deref()) {
+            Ok(mount) => Ok(mount.into_parts()),
+            // A miss falls through to the standalone vdev surface only when
+            // the pool / dataset is not there — a bad key or a corrupt
+            // data-objset is surfaced as-is (the real error), not masked by
+            // a standalone `NotFound`.
+            Err(Error::PoolNotFound) | Err(Error::DatasetNotFound) => {
+                open_engine_standalone(args, root, size)
+            }
             Err(e) => Err(e),
         }
+    } else {
+        open_engine_standalone(args, root, size)
     }
 }
 
@@ -122,38 +190,76 @@ fn main() -> Result<()> {
     let root = args.root.clone().unwrap_or_else(default_root);
 
     // ── Build the engine + session ──────────────────────────────────
-    let zfs = match open_engine(&args, &root) {
-        Ok(z) => z,
+    // `open_engine` hands out the `Zfs` (moved into the session) plus, for an
+    // in-pool dataset, the pool + dsobj the daemon keeps so it can commit the
+    // dataset's writes back into the pool on a clean unmount (adopt superblock
+    // + pool sync, making them C-visible). A standalone mount has no pool part.
+    let (zfs, pool_parts) = match open_engine(&args, &root) {
+        Ok(parts) => parts,
         Err(e) => bail!("failed to open dataset '{}': {e}", args.dataset),
     };
     let session = FuseSession::new(zfs);
     let ctx = FuseContext::default();
 
     log::info!(
-        "oxidefsd: dataset='{}' root='{}' mountpoint={:?} create={} size={}",
+        "oxidefsd: dataset='{}' root='{}' mountpoint={:?} create={} size={} in_pool={}",
         args.dataset,
         root.display(),
         resolve_mountpoint(&args).map(|p| p.display().to_string()),
         args.create,
         args.size.unwrap_or(DEFAULT_SIZE),
+        pool_parts.is_some(),
     );
 
     // ── Run the FUSE loop ───────────────────────────────────────────
     let opts = RunOptions {
         fuse_dev: staticize(&args.fuse_dev),
         treat_disconnect_as_ok: args.disconnect_ok,
-        fuse_fd: None, // FUSE_DEVICE_FD (fusermount3 -s) or /dev/fuse fallback
+        fuse_fd: args.fuse_fd,
+        skip_init: args.skip_init,
     };
     let result = oxidefs_fuse::run_full(ctx, session, opts);
 
     match result {
-        Ok(()) => {
+        Ok(session) => {
+            // A clean disconnect (unmount): `run_full` handed the session
+            // (and its `Zfs`) back. Close the engine to take its superblock
+            // (every write is already durable — this is a hand-off, not a
+            // flush). For an in-pool dataset, adopt the superblock into the
+            // pool and sync it, making the writes C-visible; a standalone
+            // mount is already durable (its vdev is write-through), so its
+            // superblock is simply dropped.
+            let (sb, registry) = session.zfs.close();
+            if let Some((mut pool, dsobj)) = pool_parts {
+                let dsl = pool.spa.dsl_mut();
+                dsl.adopt_dataset_objset_sb(dsobj, sb);
+                // Remember the dataset's objset registry (its objects' dnode
+                // offsets) on the dataset record — the space-side close of
+                // the data plane (`DslPool::free_dataset_objset_objects`,
+                // run when the dataset is later destroyed) reads it to free
+                // the dataset's objects and return their blocks to the pool's
+                // space allocator. A `None` registry (a C-created dataset
+                // the data plane never opened) leaves the field `None`
+                // (a no-op free).
+                if let Some(reg) = registry {
+                    if !reg.is_empty() {
+                        if let Some(ds) = dsl.dataset_mut(dsobj) {
+                            ds.objset_registry = Some(reg);
+                        }
+                    }
+                }
+                pool.sync()?;
+                log::info!(
+                    "oxidefsd: in-pool dataset (dsobj {dsobj}) committed (adopt + sync)"
+                );
+            }
             log::info!("oxidefsd: clean disconnect (unmount); exiting 0");
         }
         Err(e) => {
             // A clean unmount surfaces as EOF (already handled above); a
             // real error is reported and the (standalone) mount, if any, is
-            // best-effort torn down.
+            // best-effort torn down. The session (and `Zfs`) is dropped with
+            // the error — no commit.
             if let Some(mp) = resolve_mountpoint(&args) {
                 let _ = best_effort_umount(&mp);
             }

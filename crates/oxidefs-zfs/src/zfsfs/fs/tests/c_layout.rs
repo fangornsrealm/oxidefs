@@ -435,7 +435,7 @@ pub(super) fn c_layout_znode_dnode_type_and_gen() {
     // the read-back takes fresh handles over the same shared vdev memory.
     let arc2 = ArcCache::new(64 << 20);
     let exec2 = MockExecutor::with_memory(mem.clone());
-    let sb = zfs.close();
+    let (sb, _reg) = zfs.close();
     let mut os = Objset::open(sb, &arc2, 1, TXG, &exec2).expect("reopen");
     assert_eq!(
         os.object_type(file),

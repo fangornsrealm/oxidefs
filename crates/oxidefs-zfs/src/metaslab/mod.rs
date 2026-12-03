@@ -724,6 +724,29 @@ impl Metaslab {
         st.map.is_allocated(self.local_units_from_offset(offset))
     }
 
+    /// Enumerate this metaslab's ALLOC entries as absolute vdev byte ranges
+    /// `(start, size)`, in offset order (the coalesced space-map ALLOC runs).
+    ///
+    /// The RESILVER DTL equivalent: C `vdev_resilver` iterates the dirty-txg
+    /// list (the set of ranges a new leg still needs), which for a fresh leg
+    /// is exactly the pool's allocated space — the set the space map tracks.
+    /// Holes are never enumerated (only ALLOC runs), so a sparse dataset
+    /// contributes only its allocated blocks to the resilver (C
+    /// `zpool attach` / `zpool replace` rebuild the DTL, not the whole
+    /// device).
+    #[must_use]
+    pub fn allocated_runs(&self) -> Vec<(u64, u64)> {
+        let st = self.inner.lock();
+        let unit: u64 = if st.map.shift() == 0 { 1 } else { 1 << st.map.shift() };
+        let base = st.map.start();
+        st.map
+            .entries()
+            .iter()
+            .filter(|e| e.typ == MapType::Alloc && e.run > 0)
+            .map(|e| (base + e.offset * unit, e.run * unit))
+            .collect()
+    }
+
     /// Encode this metaslab's space map for the on-disk space-map object: the
     /// `space_map_phys_t` header (the dnode bonus) plus the packed entry bytes
     /// (the object body). Round-trips through `SpaceMap::decode_phys`; see
@@ -1103,6 +1126,22 @@ impl MetaslabGroup {
     /// Get total allocated space in the group.
     pub fn alloc_space(&self) -> u64 {
         self.inner.lock().alloc_space
+    }
+
+    /// Enumerate the group's ALLOC runs as absolute vdev byte ranges
+    /// `(start, size)`, sorted by start (the metaslabs are added in offset
+    /// order, so the concatenation of each metaslab's ALLOC runs is already
+    /// in order). The pool's DTL equivalent — the set a fresh leg must be
+    /// resilvered (C `vdev_resilver`'s dirty-txg-list iteration over the
+    /// allocated blocks, not the whole device).
+    #[must_use]
+    pub fn allocated_runs(&self) -> Vec<(u64, u64)> {
+        let g = self.inner.lock();
+        let mut out = Vec::new();
+        for ms in g.metaslabs.iter() {
+            out.extend(ms.allocated_runs());
+        }
+        out
     }
 
     /// Whether the vdev byte `offset` is allocated in this group: `true` iff
@@ -1697,6 +1736,35 @@ mod tests {
         ms.claim(0, 128);
         assert_eq!(ms.alloc_space(), 128);
         assert_eq!(ms.free_space(), 896);
+    }
+
+    #[test]
+    fn metaslab_lifecycle_three_chunk_writes_do_not_stall() {
+        // Discriminates the parity-lifecycle failure: a 320 KiB file is
+        // written in three growing-offset chunks (128 KiB, 128 KiB, 64 KiB).
+        // The first write reserves 8 × 16 KiB blocks. Each of the next two
+        // must find a free run — with 120 MiB still free, the by-size
+        // fallback can't be the problem (the largest free run is huge),
+        // so if this stalls the forward `block_picker`'s cursor logic is
+        // the cause, not the spacemap or the fallback.
+        let mg = MetaslabGroup::new(None);
+        mg.init(1024 * 1024 * 128, 64 * 1024 * 1024); // 64 MiB data region
+
+        // WRITE#1: 128 KiB at file offset 0 → blocks 0..8
+        let o1 = mg.alloc(128 * 1024).unwrap();
+        assert_eq!(mg.alloc_space(), 128 * 1024);
+        // WRITE#2: 128 KiB at file offset 128 KiB → blocks 8..16
+        let o2 = mg.alloc(128 * 1024).unwrap();
+        assert_eq!(mg.alloc_space(), 256 * 1024);
+        assert_ne!(o1, o2, "second write must reserve a distinct block");
+        // WRITE#3: 64 KiB at file offset 256 KiB → blocks 16..20
+        let o3 = mg.alloc(64 * 1024).unwrap();
+        assert_eq!(mg.alloc_space(), 320 * 1024);
+        assert_ne!(o1, o3);
+        assert_ne!(o2, o3);
+        // And we must not have wedged: another 128 KiB must still reserve.
+        let _o4 = mg.alloc(128 * 1024).unwrap();
+        assert_eq!(mg.alloc_space(), 448 * 1024);
     }
 
     // -- out-of-region guards (the subtraction below would otherwise wrap) --

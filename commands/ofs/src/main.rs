@@ -112,9 +112,12 @@ struct Cli {
     mount: Option<String>,
 
     /// The control-plane driver (M3): `fuse` (the in-process engine — the
-    /// default) or `kernel` (route through the in-kernel module, M3
-    /// 18_PLAN §4.1). `auto` probes `/dev/fuse` first, then the module.
-    #[arg(long, global = true, value_name = "DRIVER")]
+    /// FUSE *backend*, the default), `fuse_full` (the full FUSE loadable
+    /// filesystem driver — `oxidefsd` over `/dev/fuse`), `kernel` (route
+    /// through the in-kernel module), `freebsd` (the FreeBSD in-kernel
+    /// OxideFS module — prepared, not yet implemented). `auto` probes
+    /// `/dev/fuse` first, then the module (18_PLAN §4.1).
+    #[arg(long, global = true, value_name = "fuse|fuse_full|kernel|freebsd|auto")]
     driver: Option<String>,
 
     /// The kernel device (M3; default `/dev/oxidefs`).

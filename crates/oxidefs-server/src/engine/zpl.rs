@@ -135,6 +135,24 @@ impl DerefMut for ZplMount {
 }
 
 impl ZplMount {
+    /// Split the mount into its [`Zfs`] data plane (always present) and — for
+    /// an [`Self::InPool`] mount — the pool + dsobj needed to commit the
+    /// dataset's writes back into the pool. `None` for a standalone mount
+    /// (its vdev is write-through, so there is nothing to commit).
+    ///
+    /// This is the seam a long-lived daemon (the FUSE `oxidefsd`) uses: it
+    /// hands the [`Zfs`] to the session, runs the loop, and on a clean
+    /// unmount re-assembles the commit (`zfs.close()` → adopt the superblock
+    /// → [`SpaPool::sync`]) from the kept pool + dsobj; on an aborted loop it
+    /// drops everything (no commit).
+    #[must_use]
+    pub fn into_parts(self) -> (Zfs, Option<(SpaPool, u64)>) {
+        match self {
+            Self::Standalone(zfs) => (zfs, None),
+            Self::InPool { zfs, pool, dsobj } => (zfs, Some((pool, dsobj))),
+        }
+    }
+
     /// Commit the mount's mutations back to their backing store (K9 G3.3
     /// follow-up): an in-pool mount adopts the closed superblock into the
     /// pool (marking the dataset dirty) and syncs the SPA (re-packing the
@@ -148,7 +166,7 @@ impl ZplMount {
     pub fn commit(self) -> OxideResult<()> {
         match self {
             Self::Standalone(zfs) => {
-                let _sb = zfs.close();
+                let (_sb, _reg) = zfs.close();
                 Ok(())
             }
             Self::InPool {
@@ -156,8 +174,24 @@ impl ZplMount {
                 mut pool,
                 dsobj,
             } => {
-                let sb = zfs.close();
-                pool.spa.dsl_mut().adopt_dataset_objset_sb(dsobj, sb);
+                let (sb, registry) = zfs.close();
+                let dsl = pool.spa.dsl_mut();
+                dsl.adopt_dataset_objset_sb(dsobj, sb);
+                // Remember the dataset's objset registry (its objects' dnode
+                // offsets) on the dataset record — the space-side close of
+                // the data plane (the `ZplMount` commit's counterpart,
+                // `DslPool::free_dataset_objset_objects`, run when the
+                // dataset is later destroyed) reads it to free the dataset's
+                // objects and return their blocks to the pool's space
+                // allocator. A `None` registry (a C-created dataset the data
+                // plane never opened) leaves the field `None` (a no-op free).
+                if let Some(reg) = registry {
+                    if !reg.is_empty() {
+                        if let Some(ds) = dsl.dataset_mut(dsobj) {
+                            ds.objset_registry = Some(reg);
+                        }
+                    }
+                }
                 pool.sync()
             }
         }

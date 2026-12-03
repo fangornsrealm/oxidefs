@@ -30,7 +30,13 @@ use oxidefs_core::{Error, OxideResult, Txg};
 use oxidefs_zfs::zfsfs::{S_IFDIR, S_IFREG, Zstat, ZstatFs};
 
 use super::nodeid::NodeidTable;
-use super::protocol2::{Attr, EntryOut, OpenOut, Statfs};
+use super::protocol2::{Attr, AttrOut, EntryOut, OpenOut, Statfs};
+
+/// Attribute cache timeout for GETATTR replies (seconds). A finite value is
+/// required: `attr_valid = 0` tells the kernel to treat the attributes as
+/// already stale; a reasonable finite timeout matches the engine's
+/// time-coherent model (the session supplies its own `now`).
+const ATTR_VALID_SECS: u64 = 1;
 
 // ─────────────────────────────────────────────────────────────────────
 // Open-file table
@@ -77,20 +83,27 @@ pub enum Reply {
     Entry(EntryOut),
     /// An attribute (`GETATTR`).
     Attr(Attr),
+    /// Updated attributes (`SETATTR`): a bare `fuse_attr` wrapped in the
+    /// `fuse_attr_out` header — the kernel's `fuse_perform_setattr`
+    /// registers `out_args[0].size = sizeof(struct fuse_attr_out)` (104 B),
+    /// so a bare `fuse_entry_out`/`fuse_attr` reply is rejected EINVAL.
+    AttrOut(Attr),
     /// An open handle (`OPEN`, `OPENDIR`).
     Open(OpenOut),
     /// A create result (`CREATE`): entry + open.
     Create { entry: EntryOut, open: OpenOut },
     /// Raw data bytes (`READ`).
     Data(Vec<u8>),
-    /// Bytes written (`WRITE`): a 4-byte little-endian integer.
+    /// Bytes written (`WRITE`): the full `fuse_write_out` (8 B — `written`
+    /// u32 + `padding` u32; the kernel rejects a bare u32 reply EINVAL).
     Written(u32),
     /// Filesystem statistics (`STATFS`).
     Statfs(Statfs),
     /// Concatenated `fuse_dirent` entries (`READDIR`).
     Readdir(Vec<u8>),
-    /// LSEEK result (8-byte offset).
-    Lseek(u64),
+    /// LSEEK result: the full `fuse_lseek_out` (16 B — `offset` u64,
+    /// `whence` u32, `padding` u32; the kernel rejects an 8-byte reply).
+    Lseek { offset: u64, whence: u32 },
 }
 
 impl Reply {
@@ -105,8 +118,29 @@ impl Reply {
                 buf
             }
             Reply::Attr(a) => {
-                let mut buf = vec![0u8; Attr::SIZE];
-                a.to_bytes(&mut buf);
+                // The GETATTR (op 3) reply MUST be `fuse_attr_out` (104 B) —
+                // the kernel's request carries out_args[0].size = 104, so a
+                // bare `fuse_attr` (88 B) is rejected EINVAL. Wrap the attr
+                // with an attr_valid cache-timeout header.
+                let ao = AttrOut {
+                    attr_valid: ATTR_VALID_SECS,
+                    attr_valid_nsec: 0,
+                    dummy: 0,
+                    attr: *a,
+                };
+                let mut buf = vec![0u8; AttrOut::SIZE];
+                ao.to_bytes(&mut buf);
+                buf
+            }
+            Reply::AttrOut(a) => {
+                let ao = AttrOut {
+                    attr_valid: ATTR_VALID_SECS,
+                    attr_valid_nsec: 0,
+                    dummy: 0,
+                    attr: *a,
+                };
+                let mut buf = vec![0u8; AttrOut::SIZE];
+                ao.to_bytes(&mut buf);
                 buf
             }
             Reply::Open(o) => {
@@ -121,14 +155,31 @@ impl Reply {
                 buf
             }
             Reply::Data(d) => d.clone(),
-            Reply::Written(n) => n.to_le_bytes().to_vec(),
+            Reply::Written(n) => {
+                let wo = super::protocol2::WriteOut {
+                    written: *n,
+                    padding: 0,
+                };
+                let mut buf = vec![0u8; super::protocol2::WriteOut::SIZE];
+                wo.to_bytes(&mut buf);
+                buf
+            }
             Reply::Statfs(s) => {
                 let mut buf = vec![0u8; Statfs::SIZE];
                 s.to_bytes(&mut buf);
                 buf
             }
             Reply::Readdir(d) => d.clone(),
-            Reply::Lseek(off) => off.to_le_bytes().to_vec(),
+            Reply::Lseek { offset, whence } => {
+                let lo = super::protocol2::LseekOut {
+                    offset: *offset,
+                    whence: *whence,
+                    padding: 0,
+                };
+                let mut buf = vec![0u8; super::protocol2::LseekOut::SIZE];
+                lo.to_bytes(&mut buf);
+                buf
+            }
         }
     }
 }
@@ -263,20 +314,49 @@ impl FuseSession {
 
     /// FUSE_INIT: negotiate the protocol version and reply.
     pub fn init(&mut self, _in: &super::protocol2::Init) -> OxideResult<Reply> {
-        use super::protocol2::{FUSE_ATOMIC_O_TRUNC, FUSE_BIG_WRITES};
+        use super::protocol2::{
+            FUSE_ASYNC_READ, FUSE_ATOMIC_O_TRUNC, FUSE_BIG_WRITES, FUSE_AUTO_INVAL_DATA,
+            FUSE_HANDLE_KILLPRIV, FUSE_HANDLE_KILLPRIV_V2, FUSE_MAX_PAGES, FUSE_PARALLEL_DIROPS,
+        };
+        // Connection limits the kernel stores and enforces on EVERY subsequent
+        // reply (verified against the running kernel's `fuse_dev_write` /
+        // `copy_out_args`): a reply whose payload exceeds `max_write` (when the
+        // FUSE_MAX_PAGES flag is absent the cap is `max_pages * PAGE_SIZE`) is
+        // rejected with EINVAL, and the connection is then dead (every later
+        // `write(2)` on /dev/fuse fails EINVAL). `max_write: 1` / `max_pages: 0`
+        // advertised here earlier caused exactly that — the GETATTR (104 B)
+        // reply after the INIT (80 B) was refused EINVAL. Use page-granular,
+        // in-range values (the host's `max_pages_limit` is 256; the reply body
+        // is a small struct + at most one data page).
         let out = super::protocol2::InitReply {
             major: super::protocol2::FUSE_KERNEL_VERSION,
             minor: super::protocol2::FUSE_KERNEL_MINOR_VERSION,
             max_readahead: 128 * 1024,
-            flags: FUSE_ATOMIC_O_TRUNC | FUSE_BIG_WRITES,
-            max_background: 128,
-            congestion_threshold: 128,
-            max_write: 1024 * 1024, // 1 MiB
+            // FUSE_DO_READDIRPLUS is intentionally NOT advertised: the daemon
+            // implements plain READDIR (op 28) but not READDIRPLUS (op 44).
+            // Advertising DO_READDIRPLUS makes the kernel prefer op 44, which
+            // we reject ENOSYS → `ls` fails "Function not implemented".
+            flags: FUSE_ASYNC_READ
+                | FUSE_ATOMIC_O_TRUNC
+                | FUSE_BIG_WRITES
+                | FUSE_AUTO_INVAL_DATA
+                | FUSE_PARALLEL_DIROPS
+                | FUSE_HANDLE_KILLPRIV
+                | FUSE_HANDLE_KILLPRIV_V2
+                | FUSE_MAX_PAGES,
+            max_background: 16,
+            congestion_threshold: 16,
+            // max_write in BYTES (not pages). 128 KiB matches `max_readahead`.
+            max_write: 128 * 1024,
             time_gran: 1,
-            max_pages: 0,
+            // max_pages in PAGES: the kernel caps the reply buffer at
+            // max_pages * PAGE_SIZE (4 KiB here). 256 pages = 1 MiB, which is
+            // within the host's fs.fuse.max_pages_limit (256) and comfortably
+            // above the largest single reply the engine emits.
+            max_pages: 256,
             map_alignment: 0,
             flags2: 0,
-            max_stack_depth: 1,
+            max_stack_depth: 0,
             request_timeout: 0,
             unused: [0u16; 11],
         };
@@ -391,9 +471,11 @@ impl FuseSession {
             self.zfs.setattr(zoid, mask, mode as u64, uid as u64, gid as u64, size, atime, mtime, t, now)?;
         }
 
-        // FUSE_SETATTR returns an EntryOut (the updated attributes).
-        let entry = self.entry_out(nodeid, zoid)?;
-        Ok(Reply::Entry(entry))
+        // FUSE_SETATTR returns a `fuse_attr_out` (the updated attributes
+        // with a cache-validity header) — NOT a `fuse_entry_out`.
+        let t = self.txg();
+        let zstat = self.zfs.getattr(zoid, t)?;
+        Ok(Reply::AttrOut(Self::zstat_to_attr(zoid, &zstat)))
     }
 
     // ── OPEN ─────────────────────────────────────────────────────────
@@ -401,6 +483,19 @@ impl FuseSession {
     /// FUSE_OPEN: open the file `nodeid` and return a file handle.
     pub fn open(&mut self, nodeid: u64, flags: u32) -> OxideResult<Reply> {
         let zoid = self.zoid(nodeid)?;
+        // O_TRUNC: the kernel requests a truncate-to-zero on open. The
+        // FUSE protocol does not pass O_TRUNC directly — the kernel sends
+        // a SETATTR(size=0) before the OPEN when O_TRUNC is set. But some
+        // FUSE daemons handle O_TRUNC in the OPEN reply's open_flags.
+        // The `FUSE_ATOMIC_O_TRUNC` flag in the INIT reply tells the kernel
+        // that the daemon will handle O_TRUNC atomically in OPEN.
+        // If the daemon advertised FUSE_ATOMIC_O_TRUNC, the kernel will
+        // NOT send a separate SETATTR — the daemon must truncate in OPEN.
+        const O_TRUNC: u32 = 0o1000;
+        if flags & O_TRUNC != 0 {
+            let t = self.txg();
+            self.zfs.truncate(zoid, 0, t)?;
+        }
         let fh = self.new_fh();
         self.open_files.insert(
             fh,
@@ -560,7 +655,8 @@ impl FuseSession {
             .link(sdir, sname.as_bytes(), tdir, name.as_bytes(), t)?;
         // Remember the new name too (it may be the next link's source).
         self.record_name(old_zoid, tdir, name);
-        Ok(Reply::None)
+        // FUSE_LINK returns a `fuse_entry_out` (the linked inode entry).
+        Ok(Reply::Entry(self.entry_out(nodeid, old_zoid)?))
     }
 
     // ── OPENDIR ──────────────────────────────────────────────────────

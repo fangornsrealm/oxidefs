@@ -325,8 +325,22 @@ impl Zfs {
 
     /// Close the dataset, handing back the pool superblock (every write is
     /// already durable, so this is a hand-off, not a flush).
-    pub fn close(self) -> DmuSuperblock {
-        self.inner.sb
+    ///
+    /// Also returns the dataset's objset object registry (the durable
+    /// record's `objects` map: `objid → dnode offset`) — the in-pool
+    /// data-plane space free (`DslPool::free_dataset_objset_objects`,
+    /// the `ZplMount` commit's space-side close) reads it to free the
+    /// dataset's objects and return their blocks to the pool's space
+    /// allocator. `None` = the record is absent from the superblock
+    /// (should not happen on the close path; the caller treats it as a
+    /// no-op).
+    pub fn close(self) -> (DmuSuperblock, Option<alloc::collections::BTreeMap<u64, u64>>) {
+        let registry = self
+            .inner
+            .sb
+            .objset(self.inner.os_id)
+            .map(|r| r.objects.clone());
+        (self.inner.sb, registry)
     }
 
     /// The dataset's root-directory zoid (K9 G3.3 follow-up):

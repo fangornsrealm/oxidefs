@@ -34,7 +34,7 @@ pub(super) fn init_then_mount_objset_over_provided_sb_roundtrip() {
     let zoid = zfs.create(root, b"objset", TXG, 100, 0, 0, 0o644).unwrap();
     zfs.write(zoid, 0, &data, TXG, 200).unwrap();
     // Hand-off: close gives back the pool superblock (the provided `sb`).
-    let sb = zfs.close();
+    let (sb, _reg) = zfs.close();
 
     // Re-open over the *provided* superblock + objset id (objset 1), a
     // second executor over the same shared device.

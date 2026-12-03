@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Per-dataset objset open / close and mounting.
 
+use alloc::collections::BTreeMap;
 use oxidefs_kernel::fdio::FdIo;
 
 use super::*;
@@ -106,6 +107,95 @@ impl DslPool {
 
     /// Adopt the superblock a [`Zfs`] engine closed over this dataset's data
     /// objset (the [`Self::close_dataset_objset`] hand-off for an already-
+    /// Free every live object of `dsobj`'s data objset and return its
+    /// blocks (data blocks + the raw record homes) to the pool's space
+    /// allocator — the space-side close of the C `zfs destroy` /
+    /// `dmu_objset_close` hand-off that [`Self::adopt_dataset_objset_sb`]
+    /// performs for the durable state.
+    ///
+    /// A dataset written through the in-pool data plane (the FUSE `oxidefsd`
+    /// mount: `ZplMount::commit` → [`Self::adopt_dataset_objset_sb`]) left its
+    /// znodes / data blocks allocated inside `c_space`, but the adopted
+    /// superblock is a standalone `DmuSuperblock` with `c_space = None` — the
+    /// pool's allocator still charges them as used. This walk re-opens the
+    /// objset over the adopted sb (same open the data plane used), frees each
+    /// object (zeroing its dnode record in place, C `dnode_sync_free`), and
+    /// clears the registry so the next [`Self::sync`] re-packs the now-empty
+    /// dnode array into the MOS — the dataset reads back as an empty one
+    /// after import, with its space accounted free.
+    ///
+    /// The object set comes from the **pre-adopt** record (`objsets.get(dsobj)`
+    /// at this point still holds the open-time registry, which the adopt
+    /// replaced wholesale): an in-pool dataset the data plane touched carries
+    /// every znode it allocated (including object 0, the root znode); a
+    /// C-created dataset that OX never mounted carries none (C owns those
+    /// dnodes in its own dnode arrays) and the walk is a no-op — so it is
+    /// safe to run unconditionally at dataset destroy.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::DatasetNotFound`] — the dsobj is not a registered dataset;
+    /// - the ZIO error on a record / data-block read or zero-write failure.
+    pub fn free_dataset_objset_objects(&mut self, dsobj: u64, txg: Txg) -> OxideResult<()> {
+        // The open-time registry: the record the `ZplMount` data plane opened
+        // (captured on the dataset at open time, `open_dataset_objset`).
+        // None = the data plane never opened this dataset's objset (a
+        // C-created dataset OX did not mount) — a no-op, NOT an error
+        // (the record reclaim has already removed the dataset from
+        // `self.datasets`, so this must not `fail` on its absence).
+        let objects: BTreeMap<u64, u64> = self
+            .datasets
+            .get(&dsobj)
+            .and_then(|d| d.objset_registry.clone())
+            .unwrap_or_default();
+        if objects.is_empty() {
+            return Ok(());
+        }
+        // Re-register the record on the pool's current superblock (the
+        // record reclaim removed it; `Objset::open` requires it) with the
+        // open-time registry. The adopted superblock (installed by the
+        // caller just before this call) carries the objset's `c_space`, so
+        // the frees below land in the right allocator.
+        let rec = {
+            let mut r = self
+                .sb
+                .objsets
+                .get(&dsobj)
+                .cloned()
+                .unwrap_or_else(|| crate::dmu::space::ObjsetRecord::new(4096));
+            r.objects = objects.clone();
+            r
+        };
+        self.sb.objsets.insert(dsobj, rec);
+        let mut os = Objset::open((*self.sb).clone(), &self.arc, dsobj, txg, &self.exec)?;
+        for objid in objects.keys() {
+            // The data blocks (born after `Txg::INITIAL`, so the birth gate
+            // in `free_object_gated` releases them all — a destroyed dataset
+            // has no earlier snapshot pinning them) go back to the
+            // allocator. The record itself is NOT freed here: a C-view
+            // record is a slot inside the shared dnode-array block (the
+            // re-pack owns the array's lifecycle — freeing "512 bytes" there
+            // would alias C's still-allocated array block), and a raw record's
+            // home is the dataset's own structural region, which the record
+            // reclaim (`free_dataset_new` step 2) returned wholesale. Zero
+            // the slot in place (C `dnode_sync_free`'s `memset`) so a
+            // re-hand-out slot skips C's `dnode_sync` first-alloc reset.
+            os.free_object_gated(*objid, txg, Txg::INITIAL, &self.arc, &self.exec)?;
+            if let Err(Error::NotFound) = os.sync_c_view_in_place(*objid, &[0u8; DNODE_BYTES as usize], &self.arc, txg, &self.exec)
+            {
+                // Not a C-view record (a B→A raw record) — the slot lives in
+                // the dataset's own structural region, already returned by
+                // the reclaim's wholesale free; nothing to zero.
+            }
+        }
+        // Hand the closed superblock (its `space` advanced by the frees, the
+        // record's object registry emptied by the frees) back to the pool —
+        // the adopt replaced the sb wholesale, so the post-free state must
+        // replace it wholesale again.
+        self.adopt_superblock(*os.close());
+        Ok(())
+    }
+
     /// closed sb), marking the dataset dirty so the next [`Self::sync`] re-
     /// packs its records into the C-visible dnode array.
     pub fn adopt_dataset_objset_sb(&mut self, dsobj: u64, sb: DmuSuperblock) {

@@ -153,6 +153,14 @@ pub struct RunOptions {
     /// (the `fusermount3 -s` launch convention), or — as a fallback —
     /// `/dev/fuse` is opened directly (the legacy path).
     pub fuse_fd: Option<std::os::unix::io::RawFd>,
+    /// If `true`, the loop does **not** perform the `FUSE_INIT`
+    /// handshake — the caller (a mount-helper such as `oxfuser`) has
+    /// already done the INIT exchange on the fd, so the first message
+    /// the loop reads is a normal request (LOOKUP, GETATTR, …).
+    ///
+    /// This is the seam that lets a libfuse3-backed mount helper own the
+    /// INIT negotiation while the daemon takes over the data plane.
+    pub skip_init: bool,
 }
 
 impl Default for RunOptions {
@@ -161,6 +169,7 @@ impl Default for RunOptions {
             fuse_dev: "/dev/fuse",
             treat_disconnect_as_ok: true,
             fuse_fd: None,
+            skip_init: false,
         }
     }
 }
@@ -370,11 +379,20 @@ impl Drop for DropGuard<'_> {
 /// [`oxidefs_server::install_freeze_and_stop_hook`]) freezes every
 /// registered pool in its last correct state and aborts the daemon,
 /// and every subsequent FUSE request returns `-EIO`.
+///
+/// # Return value
+///
+/// On a clean disconnect (EOF / EPIPE from the kernel on unmount) the
+/// [`full::session::FuseSession`] is handed back to the caller — it owns
+/// the [`oxidefs_zfs::zfsfs::Zfs`] engine, and the caller decides its
+/// fate (e.g. an in-pool dataset's daemon closes it and adopts the
+/// superblock into the pool). On any error the `FuseSession` (and its
+/// `Zfs`) is dropped with it — no commit, the loop was not clean.
 pub fn run_full(
     ctx: FuseContext,
     session: full::session::FuseSession,
     opts: RunOptions,
-) -> OxideResult<()> {
+) -> OxideResult<full::session::FuseSession> {
     use oxidefs_kernel::fdio::{FdIo, FdIoError};
     use std::os::unix::io::AsRawFd;
 
@@ -418,45 +436,68 @@ pub fn run_full(
     };
     let fd = fuse_fd as u64;
     let io = oxidefs_kernel::fdio::RawFdIo;
+    let mut session = session;
 
     // ── FUSE_INIT handshake ──────────────────────────────────────────
-    let mut init_buf = vec![0u8; p2::IN_HEADER_SIZE + 256];
-    let n = io.read(fd, &mut init_buf).map_err(|e| fdio_err(e, "FUSE_INIT read"))?;
-    if n < p2::IN_HEADER_SIZE {
-        return Err(Error::Io);
-    }
-    let req = p2::parse_message(&init_buf[..n])?;
-    if req.header.opcode != p2::OP_INIT {
-        return Err(Error::InvalidArgument);
-    }
+    // If the caller (a mount-helper such as oxfuser) already performed the
+    // INIT handshake on this fd, skip it — the next message is a normal
+    // request (LOOKUP / GETATTR / …).
+    if !opts.skip_init {
+        // The kernel's FUSE /dev/fuse read requires a buffer of at least
+        // ~8 KiB (the default `max_write` page count); a smaller buffer is
+        // rejected with EINVAL (verified empirically: 128/512/4096 → EINVAL,
+        // 8192 → the 104-byte INIT message). Read into a page-sized buffer.
+        let mut init_buf = vec![0u8; 8192];
+        let n = io.read(fd, &mut init_buf).map_err(|e| fdio_err(e, "FUSE_INIT read"))?;
+        if n < p2::IN_HEADER_SIZE {
+            return Err(Error::Io);
+        }
+        let req = p2::parse_message(&init_buf[..n])?;
+        if req.header.opcode != p2::OP_INIT {
+            return Err(Error::InvalidArgument);
+        }
 
-    // Dispatch the INIT through the full session (negotiate + reply).
-    let mut session = session;
-    let reply = match req.payload {
-        full::protocol2::Message::Init(init) => session.init(&init),
-        _ => Err(Error::InvalidArgument),
-    };
-    if let Err(e) = reply {
-        let mut outbuf = vec![0u8; p2::OUT_HEADER_SIZE];
-        let _ = p2::encode_reply(&mut outbuf, req.header.unique, -e.to_errno(), &[]);
-        let _ = io.write_all(fd, &outbuf);
-        return Err(e);
+        // Dispatch the INIT through the full session (negotiate + reply).
+        let reply = match req.payload {
+            full::protocol2::Message::Init(init) => session.init(&init),
+            _ => Err(Error::InvalidArgument),
+        };
+        if let Err(e) = reply {
+            let mut outbuf = vec![0u8; p2::OUT_HEADER_SIZE];
+            let _ = p2::encode_reply(&mut outbuf, req.header.unique, -e.to_errno(), &[]);
+            let _ = io.write_all(fd, &outbuf);
+            return Err(e);
+        }
+        let reply = reply?;
+        let payload = reply.to_bytes();
+        let mut outbuf = vec![0u8; p2::OUT_HEADER_SIZE + payload.len()];
+        let len = p2::encode_reply(&mut outbuf, req.header.unique, 0, &payload);
+        io.write_all(fd, &outbuf[..len]).map_err(|e| fdio_err(e, "FUSE_INIT reply"))?;
     }
-    let reply = reply?;
-    let payload = reply.to_bytes();
-    let mut outbuf = vec![0u8; p2::OUT_HEADER_SIZE + payload.len()];
-    let len = p2::encode_reply(&mut outbuf, req.header.unique, 0, &payload);
-    io.write_all(fd, &outbuf[..len]).map_err(|e| fdio_err(e, "FUSE_INIT reply"))?;
 
     // ── Main loop ────────────────────────────────────────────────────
     let mut req_buf = vec![0u8; p2::MAX_MSG_SIZE];
     loop {
         let n = match io.read(fd, &mut req_buf) {
-            Ok(0) => return Ok(()),
-            Err(FdIoError::Eof) => return Ok(()),
+            // A clean disconnect (EOF / EPIPE from the kernel on unmount)
+            // exits the loop — the session is handed back to the caller
+            // (below) so it can commit the dataset's writes.
+            Ok(0) => break,
+            Err(FdIoError::Eof) => break,
+            // ENODEV: the kernel's unmount signal for a blocked FUSE reader
+            // (`fs/fuse/dev.c`: `fc->aborted ? -ECONNABORTED : -ENODEV`).
+            // `FUSE_ABORT_ERROR` is not negotiated, so an unmount always
+            // arrives as ENODEV — a clean disconnect, so the session is
+            // handed back to the caller to commit (not a hard error).
+            Err(FdIoError::DeviceDisconnected) => {
+                if opts.treat_disconnect_as_ok {
+                    break;
+                }
+                return Err(Error::Io);
+            }
             Err(FdIoError::Canceled | FdIoError::ConnectionAborted) => {
                 if opts.treat_disconnect_as_ok {
-                    return Ok(());
+                    break;
                 }
                 return Err(Error::Io);
             }
@@ -494,6 +535,11 @@ pub fn run_full(
         let _ = io.write_all(fd, &outbuf[..len]);
         drop(guard);
     }
+
+    // Clean disconnect: the `Zfs` (and its writes) still live in the
+    // session — hand it back so the caller can close it and commit (adopt
+    // the superblock into the pool) if the dataset is in-pool.
+    Ok(session)
 }
 
 // ─────────────────────────────────────────────────────────────────────

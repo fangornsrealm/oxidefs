@@ -22,9 +22,27 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Driver {
     /// The in-process control-plane path (engine mode / `--mount`).
+    /// This is the FUSE *backend* (the control-plane dispatch over
+    /// `oxidefs-server::control`); the data plane (ZPL file I/O) runs
+    /// through the same in-process engine.
     Fuse,
+    /// The **full** FUSE loadable filesystem driver: the oxidefsd daemon
+    /// (`oxidefs-fuse::full`) over `/dev/fuse` — a real FUSE mount
+    /// (lookup / getattr / setattr / open / read / write / mkdir / rmdir /
+    /// unlink / rename / link / readdir / statfs) driven by POSIX
+    /// syscalls. The control plane (pool/dataset management) still goes
+    /// through the engine in-process.
+    ///
+    /// Linux-only.  This is the option the lifecycle suite's "full FUSE
+    /// driver" leg uses.
+    FuseFull,
     /// The in-kernel OxideFS module (`/dev/oxidefs` ioctl surface).
     Kernel,
+    /// The FreeBSD in-kernel OxideFS kernel module (not yet implemented —
+    /// a placeholder that will be wired in when the FreeBSD module lands).
+    /// Selecting this driver on Linux is a hard error (it is not a
+    /// transport that can be routed on this host).
+    FreeBSD,
 }
 
 impl Driver {
@@ -32,8 +50,20 @@ impl Driver {
     pub const fn as_str(self) -> &'static str {
         match self {
             Driver::Fuse => "fuse",
+            Driver::FuseFull => "fuse_full",
             Driver::Kernel => "kernel",
+            Driver::FreeBSD => "freebsd",
         }
+    }
+
+    /// True for the FreeBSD in-kernel OxideFS module option. This is a
+    /// **prepared, not-yet-implemented** option: the transport exists only
+    /// on FreeBSD (the `geom`-based module driver), so it cannot be routed
+    /// on a Linux host. The CLI resolves it (so the option is recognized and
+    /// documented) but must refuse to dispatch through it with a clear
+    /// "not implemented / FreeBSD-only" message.
+    pub const fn is_freebsd(self) -> bool {
+        matches!(self, Driver::FreeBSD)
     }
 }
 
@@ -53,7 +83,9 @@ pub fn resolve_driver(spec: Option<&str>) -> Result<Driver, String> {
         .unwrap_or_else(|| "auto".to_string());
     match s.as_str() {
         "fuse" => Ok(Driver::Fuse),
+        "fuse_full" => Ok(Driver::FuseFull),
         "kernel" => Ok(Driver::Kernel),
+        "freebsd" => Ok(Driver::FreeBSD),
         "auto" => {
             use std::path::Path;
             if Path::new("/dev/fuse").exists() {
@@ -71,7 +103,7 @@ pub fn resolve_driver(spec: Option<&str>) -> Result<Driver, String> {
             }
         }
         other => Err(format!(
-            "invalid driver '{other}' (expected fuse, kernel, or auto)"
+            "invalid driver '{other}' (expected fuse, fuse_full, kernel, freebsd, or auto)"
         )),
     }
 }
@@ -97,10 +129,14 @@ mod tests {
     #[test]
     fn explicit_specs() {
         assert_eq!(resolve_driver(Some("fuse")).unwrap(), Driver::Fuse);
+        assert_eq!(resolve_driver(Some("fuse_full")).unwrap(), Driver::FuseFull);
         assert_eq!(resolve_driver(Some("kernel")).unwrap(), Driver::Kernel);
+        assert_eq!(resolve_driver(Some("freebsd")).unwrap(), Driver::FreeBSD);
         // Case-insensitive.
         assert_eq!(resolve_driver(Some("FUSE")).unwrap(), Driver::Fuse);
+        assert_eq!(resolve_driver(Some("FUSE_FULL")).unwrap(), Driver::FuseFull);
         assert_eq!(resolve_driver(Some("KERNEL")).unwrap(), Driver::Kernel);
+        assert_eq!(resolve_driver(Some("FREEBSD")).unwrap(), Driver::FreeBSD);
     }
 
     #[test]
@@ -112,7 +148,9 @@ mod tests {
     #[test]
     fn driver_as_str() {
         assert_eq!(Driver::Fuse.as_str(), "fuse");
+        assert_eq!(Driver::FuseFull.as_str(), "fuse_full");
         assert_eq!(Driver::Kernel.as_str(), "kernel");
+        assert_eq!(Driver::FreeBSD.as_str(), "freebsd");
     }
 
     #[test]

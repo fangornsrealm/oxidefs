@@ -10,6 +10,20 @@ impl DslPool {
         self.sb.free_space()
     }
 
+    /// The pool's C-model space allocator's first metaslab group (vdev 0 —
+    /// the single-top pools), as its ALLOC runs `(start, size)` in vdev-byte
+    /// order — the DTL a fresh leg must be resilvered (C `vdev_resilver`'s
+    /// dirty-txg-list over the allocated blocks, not the whole device).
+    /// `None` for a legacy (non-C) pool (the RESILVER caller then falls back
+    /// to the whole data region — the only such pools are pre-C, which the
+    /// attach/replace paths reject anyway).
+    #[must_use]
+    pub fn allocated_runs(&self) -> Option<Vec<(u64, u64)>> {
+        let space = self.sb.c_space.as_ref()?;
+        let g = space.first()?;
+        Some(g.allocated_runs())
+    }
+
     /// The pool's used space (C `dsl_pool_space_used`): the bytes held by
     /// objects. A C-model pool (`c_space` set) is its space map's allocated
     /// space — the allocator uses the full `asize`, from 0 up, so there is no

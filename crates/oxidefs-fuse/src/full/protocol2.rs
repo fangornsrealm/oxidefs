@@ -326,6 +326,46 @@ impl Attr {
     }
 }
 
+/// `struct fuse_attr_out` (104 bytes) — the GETATTR (FUSE_GETATTR, opcode 3)
+/// reply payload. The kernel's request carries
+/// `args.out_args[0].size = sizeof(struct fuse_attr_out)` (104), so the
+/// reply MUST be exactly `fuse_attr_out` — a bare `fuse_attr` (88) makes the
+/// kernel's `fuse_copy_out_args` fail with `-EINVAL`
+/// (`reqsize = 16 + 104 = 120 > nbytes = 104`). This was the bug that made
+/// every GETATTR success reply fail on a live mount.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AttrOut {
+    pub attr_valid: u64,
+    pub attr_valid_nsec: u32,
+    pub dummy: u32,
+    pub attr: Attr,
+}
+
+impl AttrOut {
+    pub const SIZE: usize = std::mem::size_of::<Self>();
+
+    pub fn to_bytes(&self, out: &mut [u8]) {
+        assert!(out.len() >= Self::SIZE);
+        // SAFETY: all-integer `#[repr(C)]` struct.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                self as *const Self as *const u8,
+                out.as_mut_ptr(),
+                Self::SIZE,
+            );
+        }
+    }
+
+    #[must_use]
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < Self::SIZE {
+            return None;
+        }
+        Some(unsafe { std::ptr::read_unaligned(bytes.as_ptr().cast::<Self>()) })
+    }
+}
+
 /// `struct fuse_entry_out` (128 bytes: 5*8 + 5*4 + 88).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -456,6 +496,16 @@ repr_c_pod!(WriteIn,
     padding: u32,
 );
 
+// `struct fuse_write_out` (uapi `fuse.h` 7.x): the FUSE_WRITE reply.
+// The kernel's `fuse_perform_write` (`fs/fuse/file.c`) registers
+// `out_args[0].size = sizeof(struct fuse_write_out)` (8 B: `written` +
+// `padding`), so a 4-byte reply payload is rejected EINVAL → the write
+// syscall fails EIO even though the daemon wrote the data.
+repr_c_pod!(WriteOut,
+    written: u32,
+    padding: u32,
+);
+
 repr_c_pod!(ReleaseIn,
     fh: u64,
     flags: u32,
@@ -488,8 +538,14 @@ repr_c_pod!(LseekIn,
     padding: u32,
 );
 
+// `struct fuse_lseek_out` (uapi `fuse.h` 7.x): the FUSE_LSEEK reply.
+// 16 B (`offset` u64 + `whence` u32 + `padding` u32) — the kernel
+// registers `out_args[0].size = sizeof(struct fuse_lseek_out)`; an
+// 8-byte reply is rejected EINVAL.
 repr_c_pod!(LseekOut,
     offset: u64,
+    whence: u32,
+    padding: u32,
 );
 
 repr_c_pod!(FallocateIn,
@@ -1088,7 +1144,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<MknodIn>(), 16);
         assert_eq!(std::mem::size_of::<Statfs>(), 80);
         assert_eq!(std::mem::size_of::<OpenOut>(), 16);
-        assert_eq!(std::mem::size_of::<LseekOut>(), 8);
+        assert_eq!(std::mem::size_of::<LseekOut>(), 16);
         assert_eq!(std::mem::size_of::<ForgetNode>(), 16);
         assert_eq!(std::mem::size_of::<BatchForgetIn>(), 8);
         assert_eq!(std::mem::size_of::<ReaddirIn>(), 24);

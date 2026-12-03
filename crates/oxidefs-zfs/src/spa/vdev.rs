@@ -638,20 +638,25 @@ impl Spa {
         self.sync(time)?;
 
         // ── Start the RESILVER scan (K7-2 / K7-5) ──────────────
-        // The fresh leg becomes a **complete** replica of the source leg's
-        // data region (C `zpool attach`'s rebuild) — but driven as a per-txg
-        // scan: one bounded slice per [`Self::sync`] (C `dsl_scan_setup_check`
-        // — the `replacing` window is observable across syncs, and a crash
-        // mid-resilver resumes from the stored offset), covering the whole
-        // data region (the MOS objects' data blocks **and** the C MOS root
-        // (`objset_phys_t`) + the meta-dnode's dnode-array blocks, which a MOS
-        // bptree walk would miss). On the completing sync the `replacing`
-        // node settles to a `mirror` ([`Self::finish_resilver`]).
-        let data_size = source_psize - VDEV_LABEL_START_SIZE;
+        // The fresh leg becomes a replica of the source leg's **allocated**
+        // space (C `zpool attach`'s rebuild: the DTL — the dirty-txg-list
+        // over the allocated blocks, *not* the whole device). Driven as a
+        // per-txg scan (C `dsl_scan_setup_check` — the `replacing` window is
+        // observable across syncs, and a crash mid-resilver resumes from the
+        // stored cursor). The DTL is the pool's allocated runs (the metaslab
+        // group's space map — the single source of truth for every MOS /
+        // dataset / ZIL allocation, so it covers the MOS root, the
+        // meta-dnode's dnode-array blocks, and every dataset's data blocks).
+        // On the completing sync the `replacing` node settles to a `mirror`
+        // ([`Self::finish_resilver`]).
+        let runs = self
+            .dsl
+            .allocated_runs()
+            .ok_or(Error::NotSupported)?;
         self.start_resilver_scan(
             source_dev,
             dev,
-            data_size,
+            runs,
             ResilverCompletion::Attach { replacing_idx: 1 },
             time.wallclock_ns() / NANOS_PER_SEC,
         )?;
@@ -973,18 +978,19 @@ impl Spa {
                 self.sync(time)?;
 
                 // ── Start the RESILVER scan (K7-2 / K7-5) ──────────────────
-                // The new leg becomes a full replica of the old leg's data region
-                // (C `zpool replace`'s rebuild), one bounded slice per
+                // The new leg becomes a replica of the old leg's **allocated**
+                // space (C `zpool replace`'s rebuild: the DTL over the allocated
+                // blocks, not the whole device), one bounded slice per
                 // [`Self::sync`] (C `dsl_scan_setup_check` — the `replacing`
                 // window observable across syncs). On the completing sync the old
                 // leg is freed, the `replacing` node is dropped, the new leg is
                 // promoted to the old leg's position, and takes over the old leg's
                 // guid ([`Self::finish_resilver`]).
-                let data_size = old_psize - VDEV_LABEL_START_SIZE;
+                let runs = self.dsl.allocated_runs().ok_or(Error::NotSupported)?;
                 self.start_resilver_scan(
                     old_dev,
                     dev,
-                    data_size,
+                    runs,
                     ResilverCompletion::Replace {
                         replacing_idx: 1,
                         old_idx: 2,
@@ -1165,19 +1171,20 @@ impl Spa {
         self.sync(time)?;
 
         // ── Start the RESILVER scan (K7-2 / K7-5) ──────────────
-        // The fresh leg becomes a **complete** replica of the old leg's
-        // data region (C `zpool replace`'s rebuild) — driven as a per-txg
-        // scan: one bounded slice per [`Self::sync`] (the `replacing`
-        // window is observable across syncs, and a crash mid-resilver
-        // resumes from the stored offset). On the completing sync the old
-        // leg is freed, the `replacing` node is dropped, and the fresh leg
-        // is promoted into the old leg's slot ([`Self::finish_resilver`]) —
-        // the mirror keeps the same leg count.
-        let data_size = old_psize - VDEV_LABEL_START_SIZE;
+        // The fresh leg becomes a replica of the old leg's **allocated**
+        // space (C `zpool replace`'s rebuild: the DTL over the allocated
+        // blocks, not the whole device) — driven as a per-txg scan: one
+        // bounded slice per [`Self::sync`] (the `replacing` window is
+        // observable across syncs, and a crash mid-resilver resumes from the
+        // stored cursor). On the completing sync the old leg is freed, the
+        // `replacing` node is dropped, and the fresh leg is promoted into
+        // the old leg's slot ([`Self::finish_resilver`]) — the mirror keeps
+        // the same leg count.
+        let runs = self.dsl.allocated_runs().ok_or(Error::NotSupported)?;
         self.start_resilver_scan(
             old_dev,
             dev,
-            data_size,
+            runs,
             ResilverCompletion::Replace {
                 replacing_idx,
                 old_idx,
@@ -1301,10 +1308,23 @@ impl Spa {
                 old_psize,
             }
         };
+        // The DTL (the allocated runs) is reconstructed at import: the pool's
+        // space maps are reinstalled from the durable `metaslab_array` /
+        // space-map objects before [`Self::resume_resilver`] runs (the open
+        // path completes first), so `self.dsl.allocated_runs()` recovers the
+        // exact allocated set — the resilver rebuilds the DTL (C
+        // `dsl_scan_restart_resilver`'s dirty-txg-list), not the whole device.
+        // A conservative full-region fallback (a safe over-copy) only when the
+        // pool has no C-model space allocator (a legacy pool — which the
+        // attach/replace verbs reject anyway, so this is the only such path).
+        let runs = self
+            .dsl
+            .allocated_runs()
+            .unwrap_or_else(|| vec![(0u64, data_size)]);
         self.start_resilver_scan(
             old_dev,
             new_dev,
-            data_size,
+            runs,
             completion,
             time.wallclock_ns() / NANOS_PER_SEC,
         )

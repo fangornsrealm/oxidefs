@@ -58,6 +58,13 @@ pub enum FdIoError {
     /// The connection was aborted by the peer or the OS (`ECONNABORTED`);
     /// for streaming this is a clean disconnect.
     ConnectionAborted,
+    /// The backing device went away (POSIX `ENODEV`). For a FUSE daemon this
+    /// is the unmount signal: the kernel wakes a blocked `read(2)` with
+    /// `ENODEV` (`fs/fuse/dev.c: fc->aborted ? -ECONNABORTED : -ENODEV`), and
+    /// `FUSE_ABORT_ERROR` is not negotiated — so an unmount is a *clean
+    /// disconnect*, not an I/O failure. Consumers (e.g. the full FUSE driver)
+    /// must treat it like EOF and commit, not bail without committing.
+    DeviceDisconnected,
     /// An I/O error with no backend-specific detail.
     Io,
     /// A fatal, non-retryable error with a backend message.
@@ -73,6 +80,7 @@ impl fmt::Display for FdIoError {
             Self::Interrupted => write!(f, "operation interrupted by signal"),
             Self::Canceled => write!(f, "operation canceled"),
             Self::ConnectionAborted => write!(f, "connection aborted"),
+            Self::DeviceDisconnected => write!(f, "device disconnected (unmount)"),
             Self::Io => write!(f, "I/O error"),
             Self::Fatal(msg) => write!(f, "fatal I/O error: {msg}"),
         }
@@ -259,6 +267,14 @@ fn validate_fd(fd: u64) -> Result<std::os::unix::io::RawFd, FdIoError> {
 #[cfg(not(feature = "no_std"))]
 fn map_io_error(e: std::io::Error) -> FdIoError {
     use std::io::ErrorKind;
+    // `ENODEV` is the kernel's unmount signal for a FUSE reader (it has no
+    // dedicated `ErrorKind` — it surfaces as `Other`) — detect it via the raw
+    // OS error so a clean unmount is distinguishable from a real I/O failure.
+    if let Some(code) = e.raw_os_error() {
+        if code == crate::errno::ENODEV as i32 {
+            return FdIoError::DeviceDisconnected;
+        }
+    }
     match e.kind() {
         ErrorKind::WouldBlock => FdIoError::WouldBlock,
         // The peer went away mid-stream: "Broken pipe" → abort the

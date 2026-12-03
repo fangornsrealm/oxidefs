@@ -500,6 +500,73 @@ pub(super) fn zpl_chmod_preserves_type_bits_through_commit() {
     assert_eq!(st.st_mode & 0o7777, 0o640, "permissions held");
 }
 
+/// The `oxidefsd` in-pool commit path (Option A/B): the daemon splits the
+/// [`ZplMount`] with [`ZplMount::into_parts`] (the `Zfs` goes to the FUSE
+/// session; the pool + dsobj are kept), the session writes the dataset, and
+/// on a clean unmount the daemon closes the `Zfs`, adopts the superblock
+/// into the pool, and syncs — the writes must then be C-visible on re-import.
+///
+/// This exercises the exact daemon code path (not `commit()`): the superblock
+/// is the one returned by `zfs.close()` (the `Zfs` that lived inside the
+/// session), adopted under the dataset's dsobj.
+#[test]
+pub(super) fn zpl_inpool_commit_via_into_parts_is_c_visible() {
+    let root = temp_root("eng_zpl_inpool_parts");
+    let root = root.path();
+    // The C pool: one 64 MiB file-backed vdev + the dataset (as the
+    // existing in-pool tests set it up).
+    let dev = root.join("tank.vdev");
+    {
+        let f = fs::File::create(&dev).expect("create the vdev file");
+        f.set_len(64 << 20).expect("size the vdev");
+    }
+    SpaPool::create(root, "tank", &[dev.clone()]).expect("create the C pool");
+    {
+        let mut pool = SpaPool::open(root, "tank").expect("open the pool");
+        pool.spa
+            .create_dataset("data", &crate::spa_engine::RealTime)
+            .expect("create the dataset");
+        pool.sync().expect("commit the dataset (wire the data objset)");
+    }
+
+    // ── Mount #1 (the daemon): into_parts, write, close, adopt, sync ──
+    let mount = zpl_mount_in_pool(root, "tank/data", TXG).expect("mount in pool");
+    let (mut zfs, parts) = mount.into_parts();
+    let (mut pool, dsobj) = parts.expect("tank/data is an in-pool dataset");
+    assert_eq!(zfs.root(), 34, "the C root is the master node's ROOT entry");
+
+    // The FUSE session's writes (the data plane the daemon dispatches):
+    let root_obj = zfs.root();
+    let zoid = zfs
+        .create(root_obj, b"f.txt", TXG, FIXED_NOW, 0, 0, 0o644)
+        .expect("create the file");
+    let data = b"hi from oxidefsd in-pool\n";
+    zfs.write(zoid, 0, data, TXG, FIXED_NOW).expect("write the data");
+    // Read it back in-session (the write is live before the commit):
+    assert_eq!(zfs.read(zoid, 0, data.len() as u64, TXG).expect("read"), data.to_vec());
+
+    // The clean-unmount commit (the daemon's exact sequence, Option B):
+    // close the `Zfs` (take the superblock), adopt it into the pool, sync.
+    let (sb, _reg) = zfs.close();
+    pool.spa.dsl_mut().adopt_dataset_objset_sb(dsobj, sb);
+    pool.sync().expect("sync (re-pack the dataset, refresh the uberblock)");
+
+    // ── Re-import (a fresh pool + dataset mount): C-visible ──────────
+    let mount = zpl_mount_in_pool(root, "tank/data", TXG).expect("re-import the pool");
+    let zoid = mount.lookup(mount.root(), b"f.txt", TXG).expect("lookup the file");
+    let st = mount.getattr(zoid, TXG).expect("stat the file");
+    assert_eq!(st.st_mode & 0o170000, 0o100000, "a regular file");
+    assert_eq!(st.st_size, data.len() as u64, "the file's size survived the commit");
+    assert_eq!(
+        mount.read(zoid, 0, st.st_size, TXG).expect("read the file"),
+        data.to_vec(),
+        "the write is C-visible (byte-exact) after adopt + sync"
+    );
+    let mut entries = mount.readdir(mount.root(), TXG).expect("readdir the root");
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(entries, vec![("f.txt".to_string(), zoid)]);
+}
+
 /// O10 L4 regression: a depth-3 dataset (`tank/data/child`) must
 /// resolve its pool name from the **first** segment (`tank`). The
 /// prior `rsplit_once` read the last-segment split (`tank/data`) as

@@ -1087,7 +1087,18 @@ pub(super) fn vdev_attach_resilver_slices_per_txg() {
         entropy(),
     )
     .unwrap();
-    spa.create_dataset("data", &FixedTime(T1)).unwrap();
+    // The RESILVER now rebuilds the pool's **allocated** space (the DTL — C
+    // `vdev_resilver`'s dirty-txg-list over the allocated blocks, not the whole
+    // device). To make the per-txg slice window span more than one sync, the
+    // allocated space must span more than one `RESILVER_QUANTUM` (4 MiB): a
+    // single empty dataset's metadata (~20 KB) is far below one quantum, so
+    // allocate enough datasets (~20 KB each → well past two quanta) that the
+    // DTL exceeds the quantum. (C: a `zpool attach` on a sparse pool whose
+    // data fits in one quantum still settles in one sync — this test pins the
+    // *multi-slice* path, so it uses a pool whose data spans quanta.)
+    for i in 0..300 {
+        spa.create_dataset(&format!("data{i}"), &FixedTime(T1)).unwrap();
+    }
     spa.sync(&FixedTime(T1)).unwrap();
 
     spa.vdev_attach(
@@ -1096,7 +1107,7 @@ pub(super) fn vdev_attach_resilver_slices_per_txg() {
     )
     .unwrap();
 
-    // One slice per sync: after the first slice the `replacing` window
+    // One bounded slice per sync: after the first sync the `replacing` window
     // is still open (the copy is partial, the scan in progress).
     spa.sync(&FixedTime(T2)).unwrap();
     assert!(
@@ -1124,8 +1135,151 @@ pub(super) fn vdev_attach_resilver_slices_per_txg() {
         "the fresh leg is fully resilvered"
     );
     assert!(
-        spa.dsl().dataset_by_name("tank/data").is_some(),
-        "the dataset survives"
+        spa.dsl().dataset_by_name("tank/data0").is_some(),
+        "the datasets survive"
+    );
+}
+
+/// OpenZFS parity: `zpool attach` / `zpool replace` resilver the pool's
+/// **allocated** space (the DTL — the dirty-txg-list over the allocated
+/// blocks), *not* the whole device. A sparse pool whose data is a fraction
+/// of the device therefore resilvers only that fraction (C `vdev_resilver`
+///'s `dsl_scan_need_resilver` per-block DTL check; a fresh leg's DTL is
+/// seeded to the pool's allocated set).
+///
+/// The acceptance surface: the RESILVER's `scn_to_examine` /
+/// `scn_processed` equal the pool's allocated bytes (the DTL total), which
+/// is a small fraction of the device — and the fresh leg's data region
+/// outside the allocated runs is left untouched (zero, as a fresh leg).
+#[test]
+pub(super) fn vdev_attach_resilvers_only_the_allocated_dtl() {
+    let mem0 = Arc::new(MemDevice::new(PSIZE));
+    let mem1 = Arc::new(MemDevice::new(PSIZE));
+    let dev0 = Arc::from_concrete(Arc::clone(&mem0));
+    let dev1 = Arc::from_concrete(Arc::clone(&mem1));
+
+    let mut spa = Spa::create(
+        "tank",
+        vec![("tank0".to_string(), VdevKind::Disk, dev0.clone(), PSIZE)],
+        &FixedTime(T0),
+        entropy(),
+    )
+    .unwrap();
+    // A modest amount of data — a small fraction of the 16 MiB device.
+    for i in 0..64 {
+        spa.create_dataset(&format!("data{i}"), &FixedTime(T1)).unwrap();
+    }
+    spa.sync(&FixedTime(T1)).unwrap();
+
+    // The DTL (the allocated runs) is a fraction of the device.
+    let runs = spa.dsl().allocated_runs().expect("a C-model pool has a space map");
+    let dtl_total: u64 = runs.iter().map(|(_, s)| *s).sum();
+    let data_region = spa.data_region_size;
+    assert!(
+        dtl_total > 0,
+        "some data is allocated"
+    );
+    assert!(
+        dtl_total < data_region,
+        "the pool is sparse: the allocated space ({dtl_total}) is a fraction of the data region ({data_region})"
+    );
+
+    // Attach: the RESILVER must examine exactly the DTL total, not the whole
+    // data region.
+    spa.vdev_attach(
+        ("attach1".to_string(), VdevKind::Disk, dev1.clone(), PSIZE),
+        &FixedTime(T1),
+    )
+    .unwrap();
+    let st = spa.scan_status().expect("the RESILVER is active");
+    assert_eq!(
+        st.zs_bytes_to_scan, dtl_total,
+        "the RESILVER's to-scan is the DTL total (the allocated space), not the whole device"
+    );
+
+    // Drive to completion: the scanned bytes = the DTL total.
+    drive_resilver(&mut spa);
+    let st = spa.scan_status().expect("the RESILVER reached a terminal state");
+    assert_eq!(
+        st.zs_bytes_scanned, dtl_total,
+        "the RESILVER scanned exactly the allocated space (the DTL)"
+    );
+    assert!(
+        st.zs_bytes_scanned < data_region,
+        "a sparse pool's resilver is a fraction of the device (not a full-device copy)"
+    );
+}
+
+/// OpenZFS parity (the **resume** path — the real CLI behavior): the RESILVER
+/// context is in-memory, so a process exit (each `opool` command re-opens the
+/// pool) drops it. On re-import the labels carry the `replacing` node;
+/// `resume_resilver` re-drives the RESILVER (C `dsl_scan_restart_resilver`),
+/// and it must resume with the pool's **allocated** space (the DTL — re-derived
+/// from the imported space maps), *not* a full-region copy. A sparse pool
+/// therefore resumes a fraction of the device.
+#[test]
+pub(super) fn vdev_attach_resilver_resume_uses_the_allocated_dtl() {
+    let mem0 = Arc::new(MemDevice::new(PSIZE));
+    let mem1 = Arc::new(MemDevice::new(PSIZE));
+    let dev0 = Arc::from_concrete(Arc::clone(&mem0));
+    let dev1 = Arc::from_concrete(Arc::clone(&mem1));
+
+    // A sparse pool: the data is a fraction of the device.
+    let mut spa = Spa::create(
+        "tank",
+        vec![("tank0".to_string(), VdevKind::Disk, dev0.clone(), PSIZE)],
+        &FixedTime(T0),
+        entropy(),
+    )
+    .unwrap();
+    for i in 0..64 {
+        spa.create_dataset(&format!("data{i}"), &FixedTime(T1)).unwrap();
+    }
+    spa.sync(&FixedTime(T1)).unwrap();
+    let dtl_total = spa
+        .dsl()
+        .allocated_runs()
+        .expect("a C-model pool has a space map")
+        .iter()
+        .map(|(_, s)| *s)
+        .sum::<u64>();
+    let data_region = spa.data_region_size;
+    assert!(dtl_total > 0 && dtl_total < data_region, "a sparse pool");
+
+    // Attach: the RESILVER is in progress (the `replacing` window is open).
+    spa.vdev_attach(
+        ("attach1".to_string(), VdevKind::Disk, dev1.clone(), PSIZE),
+        &FixedTime(T1),
+    )
+    .unwrap();
+
+    // Process exit: the in-memory scan context is lost with the drop.
+    drop(spa);
+
+    // Re-import (the CLI's next `opool` command re-opens the pool): the
+    // labels carry the `replacing` node; resume re-drives the RESILVER.
+    let mut imported = Spa::import(
+        vec![
+            ("tank0".to_string(), dev0, PSIZE),
+            ("attach1".to_string(), dev1, PSIZE),
+        ],
+        entropy(),
+    )
+    .unwrap();
+    imported.resume_resilver(true, &FixedTime(T2)).unwrap();
+
+    // The resumed RESILVER covers the DTL (the allocated space), not the whole
+    // data region — the resume re-derives the DTL from the imported space
+    // maps (C `dsl_scan_restart_resilver`'s dirty-txg-list over the allocated
+    // blocks).
+    let st = imported.scan_status().expect("the RESILVER resumed");
+    assert_eq!(
+        st.zs_bytes_to_scan, dtl_total,
+        "the resumed RESILVER's to-scan is the DTL (the allocated space)"
+    );
+    assert!(
+        st.zs_bytes_to_scan < data_region,
+        "a sparse pool's resumed RESILVER is a fraction of the device"
     );
 }
 
@@ -2748,3 +2902,5 @@ pub(super) fn vdev_add_reemits_the_real_zap_ids_of_a_c_created_pool() {
     assert_eq!(leaves, cshape.leaf_zaps, "the added leaf is keyless");
     assert_eq!(root, cshape.root_zap);
 }
+
+

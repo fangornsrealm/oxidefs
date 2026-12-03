@@ -249,11 +249,13 @@ impl Spa {
     /// re-commits the MOS config + identity to the settled tree.
     ///
     /// `source` is the good leg to read from, `dest` the fresh leg to write
-    /// to, and `data_size` the data region to copy, in bytes (relative to the
-    /// data region; the device offset is `VDEV_LABEL_START_SIZE + offset`).
-    /// `completion` is the tree-settlement action to run when the copy
-    /// finishes. `unix_time` is the scan start time (the caller supplies the
-    /// clock; the machine is clock-free, `no_std`).
+    /// to, and `runs` the **allocated runs** to copy — `(start, size)` in
+    /// data-region-relative bytes, offset order (the DTL: the allocated
+    /// blocks a fresh leg must be rebuilt, C `vdev_resilver`'s dirty-txg
+    /// list over the allocated space, *not* the whole device). `completion`
+    /// is the tree-settlement action to run when the copy finishes.
+    /// `unix_time` is the scan start time (the caller supplies the clock; the
+    /// machine is clock-free, `no_std`).
     ///
     /// # Errors
     ///
@@ -264,7 +266,7 @@ impl Spa {
         &mut self,
         source: Arc<dyn BlockIo>,
         dest: Arc<dyn BlockIo>,
-        data_size: u64,
+        runs: Vec<(u64, u64)>,
         completion: ResilverCompletion,
         unix_time: u64,
     ) -> OxideResult<()> {
@@ -280,9 +282,10 @@ impl Spa {
         }
         let base = VDEV_LABEL_START_SIZE;
         let txg = Txg::from_u64(self.txg.lock().current_txg());
+        let total: u64 = runs.iter().map(|(_, s)| *s).sum();
         let mut scan = DslScan::new(POOL_SCAN_RESILVER, txg.to_u64());
         scan.set_start_time(unix_time);
-        scan.set_to_examine(data_size);
+        scan.set_to_examine(total);
         self.scan = Some(ActiveScan {
             scan,
             blocks: Vec::new(),
@@ -294,8 +297,9 @@ impl Spa {
             resilver: Some(ResilverCtx {
                 source,
                 dest,
-                data_size,
-                offset: 0,
+                runs,
+                cursor_run: 0,
+                cursor_off: 0,
                 quantum: RESILVER_QUANTUM,
                 completion: Some(completion),
             }),
@@ -337,30 +341,60 @@ impl Spa {
             .resilver
             .is_some()
         {
-            // ── RESILVER: one bounded slice per sync ───────────────
-            // Extract the owned leg handles + slice params under a temporary
-            // immutable borrow (dropped before the copy and the advance).
-            let (source, dest, base, offset, len) = {
-                let a = self.scan.as_ref().expect("a scanning scan");
-                let r = a.resilver.as_ref().expect("a resilver ctx");
-                let len = core::cmp::min(r.quantum, r.data_size - r.offset);
-                (
-                    Arc::clone(&r.source),
-                    Arc::clone(&r.dest),
-                    a.base,
-                    r.offset,
-                    len,
-                )
-            };
-            // The slice copy (a free function — no `self` borrow).
-            let copied = if len > 0 {
-                resilver_copy_slice(&source, &dest, base, offset, len).map_err(zio_err)?
-            } else {
-                0
-            };
-            // Advance the cursor + the scan accounting; on the completing
-            // slice, finish the scan and take the settlement action (touches
-            // only `self.scan`).
+            // ── RESILVER: copy the allocated runs, ≤ `quantum` bytes per sync ─
+            // Loop: take the next sub-slice (up to the remaining per-sync
+            // budget, clamped to the run end), copy it (a free function — no
+            // `self` borrow), advance the cursor past it (only after a
+            // successful copy — a failure leaves the cursor at the slice start
+            // so a retry re-copies it), and repeat until the **per-sync
+            // quantum budget** is spent or the last run is exhausted. The
+            // budget (not the slice count) bounds the work per [`Self::sync`]
+            // (C `dsl_scan_setup_check`'s per-txg hook) — a DTL spanning many
+            // quanta is therefore driven across that many syncs.
+            let mut budget = self
+                .scan
+                .as_ref()
+                .expect("a scanning scan")
+                .resilver
+                .as_ref()
+                .expect("a resilver ctx")
+                .quantum;
+            let mut copied = 0u64;
+            loop {
+                if budget == 0 {
+                    break; // per-sync quantum spent: the rest is next sync's
+                }
+                // Peek the next slice + extract the leg handles under a
+                // temporary mutable borrow (dropped before the copy).
+                let (source, dest, base, slice) = {
+                    let a = self.scan.as_mut().expect("a scanning scan");
+                    let r = a.resilver.as_mut().expect("a resilver ctx");
+                    (
+                        Arc::clone(&r.source),
+                        Arc::clone(&r.dest),
+                        a.base,
+                        r.next_slice(),
+                    )
+                };
+                let Some((offset, len)) = slice else {
+                    break; // done
+                };
+                // Cap the slice at the remaining per-sync budget.
+                let take = core::cmp::min(len, budget);
+                let c = resilver_copy_slice(&source, &dest, base, offset, take).map_err(zio_err)?;
+                budget -= c;
+                copied += c;
+                // Advance the cursor past the copied slice.
+                self.scan
+                    .as_mut()
+                    .expect("a scanning scan")
+                    .resilver
+                    .as_mut()
+                    .expect("a resilver ctx")
+                    .advance(c);
+            }
+            // Account for this sync's copy; when the cursor has passed the last
+            // run, finish the scan and take the settlement action.
             let completion = {
                 let a = self.scan.as_mut().expect("a scanning scan");
                 if copied > 0 {
@@ -368,8 +402,7 @@ impl Spa {
                     a.scan.record_processed(copied);
                 }
                 let r = a.resilver.as_mut().expect("a resilver ctx");
-                r.offset += copied;
-                if r.offset >= r.data_size {
+                if r.done() {
                     a.scan.finish();
                     a.scan.set_end_time(time.wallclock_ns() / NANOS_PER_SEC);
                     r.completion.take()

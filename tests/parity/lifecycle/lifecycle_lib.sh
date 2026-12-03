@@ -38,12 +38,151 @@ mkdir -p "$WORK" 2>/dev/null || true
 
 SUDO=( ${SUDO_CMD:-} )
 
-# ── M3 driver leg (18_PLAN §4.1) ─────────────────────────────────────────────
-# lifecycle_run.sh resolves LC_DRIVER (fuse|kernel|auto) into
-# LC_RESOLVED_DRIVER before any op runs; the default (fuse) keeps the other
-# harness scripts (stepwise / features) that source this lib byte-identical.
+# ── driver leg (18_PLAN §4.1 + 19_FUSE_full_driver) ─────────────────────────
+# lifecycle_run.sh resolves LC_DRIVER (fuse|fusefull|kernel|freebsd|auto) into
+# LC_RESOLVED_DRIVER before any op runs. The default (fuse = the in-process
+# engine over /dev/fuse — the full surface, byte-identical to the stepwise /
+# features harnesses that source this lib) is the baseline. The extra legs:
+#
+#   fuse    in-process FUSE engine (the CLI speaks the FUSE wire in-process).
+#           THE DEFAULT — the full data + control surface, what worked before.
+#   fusefull the FULL FUSE loadable driver (oxidefs-fuse `full` + oxidefsd):
+#           the oxide cell's data plane goes through a LIVE /dev/fuse mount
+#           (mount_helper → oxidefsd → Zfs engine), so the kernel's FUSE
+#           request path (GETATTR/LOOKUP/MKDIR/CREATE/WRITE/READ/RENAME/…)
+#           is what's exercised, not the in-process shim. Control plane
+#           (pool/dataset/snapshot/…) still runs in-process; the mount is
+#           live for the oxide cell's op pass and unmounted (commit) before
+#           the fingerprint/interop.
+#   kernel  the in-kernel oxidefs.ko module over /dev/oxidefs (the
+#           control-plane bar; a CLI 99 ends the op as a documented SKIP).
+#   freebsd a working FreeBSD oxidefs kernel-module driver — NOT YET
+#           AVAILABLE. On Linux this resolves to a clear SKIP (the option
+#           exists so the suite is ready for it the moment the module lands);
+#           on FreeBSD it would insmod the module and drive it like `kernel`.
+#   auto    prefer the in-process FUSE engine when /dev/fuse is present
+#           (the full surface), else the loaded kernel module; never loads it.
 LC_RESOLVED_DRIVER="${LC_RESOLVED_DRIVER:-fuse}"
 LC_KERNEL_DEV="/dev/oxidefs"
+# Full-FUSE-driver leg: the live mountpoint + the daemon/launch helpers.
+LC_FUSEFULL_HELPER="$LC_DIR/oxfuser"          # libfuse3 mount helper (fusermount3)
+LC_FUSEFULL_DAEMON="$ROOT/target/debug/oxidefsd"
+
+# lc_fusefull_active → 0 iff the oxide cell should take the live-FUSE data plane.
+lc_fusefull_active() { [ "${LC_RESOLVED_DRIVER:-}" = fusefull ] && [ "${BACKEND:-}" = oxide ]; }
+
+# lc_fusefull_mp → the live FUSE mountpoint of the current cell ("" if the
+# fusefull leg is not active, or no mount is up). The data-plane ops use this
+# for POSIX paths (mkdir/cp/mv/chmod/rm/cat) instead of the in-process
+# `ofs fs` shim — that is the whole point of the leg: the kernel's FUSE
+# request path (GETATTR/LOOKUP/MKDIR/CREATE/WRITE/READ/RENAME/…) is what's
+# exercised, not the in-process dispatch.
+lc_fusefull_mp() {
+    lc_fusefull_active || { printf ''; return 0; }
+    cat "$CELL_DIR/fusefull.mp" 2>/dev/null
+}
+
+# lc_fusefull_mount <pool/ds> — launch oxidefsd through the mount helper so the
+# dataset is a LIVE FUSE mount at $CELL_DIR/fusefull-mp. The daemon runs in its
+# own session (it blocks in the FUSE loop for the mount's lifetime); its pid +
+# mountpoint are recorded in $CELL_DIR so the umount/teardown can find them.
+# The helper does the fusermount3 setuid mount and hands the /dev/fuse fd to
+# oxidefsd (FUSE_DEVICE_FD); the daemon then does the FUSE_INIT handshake and
+# the full data plane itself.
+LC_FUSEFULL_MOUNTED=""
+lc_fusefull_mount() { # <pool/ds>
+    lc_fusefull_active || return 0
+    local ds="$1" mp="$CELL_DIR/fusefull-mp"
+    [ -x "$LC_FUSEFULL_HELPER" ] \
+        || fail "fusefull leg: mount helper missing (build: gcc -o oxfuser oxfuser.c -lfuse3)"
+    [ -x "$LC_FUSEFULL_DAEMON" ] \
+        || fail "fusefull leg: daemon missing (build: cargo build -p oxidefsd)"
+    # A previous run may have left $mp a DEAD fuse mount ("Transport endpoint
+    # is not connected" — the daemon died and the mount was never torn down):
+    # fuse_session_mount then fails on the stale superblock. Force-tear it
+    # down before mounting fresh.
+    if mountpoint -q "$mp" 2>/dev/null; then
+        fusermount3 -u "$mp" 2>/dev/null || umount -l "$mp" 2>/dev/null || true
+        rmdir "$mp" 2>/dev/null || true
+        printf '  fusefull mount: tore down the stale dead mount %s\n' "$mp"
+    fi
+    mkdir -p "$mp"
+    # Detach the daemon into its own session (it owns the fd + the loop).
+    setsid "$LC_FUSEFULL_HELPER" "$mp" "$LC_FUSEFULL_DAEMON" \
+        --root "$OFS_ROOT_DIR" --dataset "$ds" \
+        > "$CELL_DIR/fusefull.log" 2>&1 </dev/null &
+    local pid=$!
+    printf '%s\n' "$pid"  > "$CELL_DIR/fusefull.pid"
+    printf '%s\n' "$mp"   > "$CELL_DIR/fusefull.mp"
+    # Wait for the daemon to come up (FUSE_INIT handshake).
+    local i
+    for i in $(seq 1 60); do
+        grep -q "clean disconnect\|FUSE loop terminated" "$CELL_DIR/fusefull.log" 2>/dev/null \
+            && fail "fusefull leg: daemon died on mount of $ds: $(tail -3 "$CELL_DIR/fusefull.log" | tr '\n' ' ')"
+        kill -0 "$pid" 2>/dev/null || { sleep 0.2; continue; }
+        sleep 0.2
+        # The mount is up once the daemon survives its startup + a probe works.
+        if ls "$mp/" >/dev/null 2>&1; then break; fi
+    done
+    ls "$mp/" >/dev/null 2>&1 \
+        || fail "fusefull leg: mount of $ds did not come up: $(tail -5 "$CELL_DIR/fusefull.log" | tr '\n' ' ')"
+    LC_FUSEFULL_MOUNTED="$mp"
+    ok "fusefull leg: $ds is a LIVE FUSE mount at $mp"
+}
+
+# lc_fusefull_umount — clean unmount (EOF to the daemon → commit path) so the
+# dataset's FUSE writes are adopted into the pool, then reap the daemon.
+# Idempotent + cell-scoped via the $CELL_DIR files (works across the
+# per-op subshells, where the LC_FUSEFULL_MOUNTED env var is unset).
+lc_fusefull_umount() {
+    local mp pid
+    if [ -n "${LC_FUSEFULL_MOUNTED:-}" ]; then
+        mp="$LC_FUSEFULL_MOUNTED"
+    else
+        mp="$(cat "$CELL_DIR/fusefull.mp" 2>/dev/null || true)"
+        [ -n "$mp" ] && [ -d "$mp" ] || return 0
+    fi
+    pid="$(cat "$CELL_DIR/fusefull.pid" 2>/dev/null || true)"
+    fusermount3 -u "$mp" 2>/dev/null || umount "$mp" 2>/dev/null || true
+    # The daemon exits on the clean disconnect (EOF / ENODEV) after committing.
+    if [ -n "$pid" ]; then
+        local i
+        for i in $(seq 1 60); do kill -0 "$pid" 2>/dev/null || break; sleep 0.2; done
+        kill -0 "$pid" 2>/dev/null && kill -9 "$pid" 2>/dev/null
+    fi
+    # Never leave a stale dead mount (a "Transport endpoint is not connected"
+    # superblock would block the next cell's fuse_session_mount): force-remove.
+    if mountpoint -q "$mp" 2>/dev/null; then
+        umount -l "$mp" 2>/dev/null || true
+        rmdir "$mp" 2>/dev/null || true
+    fi
+    LC_FUSEFULL_MOUNTED=""
+    rm -f "$CELL_DIR/fusefull.mp" 2>/dev/null || true
+    ok "fusefull leg: unmounted + committed the FUSE mount"
+}
+
+# lc_fusefull_commit — commit the live FUSE mount into the pool (clean
+# unmount → oxidefsd adopts the dataset's superblock into the pool + syncs on
+# a clean disconnect, making the FUSE data-plane writes C-visible). Idempotent:
+# a no-op when the fusefull leg is not active or no live mount remains.
+#
+# WHY at the data-plane → control-plane boundary: the FUSE data plane
+# (mkdir / write / rename / remove / chmod / utime) runs through the LIVE
+# mount, whose writes live in the oxidefsd daemon's in-memory engine. The
+# control plane (snapshot / clone / destroy / send-receive) runs through the
+# oxide CLI, which opens its OWN pool instance — it cannot see the daemon's
+# in-memory writes until they are COMMITTED into the pool. A clean unmount is
+# exactly that commit (oxidefsd's clean-disconnect path: adopt the superblock
+# + pool.sync). So the harness commits here, before the first control-plane
+# op (snapshot_s1), so those ops + the ox2z interop (C imports the pool) see
+# the FUSE-written data.
+lc_fusefull_commit() {
+    lc_fusefull_active || return 0
+    local mp
+    mp="$(cat "$CELL_DIR/fusefull.mp" 2>/dev/null || true)"
+    [ -n "$mp" ] || return 0
+    lc_fusefull_umount
+}
 
 # rc 99 = the CLI's "not yet implemented on the kernel driver" contract
 # (ENOTSUP/ENOSYS/ENOTTY — the 25-vs-58 scope gap). On the kernel leg an op

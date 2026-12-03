@@ -19,13 +19,21 @@
 #                         live evidence in README.md).
 #
 # Usage:
-#   lifecycle_run.sh [--vdev=NAME|all] [--cell=NAME] [--driver=fuse|kernel|auto]
+#   lifecycle_run.sh [--vdev=NAME|all] [--cell=NAME]
+#                    [--driver=fuse|fusefull|kernel|freebsd|auto]
 #                    [--repeat=N]
 #
 # --driver: fuse (the in-process engine over /dev/fuse — the full surface,
-#          the default behavior), kernel (the in-kernel oxidefs.ko module
+#          the DEFAULT behavior), fusefull (the FULL FUSE loadable driver,
+#          oxidefsd over a live /dev/fuse mount: the oxide cell's data plane
+#          goes through the kernel's FUSE request path; control plane stays
+#          in-process, the mount is unmounted+committed before the
+#          fingerprint/interop), kernel (the in-kernel oxidefs.ko module
 #          over /dev/oxidefs — the control-plane bar; a CLI 99 ends the op
 #          as a documented SKIP, and the z2ox/ox2z interop phases are SKIP),
+#          freebsd (the FreeBSD oxidefs kernel-module driver — NOT YET
+#          AVAILABLE: on Linux the oxide cell is a documented SKIP; on
+#          FreeBSD this would insmod the module and drive it like kernel),
 #          auto (prefer fuse; fall back to kernel only if the module is
 #          already loaded; never loads it).
 #
@@ -68,8 +76,8 @@ while [ $# -gt 0 ]; do
     shift
 done
 case "$LC_DRIVER" in
-    fuse|kernel|auto) : ;;
-    *) printf 'driver must be fuse|kernel|auto\n' >&2; exit 2 ;;
+    fuse|fusefull|kernel|freebsd|auto) : ;;
+    *) printf 'driver must be fuse|fusefull|kernel|freebsd|auto\n' >&2; exit 2 ;;
 esac
 case "$LC_REPEAT" in
     ''|*[!0-9]*|0) printf 'repeat must be a positive integer\n' >&2; exit 2 ;;
@@ -100,7 +108,20 @@ SUDO=( ${SUDO_CMD:-} )
 # fuse, so the stepwise/features harnesses that source it are untouched.
 case "$LC_DRIVER" in
     fuse)   LC_RESOLVED_DRIVER=fuse ;;
+    fusefull) LC_RESOLVED_DRIVER=fusefull ;;
     kernel) LC_RESOLVED_DRIVER=kernel ;;
+    freebsd)
+        # The FreeBSD oxidefs kernel-module driver — the option exists so the
+        # suite is ready the moment the module lands; it is NOT YET AVAILABLE.
+        if [ "$(uname -s)" = FreeBSD ] && [ -d /sys/module/oxidefs ]; then
+            # (future: insmod oxidefs.ko here and drive it like the kernel leg)
+            LC_RESOLVED_DRIVER=kernel
+        else
+            printf 'driver freebsd: the FreeBSD oxidefs kernel-module driver is NOT YET AVAILABLE on this host (%s)\n' "$(uname -s)"
+            printf '  the oxide leg will run as a documented SKIP (freebsd-kmod-not-available); the zfs leg still runs\n'
+            LC_RESOLVED_DRIVER=freebsd
+        fi
+        ;;
     auto)
         if [ -e /dev/fuse ]; then
             LC_RESOLVED_DRIVER=fuse
@@ -173,6 +194,18 @@ lc_kernel_preflight() {
 if [ ! -x "$BIN/ofs" ] || [ ! -x "$BIN/opool" ]; then
     printf 'building ofs + opool ...\n'
     (cd "$ROOT" && cargo build -p ofs -p opool) || exit 1
+fi
+if [ "$LC_RESOLVED_DRIVER" = fusefull ]; then
+    if [ ! -x "$LC_FUSEFULL_HELPER" ]; then
+        printf 'building oxfuser mount helper ...\n'
+        (cd "$LC_DIR" && gcc -o oxfuser oxfuser.c -lfuse3) \
+            || fail "fusefull leg: oxfuser build failed (gcc -o oxfuser oxfuser.c -lfuse3)"
+    fi
+    if [ ! -x "$LC_FUSEFULL_DAEMON" ]; then
+        printf 'building oxidefsd ...\n'
+        (cd "$ROOT" && cargo build -p oxidefsd) || exit 1
+    fi
+    printf '  fusefull leg: %s + %s ready\n' "$LC_FUSEFULL_HELPER" "$LC_FUSEFULL_DAEMON"
 fi
 
 # ── op-registry consistency (the "add it to both" requirement) ─────────
@@ -476,6 +509,16 @@ run_cell() {
 
     printf '== cell %s (vdev=%s builder=%s pool=%s) ==\n' "$CELL" "$vdev" "$builder" "$POOL"
 
+    # freebsd leg: the oxide cell is a documented SKIP (the FreeBSD kernel-
+    # module driver is not yet available — the option exists so the suite is
+    # ready the moment the module lands). The zfs cell still runs; the
+    # state-parity row for this vdev is SKIP (one-sided fingerprint).
+    if [ "$LC_RESOLVED_DRIVER" = freebsd ] && [ "$builder" = oxide ]; then
+        lc_record "$CELL" "lifecycle" "SKIP"
+        printf '  SKIP  oxide cell (freebsd leg: the oxidefs FreeBSD kmod driver is not yet available)\n'
+        return 0
+    fi
+
     # The op pass: each op in its OWN subshell (one red op must not kill
     # the matrix, and the kernel leg's `exit 99` ends the OP, not the
     # cell):
@@ -536,6 +579,17 @@ run_cell() {
                 printf '  --- interop ox2z → SKIP (kernel leg: the cross-backend data-plane bar) ---\n'
                 lc_record "$CELL" "interop-ox2z" "SKIP"
             fi
+        elif [ "$LC_RESOLVED_DRIVER" = freebsd ]; then
+            # freebsd leg: the oxide cell was a documented SKIP (no
+            # oxidefs FreeBSD kmod driver yet) — there is no oxide-built
+            # pool to import, so both cross-backend interop bars SKIP.
+            if [ "$builder" = zfs ]; then
+                printf '  --- interop z2ox → SKIP (freebsd leg: no oxide kmod driver yet) ---\n'
+                lc_record "$CELL" "interop-z2ox" "SKIP"
+            else
+                printf '  --- interop ox2z → SKIP (freebsd leg: no oxide kmod driver yet) ---\n'
+                lc_record "$CELL" "interop-ox2z" "SKIP"
+            fi
         elif [ "$builder" = zfs ]; then
             ( lc_interop_z2ox )
             rc=$?
@@ -569,6 +623,21 @@ run_cell() {
 
     # Teardown (leaves artifacts on FAIL for forensics). The destroy is
     # timeout-bounded (a wedged module must not hang the harness either).
+    # fusefull leg: a leftover FUSE mount (a red op pass skipped the umount
+    # op) must go BEFORE anything else — a live oxidefsd holds the /dev/fuse
+    # fd + the pool open (it wedges the export and leaks the daemon).
+    if [ "$LC_RESOLVED_DRIVER" = fusefull ] && [ "$builder" = oxide ]; then
+        local fmp
+        fmp="$(cat "$CELL_DIR/fusefull.mp" 2>/dev/null || true)"
+        if [ -n "$fmp" ] && mountpoint -q "$fmp" 2>/dev/null; then
+            fusermount3 -u "$fmp" 2>/dev/null || umount "$fmp" 2>/dev/null || true
+            local fpid i
+            fpid="$(cat "$CELL_DIR/fusefull.pid" 2>/dev/null || true)"
+            [ -n "$fpid" ] && for i in $(seq 1 60); do kill -0 "$fpid" 2>/dev/null || break; sleep 0.2; done
+            kill -0 "$fpid" 2>/dev/null && kill -9 "$fpid" 2>/dev/null
+            printf '  fusefull teardown: unmounted the leftover FUSE mount $fmp\n'
+        fi
+    fi
     if [ "$builder" = zfs ]; then
         # Multi-top z2ox hazard (see lc_interop_z2ox): the round-tripped
         # image set is C-poisoned (a C re-import of it PANICS) — skip the

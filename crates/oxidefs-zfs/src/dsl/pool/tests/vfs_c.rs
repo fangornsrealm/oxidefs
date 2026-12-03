@@ -267,7 +267,7 @@ pub(super) fn vfs_c_set_projid_upgrades_the_legacy_znode_to_sa() {
     assert_eq!(st.st_nlink, 1);
 
     // Hand the sb off and pin the durable on-disk shape.
-    let sb = zfs.close();
+    let (sb, _reg) = zfs.close();
     pool.adopt_dataset_objset_sb(dsobj, sb);
     {
         let mut os =
@@ -328,7 +328,7 @@ pub(super) fn vfs_c_mutations_are_durable_across_remount() {
 
     // The C hand-off: close the objset, adopt the sb, sync (the C-visible
     // re-pack), remount.
-    let sb = zfs.close();
+    let (sb, _reg) = zfs.close();
     pool.adopt_dataset_objset_sb(dsobj, sb);
     pool.sync(TXG).expect("sync (re-pack the data objset)");
     // Repack invariant (the I3 `Corrupt` regression): after the sync re-pack,

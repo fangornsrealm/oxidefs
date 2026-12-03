@@ -258,15 +258,17 @@ struct ActiveScan {
 }
 
 /// The RESILVER (rebuild) context carried by an active scan (K7-2 / K7-5):
-/// the source (good) leg, the destination (fresh) leg, the data region to
-/// copy, the byte-offset cursor (advanced one bounded slice per
+/// the source (good) leg, the destination (fresh) leg, the **allocated
+/// runs** to copy (the DTL the fresh leg must be rebuilt — C
+/// `vdev_resilver`'s dirty-txg-list over the allocated blocks, *not* the
+/// whole device), the resumable cursor (advanced one bounded quantum per
 /// [`Spa::sync`]), the per-sync slice quantum, and the tree-settlement
 /// action to run when the copy completes.
 ///
-/// The scan advances `min(quantum, data_size - offset)` bytes per sync (C
-/// `dsl_scan_setup_check`'s per-txg hook — the `replacing` window is
-/// observable across syncs, and a crash mid-resilver resumes from `offset`
-/// rather than re-running the whole copy). When `offset` reaches `data_size`
+/// The scan copies up to `quantum` bytes per sync, walking the runs in
+/// offset order (C `dsl_scan_setup_check`'s per-txg hook — the `replacing`
+/// window is observable across syncs, and a crash mid-resilver resumes from
+/// the cursor rather than re-copying). When the cursor passes the last run
 /// the scan [`DslScan::finish`]es and [`ResilverCompletion`] settles the
 /// `replacing` node (C `vdev_replacement_remove` / the `mirror` settle).
 struct ResilverCtx {
@@ -274,17 +276,75 @@ struct ResilverCtx {
     source: Arc<dyn BlockIo>,
     /// The fresh (destination) leg — the bytes are written to it.
     dest: Arc<dyn BlockIo>,
-    /// The data region to copy, in bytes (relative to the data region; the
-    /// device offset is `VDEV_LABEL_START_SIZE + offset`).
-    data_size: u64,
-    /// The byte offset of the next byte to copy (0 = start; `data_size` =
-    /// done). Advanced one bounded slice per [`Spa::sync`].
-    offset: u64,
+    /// The allocated runs to copy, `(start, size)` in data-region-relative
+    /// bytes, in offset order (the DTL). `start` is relative to the data
+    /// region; the device offset is `VDEV_LABEL_START_SIZE + start`. An
+    /// empty list = a pool with no allocated space (nothing to rebuild —
+    /// C a fresh leg of an empty pool is already complete).
+    runs: Vec<(u64, u64)>,
+    /// The cursor's current run index (`runs.len()` = past the last run).
+    cursor_run: usize,
+    /// Bytes already copied of the current run (the resume point within it).
+    cursor_off: u64,
     /// The per-sync slice quantum (bytes per [`Spa::sync`]).
     quantum: u64,
     /// The settlement action to run when the copy completes (taken out on
     /// the completing sync). `None` once consumed.
     completion: Option<ResilverCompletion>,
+}
+
+impl ResilverCtx {
+    /// Whether the cursor has passed the last run (the resilver is done).
+    #[must_use]
+    fn done(&self) -> bool {
+        self.cursor_run >= self.runs.len()
+    }
+
+    /// The next contiguous sub-slice to copy (up to `quantum` bytes from the
+    /// cursor, clamped to the current run's end), *without* advancing the
+    /// cursor. `None` when the cursor has passed the last run (the resilver
+    /// is done).
+    ///
+    /// The caller copies it and then [`Self::advance`]s past it — only after
+    /// a *successful* copy — so a copy that fails leaves the cursor at the
+    /// slice start (a retry re-copies that slice from its start: safe, never
+    /// skips a region). Each sub-slice is contiguous within one run, so it is
+    /// a single raw physical copy (the 256 KiB-chunked
+    /// [`resilver_copy_slice`]).
+    #[must_use]
+    fn next_slice(&self) -> Option<(u64, u64)> {
+        if self.done() {
+            return None;
+        }
+        let (run_start, run_size) = self.runs[self.cursor_run];
+        let take = core::cmp::min(self.quantum, run_size - self.cursor_off);
+        if take == 0 {
+            return None;
+        }
+        Some((run_start + self.cursor_off, take))
+    }
+
+    /// Advance the cursor past the `len` bytes just copied (from
+    /// `self.cursor_off` in the current run), crossing into the next run when
+    /// the current one is exhausted.
+    fn advance(&mut self, len: u64) {
+        if len == 0 || self.done() {
+            return;
+        }
+        let mut run = self.cursor_run;
+        let mut off = self.cursor_off + len;
+        while run < self.runs.len() && off >= self.runs[run].1 {
+            off -= self.runs[run].1;
+            run += 1;
+        }
+        if run >= self.runs.len() {
+            // Past the last run: the cursor is done.
+            run = self.runs.len();
+            off = 0;
+        }
+        self.cursor_run = run;
+        self.cursor_off = off;
+    }
 }
 
 /// The tree-settlement action a finished RESILVER runs (C: the `replacing`

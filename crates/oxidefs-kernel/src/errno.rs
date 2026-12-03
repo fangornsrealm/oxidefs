@@ -50,6 +50,10 @@ pub const EISDIR: i32 = 21;
 pub const EINVAL: i32 = 22;
 /// `ENOTTY` (25) — not a tty / not a type (an unregistered ioctl slot).
 pub const ENOTTY: i32 = 25;
+/// `ENODEV` (19) — no such device. The kernel's FUSE unmount signal:
+/// `fs/fuse/dev.c` wakes a blocked reader with `ENODEV` (or `ECONNABORTED`
+/// if `FUSE_ABORT_ERROR` is negotiated). 19 on both Linux and FreeBSD.
+pub const ENODEV: i32 = 19;
 /// `ENOSPC` (28) — no space left on device.
 pub const ENOSPC: i32 = 28;
 /// `EROFS` (30) — read-only file system.

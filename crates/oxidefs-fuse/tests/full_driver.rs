@@ -118,10 +118,11 @@ fn decode_entry(reply: &oxidefs_fuse::full::data2::DataReply2) -> p2::EntryOut {
     p2::EntryOut::from_bytes(&reply.payload).expect("EntryOut payload")
 }
 
-/// Decode a `GETATTR` reply (an `Attr`).
+/// Decode a `GETATTR` reply (a `fuse_attr_out` wrapping an `Attr`).
 fn decode_attr(reply: &oxidefs_fuse::full::data2::DataReply2) -> p2::Attr {
     assert_eq!(reply.err, 0, "expected success");
-    p2::Attr::from_bytes(&reply.payload).expect("Attr payload")
+    let ao = p2::AttrOut::from_bytes(&reply.payload).expect("AttrOut payload");
+    ao.attr
 }
 
 /// Decode an `OPEN` / `OPENDIR` reply (an `OpenOut`).

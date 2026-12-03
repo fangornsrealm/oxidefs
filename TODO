@@ -1,10 +1,11 @@
 # Open Points in order of priority
 
+- implement FreeBSD specific code in oxidefs-kernel unless it is already covered by rust capabilities. The C-reference is in the zfs-2.4.4 directory tree. Also assess if we need to modify the already implemented linux routines. In my opinion we the code needs to be no_std safe. So we have very limited rust capabilities available. In doubt implement all the OS specific C-code function for function in rust.
+- implement FreeBSD kernel driver
 - implement fully functional Linux kernel module
 - implement full FUSE driver module to mount OxideFS in the OS and keep the /dev/FUSE interface just for internal testing.
+- Integrate the full FUSE filsystem driver with the lifecycle test suite. Sudo is available without password. Integrate it as an option and start the full tests suite for the full FUSE driver with all options. The suite should use the FUSE backend by default and optionally use the full FUSE driver or the linux kernel module when under Linux. Prepare also an option for when we have a working FreeBSD kernel module driver.
 - implement Zstd compress as no_std pure rust code and remove the feature using external code
-- implement FreeBSD specific code in oxidefs-kernel unless it is already covered by rust capabilities
-- implement FreeBSD kernel driver
 - implement missing VDEV types
 
 - implemnet AnyRAID

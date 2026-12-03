@@ -241,7 +241,21 @@ impl DslPool {
             // inside `free_dataset_new` (C interleaves the bookkeeping
             // between the data free and the snapnames free —
             // dsl_destroy.c:1087-1099).
+            //
+            // Space-side close of the in-pool data plane (K5 FUSE leg): a
+            // dataset the FUSE `oxidefsd` mount wrote (its superblock adopted
+            // into the pool by `ZplMount::commit`) left its znodes + data
+            // blocks allocated in `c_space` — free them AFTER the record
+            // reclaim: the reclaim's re-pack frees the dataset's structural
+            // blocks (the dnode-array blocks the object records live in), so
+            // the record-zeroing must run against the post-repack array
+            // blocks, and the reclaim removed the record from the pool's
+            // `sb.objsets` (an `Objset::open` over it would panic) while the
+            // in-memory object registry is preserved. A C-created dataset the
+            // data plane never touched carries no registry, so this is a
+            // no-op there.
             self.free_dataset_new(full_name, dsobj, txg)?;
+            self.free_dataset_objset_objects(dsobj, txg)?;
         } else {
             let vol_obj = self.datasets.get(&dsobj).map(|d| d.vol_obj).unwrap_or(0);
             self.name_remove(full_name, txg)?;
