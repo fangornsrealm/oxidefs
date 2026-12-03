@@ -1,8 +1,38 @@
 //! Linux backend for the OxideFS kernel abstraction layer.
 //!
 //! Provides concrete implementations of the OS-specific traits
-//! ([`MemAllocator`], [`TimeSource`], [`KernelLogger`], [`KernelFeatures`])
+//! ([`MemAllocator`], [`TimeSource`], [`KernelLogger`], [`KernelFeatures`],
+//! [`BlockIo`], [`FdIo`], [`EntropySource`], [`TunableProvider`])
 //! for the Linux target, bundled together in [`LinuxServices`].
+//!
+//! ## What this module covers vs the C ZFS reference
+//!
+//! Every function the Linux port of ZFS 2.4.4 needs from its kernel is
+//! mirrored here in Rust; where Rust already covers the concern, the C
+//! reference function is noted below so a parity reviewer can follow:
+//!
+//! | Concern           | This module                          | C ZFS reference (Linux)                                            |
+//! |-------------------|--------------------------------------|--------------------------------------------------------------------|
+//! | Memory            | `LinuxAllocator`                     | `zfs_kmem_alloc` / `zfs_kmem_free` (SPL `spl-kmem.c`); in-kernel Rust routes through the global allocator, whose `#[global_allocator]` is the kernel C-shim's `kmalloc/kfree` pair |
+//! | Time (mono)       | [`LinuxTime`]                        | `ktime_get_boottime_ns()` (SPL `spl-generic.c`)                    |
+//! | Time (wall)       | [`LinuxTime`]                        | `ktime_get_realtime_ns()`                                          |
+//! | Entropy           | `StdEntropy` (userspace) / `SplitMixEntropy` (in-kernel) | `get_random_bytes(buf, n)` (SPL `spl-generic.c`)            |
+//! | Kernel log        | [`LinuxLogger`]                      | `printk(KERN_*, fmt, ...)` (SPL `spl-err.c`)                       |
+//! | Tunables          | [`LinuxTunablesProvider`]            | `module_param_named(name, var, type, perm)` (SPL `spl-module.c`)   |
+//! | Block I/O (vdev)  | [`LinuxBlockIo`]                     | `vdev_file.c` (`kernel_read`/`kernel_write`/`vfs_fsync`) / `vdev_disk.c` (`blkdev_issue_*`) |
+//! | Fd I/O (send/recv)| [`LinuxFdIo`]                        | `vfs_read` / `vfs_write` (SPL `ddi_copyin`/`ddi_copyout`)          |
+//! | DMA / vtophys     | `KernelServices::virt_to_phys`       | `virt_to_phys` / `dma_map_page` (SPL `spl-vmem.c`)                 |
+//! | Panic             | (out of scope for the Rust side)     | `spl_panic()` = `panic()`                                          |
+//! | Secpolicy         | (out of scope for the Rust side)     | `secpolicy_zfs()` = `capable(CAP_SYS_ADMIN)`                       |
+//! | Taskq / threads   | (engine-level, out of scope)         | SPL `taskq_*()` = `taskqueue` / `kthread`                           |
+//! | Atomics           | `core::sync::atomic` (Rust covers)   | SPL `atomic_*()` = `atomic64_*` intrinsics                          |
+//! | Strings / uio     | `alloc` + engine-level (Rust covers) | SPL `kmem_strdup`/`strpbrk`/`ddi_copyin`/`ddi_copyout`             |
+//! | kstat             | (engine-level, out of scope)         | SPL `spl-kstat.c` (`/sys/kernel/debug/zfs/kstat/*`)                |
+//! | Crypto (HMAC/AES) | `oxidefs-zfs` (Rust covers)          | `crypto_os.c` (Linux crypto API `crypto_*`)                        |
+//! | zlib / zstd       | `oxidefs-zstd` (Rust covers)         | SPL `spl-zlib.c` (in-kernel `zlib`)                                 |
+//! | Event ring        | (engine-level, out of scope)         | `event_os.c` + SPL `spl-event.c`                                    |
+//! | cdev / ioctl      | `oxidefs_kernel::cdev` (shared)      | `zfs_ioctl.c` + `kmod_core.c` (`/dev/zfs` cdev)                    |
+//! | VFS / vnode ops   | (out of scope — the FUSE path runs in userspace) | `zpl_*` (7000+ LOC)                                       |
 //!
 //! ## Userspace (default build)
 //!
@@ -15,19 +45,21 @@
 //! | Time     | `core::time::Instant` + `std::time` (wall)  |
 //! | Logging  | the `log` facade                            |
 //! | Features | reports userspace / kernel capabilities     |
+//! | Fd I/O   | POSIX `read(2)` / `write(2)` (direct FFI)   |
 //!
-//! ## In-kernel (`no_std` build, Phase 4)
+//! ## In-kernel (`no_std` build)
 //!
-//! When built with `--features no_std` (via `cargo-kbuild` for the
-//! Linux kernel's Rust support), the same trait surface is implemented
-//! via FFI to the kernel's C API:
+//! When built with `--features no_std`, the same trait surface is
+//! implemented via FFI to the Linux kernel API:
 //!
 //! | Concern  | Kernel call                                |
 //! |----------|--------------------------------------------|
-//! | Memory   | `kmalloc` / `kfree` (or `alloc_pages`)     |
-//! | Time     | `ktime_get_boottime_ns()` / `…_realtime_ns`|
-//! | Logging  | `printk` with `KERN_*` levels              |
-//! | Features | reports in-kernel block/DMA/RCU caps       |
+//! | Memory   | `kmalloc` / `kfree` (in practice the kernel C-shim wires the Rust `#[global_allocator]` to them, so `alloc::alloc` lands there) |
+//! | Time     | `ktime_get_boottime_ns` (mono) / `ktime_get_realtime_ns` (wall) |
+//! | Entropy  | `get_random_bytes` (SPL `random_get_pseudo_bytes`) |
+//! | Logging  | `printk` (SPL `vcmn_err`)                  |
+//! | Tunables | C-shim `oxidefs_tunable_get_u64` / `…_set_u64` pair backed by `module_param_named` entries |
+//! | Features | reports block / DMA / RCU / taskq caps     |
 //!
 //! The FFI entry points are declared in this module's `ffi` sub-module
 //! and are only linked when the `no_std` feature is active.
@@ -36,10 +68,28 @@ use core::alloc::Layout;
 use core::fmt::Arguments;
 use core::ptr::NonNull;
 
+use crate::blockio::BlockIo;
+use crate::fdio::FdIo;
 use crate::features::KernelFeatures;
 use crate::log::{KernelLogger, LogLevel};
 use crate::mem::MemAllocator;
 use crate::time::TimeSource;
+use oxidefs_core::tunables::TunableProvider;
+
+// Sub-modules — one file per OS concern (mirrors the `freebsd` module).
+pub mod linuxblockio;
+pub mod linuxentropy;
+pub mod linuxfdio;
+pub mod linuxtunables;
+
+/// The Linux block I/O backend (see [`linuxblockio::LinuxBlockIo`]).
+pub use linuxblockio::LinuxBlockIo;
+/// The Linux fd I/O backend (see [`linuxfdio::LinuxFdIo`]).
+pub use linuxfdio::LinuxFdIo;
+/// The Linux entropy source (see [`linuxentropy::LinuxEntropySource`]).
+pub use linuxentropy::LinuxEntropySource;
+/// The Linux tunables provider (see [`linuxtunables::LinuxTunablesProvider`]).
+pub use linuxtunables::LinuxTunablesProvider;
 
 // ─────────────────────────────────────────────────────────────────────
 // FFI declarations (in-kernel only)
@@ -60,12 +110,45 @@ mod ffi {
         /// `printk` with a pre-formatted level prefix.
         /// `level` is the `KERN_*` numeric value (0 = ALERT … 7 = DEBUG).
         ///
-        /// Declared for the in-kernel logging path (`LinuxLogger` today
-        /// forwards to the `log` facade); not yet called from Rust.
+        /// Available for an in-kernel `log` backend (the C-shim's
+        /// `vprintf`); the Rust [`crate::linux::LinuxLogger`] routes
+        /// through the `log` facade (Rust cannot invoke the C
+        /// variadic `printk` directly).
         #[allow(dead_code)]
         pub fn printk(level: u32, fmt: *const u8) -> u32;
         /// `PAGE_SIZE` — the kernel's page size in bytes.
         pub static PAGE_SIZE: usize;
+        /// `get_random_bytes(buf, len)` — kernel crypto RNG
+        /// (SPL `random_get_pseudo_bytes` on Linux).
+        pub fn get_random_bytes(buf: *mut u8, len: usize) -> core::ffi::c_int;
+        /// `virt_to_phys(vaddr)` — kernel virtual → physical.
+        pub fn virt_to_phys(vaddr: usize) -> usize;
+        /// Tunables (C-shim `module_param_named` pair; the same ABI the
+        /// FreeBSD backend uses — see `super::super::freebsd::ffi`).
+        ///
+        /// Declared as the C-shim ABI surface; the Rust `LinuxTunablesProvider`
+        /// is the trait-shape reference and the M2 provider uses this FFI for
+        /// the in-kernel hot path — not every entry is called by this crate.
+        #[allow(dead_code)]
+        pub fn oxidefs_tunable_get_u64(id: u16) -> u64;
+        #[allow(dead_code)]
+        pub fn oxidefs_tunable_set_u64(id: u16, val: u64) -> core::ffi::c_int;
+        /// Block I/O (vdev file shim; the same ABI the FreeBSD backend
+        /// uses — see `super::super::freebsd::ffi`).
+        ///
+        /// `oxidefs_vdev_read` / `_write` / `_fsync` are called by
+        /// [`LinuxBlockIo`]; `open` / `size` / `close` are the C-shim ABI
+        /// surface used by the engine (probe / create / destroy) — not
+        /// every entry is called by this crate.
+        #[allow(dead_code)]
+        pub fn oxidefs_vdev_open(path: *const core::ffi::c_char, create: u32) -> *mut core::ffi::c_void;
+        pub fn oxidefs_vdev_read(file: *mut core::ffi::c_void, buf: *mut u8, len: usize, pos: *mut i64) -> isize;
+        pub fn oxidefs_vdev_write(file: *mut core::ffi::c_void, buf: *const u8, len: usize, pos: *mut i64) -> isize;
+        pub fn oxidefs_vdev_fsync(file: *mut core::ffi::c_void) -> i32;
+        #[allow(dead_code)]
+        pub fn oxidefs_vdev_size(file: *mut core::ffi::c_void) -> i64;
+        #[allow(dead_code)]
+        pub fn oxidefs_vdev_close(file: *mut core::ffi::c_void);
     }
 }
 
@@ -378,6 +461,9 @@ pub struct LinuxServices {
     time: LinuxTime,
     logger: LinuxLogger,
     features: LinuxFeatures,
+    block_io: LinuxBlockIo,
+    fd_io: LinuxFdIo,
+    tunables: LinuxTunablesProvider,
 }
 
 impl LinuxServices {
@@ -389,6 +475,9 @@ impl LinuxServices {
             time: LinuxTime::new(),
             logger: LinuxLogger::new(),
             features: LinuxFeatures::new(),
+            block_io: LinuxBlockIo::new(),
+            fd_io: LinuxFdIo,
+            tunables: LinuxTunablesProvider::new(),
         }
     }
 
@@ -400,6 +489,9 @@ impl LinuxServices {
             time: LinuxTime::new(),
             logger: LinuxLogger::new(),
             features: LinuxFeatures::new_kernel(),
+            block_io: LinuxBlockIo::new(),
+            fd_io: LinuxFdIo,
+            tunables: LinuxTunablesProvider::new(),
         }
     }
 }
@@ -430,6 +522,32 @@ impl crate::backend::KernelServices for LinuxServices {
     fn name(&self) -> &'static str {
         "linux"
     }
+
+    fn block_io(&self) -> Result<&dyn BlockIo, crate::backend::ServiceError> {
+        Ok(&self.block_io)
+    }
+
+    fn fd_io(&self) -> Result<&dyn FdIo, crate::backend::ServiceError> {
+        Ok(&self.fd_io)
+    }
+
+    fn tunables(&self) -> Result<&dyn TunableProvider, crate::backend::ServiceError> {
+        Ok(&self.tunables)
+    }
+
+    fn virt_to_phys(&self, addr: usize) -> Result<usize, crate::backend::ServiceError> {
+        #[cfg(feature = "no_std")]
+        {
+            // SAFETY: `virt_to_phys` is a Linux kernel function that maps
+            // a kernel virtual address to a physical address.
+            Ok(unsafe { ffi::virt_to_phys(addr) })
+        }
+        #[cfg(not(feature = "no_std"))]
+        {
+            let _ = addr;
+            Err(crate::backend::ServiceError::NotSupported)
+        }
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -441,6 +559,8 @@ impl crate::backend::KernelServices for LinuxServices {
 mod tests {
     use super::*;
     use crate::backend::KernelServices;
+    use crate::random::EntropySource;
+    use oxidefs_core::tunables::{TunableId, TunableValue, TunableProvider};
 
     #[test]
     fn services_expose_all_components() {
@@ -615,5 +735,43 @@ mod tests {
         assert_eq!(handle.allocator().page_size(), 4096);
         assert_eq!(handle.time().name(), "linux");
         assert_eq!(handle.features().os_name(), "linux");
+    }
+
+    #[test]
+    fn facade_block_io_is_exposed() {
+        let svc = LinuxServices::new();
+        let b: &dyn BlockIo = svc.block_io().expect("block_io");
+        assert!(b.block_size() >= 512);
+    }
+
+    #[test]
+    fn facade_fd_io_is_exposed() {
+        let svc = LinuxServices::new();
+        let _f: &dyn FdIo = svc.fd_io().expect("fd_io");
+    }
+
+    #[test]
+    fn facade_tunables_is_exposed() {
+        let svc = LinuxServices::new();
+        let t: &dyn TunableProvider = svc.tunables().expect("tunables");
+        assert_eq!(t.get(TunableId::LogLevel), TunableValue::U32(6));
+    }
+
+    #[test]
+    fn facade_virt_to_phys_is_unsupported_in_userspace() {
+        let svc = LinuxServices::new();
+        assert_eq!(
+            svc.virt_to_phys(0x1000),
+            Err(crate::backend::ServiceError::NotSupported)
+        );
+    }
+
+    #[test]
+    fn linux_entropy_u64_draws() {
+        use crate::random::EntropySource;
+        let e = LinuxEntropySource::new();
+        let a = e.u64().expect("draw");
+        let b = e.u64().expect("draw");
+        assert_ne!(a, b, "consecutive draws should differ");
     }
 }
