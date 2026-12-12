@@ -1328,16 +1328,54 @@ static inline int oxidefs_file_valid(struct file *f)
  * error, and this is what keeps an `ERR_PTR` from crossing the FFI and
  * being dereferenced as a live file (the `rw_verify_area` oops).
  */
-struct file *oxidefs_vdev_open(const char *path, unsigned int create)
+/**
+ * oxidefs_vdev_open2 - open a vdev file, with an optional direct-I/O flag.
+ * @path: absolute path to the vdev file.
+ * @create: non-zero to create the file if it does not exist (O_CREAT).
+ * @direct: non-zero to open with O_DIRECT (bypass the page cache for the
+ *          file's data — the ZFS vdev_file direct-I/O behavior, 15.08 step A).
+ *
+ * O_DIRECT is the *production polish* (15.08): it removes the page-cache data
+ * fault (the count_memcg_events re-entry that killed the box on 15:26/15:34)
+ * entirely, because the data path no longer demand-pages the page cache. It
+ * is ADDITIVE: default (direct == 0) is the current buffered behavior, so
+ * nothing changes for existing callers. direct == 1 requires the engine's I/O
+ * buffers/offsets/lengths to be aligned to the filesystem's fundamental block
+ * size (15.08 step B — pre-reserved aligned buffers); on a filesystem that
+ * does not support O_DIRECT, the open fails (EIO/EINVAL) and the caller falls
+ * back to the buffered path (which 15.07a keeps survivable).
+ */
+struct file *oxidefs_vdev_open2(const char *path, unsigned int create, unsigned int direct)
 {
 	int flags = O_RDWR | O_LARGEFILE | (create ? O_CREAT : 0);
-	struct file *f = filp_open(path, flags, 0644);
 
-	if (IS_ERR(f)) {
-		pr_err("oxidefs: vdev_open(%s) failed: %ld\n", path, PTR_ERR(f));
-		return NULL;
+	if (direct)
+		flags |= O_DIRECT;
+	{
+		struct file *f = filp_open(path, flags, 0644);
+
+		if (IS_ERR(f)) {
+			/* direct I/O is an optimization, not a requirement: if the
+			 * filesystem/device does not support it, retry buffered
+			 * (the ZFS vdev_file fallback — 15.08 step C). The buffered
+			 * path is box-safe via 15.07a (the never-NULL reserve
+			 * catches the page-cache re-entry). */
+			if (direct) {
+				f = filp_open(path, O_RDWR | O_LARGEFILE | (create ? O_CREAT : 0), 0644);
+				if (!IS_ERR(f))
+					return f;
+			}
+			pr_err("oxidefs: vdev_open2(%s) failed: %ld\n", path, PTR_ERR(f));
+			return NULL;
+		}
+		return f;
 	}
-	return f;
+}
+
+/* Backward-compatible wrapper (the existing Rust FFI binding): buffered open. */
+struct file *oxidefs_vdev_open(const char *path, unsigned int create)
+{
+	return oxidefs_vdev_open2(path, create, 0);
 }
 
 /**

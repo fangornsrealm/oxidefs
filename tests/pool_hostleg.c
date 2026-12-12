@@ -86,9 +86,16 @@ void *shim_kmalloc(size_t sz, unsigned gfp) { (void)gfp; return shim_alloc(sz); 
 void shim_kfree(void *p)              { shim_free(p); }
 
 /* ── the vdev I/O / user-pin / yield / kthread stubs (defined, never called
- *     by the pool test — they only need to compile) ────────────────────── */
+ *     by the pool test — they only need to compile). The filp_open stub
+ *     records the flags it was called with (so the test can verify the
+ *     O_DIRECT passthrough, 15.08 step A) and can be told to fail the
+ *     direct open (to verify the buffered fallback). ────────────────────── */
+static int shim_open_flags = -1;	/* the flags of the last filp_open call */
+static int shim_open_direct_should_fail = 0;	/* if 1, a direct open returns ERR */
 struct file *shim_filp_open(const char *p, int fl, unsigned int mo)
-{ (void)p;(void)fl;(void)mo; return NULL; }
+{ (void)p;(void)mo; shim_open_flags = fl;
+  if (shim_open_direct_should_fail && (fl & 040000)) return (void *)-1; /* ERR_PTR(-EIO) */
+  return (void *)0x1; /* a fake valid file handle */ }
 int shim_filp_close(struct file *f, void *fl) { (void)f;(void)fl; return 0; }
 long shim_get_user_pages(unsigned long s, unsigned long nr, unsigned int f,
 			struct page **p)
@@ -214,6 +221,41 @@ int main(void)
 		void *p = oxidefs_kmalloc(64, 8);
 		CHECK(p != NULL, "small alloc (64B) after exhaustion still valid");
 		if (p) { memset(p, 0x11, 64); oxidefs_kfree(p); }
+	}
+
+	/* (7) 15.08 step A — the O_DIRECT flag (additive, the ZFS vdev_file
+	 *     direct-I/O behavior). Verify:
+	 *     (a) direct=0 (buffered, default) does NOT pass O_DIRECT;
+	 *     (b) direct=1 passes O_DIRECT to filp_open;
+	 *     (c) if the direct open fails, it falls back to buffered
+	 *         (the ZFS fallback, 15.08 step C) and returns a valid handle. */
+	{
+		/* (a) buffered (the existing oxidefs_vdev_open path) */
+		shim_open_direct_should_fail = 0;
+		shim_open_flags = -1;
+		struct file *f0 = oxidefs_vdev_open2("/tmp/oxidefs_test_vdev", 1, 0);
+		CHECK(f0 != NULL, "vdev_open2 buffered: valid handle");
+		CHECK((shim_open_flags & 040000) == 0,
+		      "vdev_open2 buffered: O_DIRECT NOT set (default behavior unchanged)");
+		if (f0) oxidefs_vdev_close(f0);
+
+		/* (b) direct=1 passes O_DIRECT */
+		shim_open_direct_should_fail = 0;
+		shim_open_flags = -1;
+		struct file *f1 = oxidefs_vdev_open2("/tmp/oxidefs_test_vdev", 1, 1);
+		CHECK(f1 != NULL, "vdev_open2 direct: valid handle");
+		CHECK((shim_open_flags & 040000) != 0,
+		      "vdev_open2 direct: O_DIRECT set (the ZFS vdev_file behavior)");
+		if (f1) oxidefs_vdev_close(f1);
+
+		/* (c) direct open fails → fall back to buffered (still valid) */
+		shim_open_direct_should_fail = 1;
+		shim_open_flags = -1;
+		struct file *f2 = oxidefs_vdev_open2("/tmp/oxidefs_test_vdev", 1, 1);
+		CHECK(f2 != NULL,
+		      "vdev_open2 direct-fails: fell back to buffered (ZFS fallback)");
+		if (f2) oxidefs_vdev_close(f2);
+		shim_open_direct_should_fail = 0;
 	}
 
 	printf("\n== counters: alloc=%llu free=%llu refused_fault=%llu refused_exhausted=%llu ovf_used=%zu in_use=%zu ==\n",
