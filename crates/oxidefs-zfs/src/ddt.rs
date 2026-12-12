@@ -41,7 +41,7 @@
 use core::cmp::Ordering;
 use core::hash::{Hash, Hasher};
 
-use alloc::collections::BTreeMap;
+// (BTreeMap import removed — Ddt uses AvlTree now)
 
 use crate::chksum::ZioCksum;
 use crate::io::blkptr::{BlkPtr, Dva, SPA_MINBLOCKSHIFT};

@@ -27,7 +27,7 @@
 //! `move_bpobj` indirect-block paths. `dsl_deadlist_clone` (K5 D5) is
 //! [`Deadlist::clone_from`].
 
-use alloc::collections::BTreeMap;
+use oxidefs_arena::AvlTree;
 use alloc::vec::Vec;
 
 use crate::dmu::space::DmuSuperblock;
@@ -42,10 +42,19 @@ pub struct DeadlistEntry {
 }
 
 /// A deadlist: the set of blocks a dataset owns (C `dsl_deadlist_t`).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Deadlist {
     /// The entries, keyed by offset (ordered, so `first`/`last` are trivial).
-    entries: BTreeMap<u64, u64>,
+    /// The no-growth, allocation-free `AvlTree` (Phase-2 migration off
+    /// `BTreeMap`): the hot path (`insert`/`first`/`last`/`iterate`) is a
+    /// slab free-list pop/push + a tree walk — no `std::alloc`.
+    entries: AvlTree<u64, u64>,
+}
+
+impl Default for Deadlist {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Deadlist {
@@ -53,7 +62,7 @@ impl Deadlist {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            entries: BTreeMap::new(),
+            entries: AvlTree::new(oxidefs_arena::u64_compare),
         }
     }
 
@@ -63,7 +72,7 @@ impl Deadlist {
         if size == 0 {
             return;
         }
-        self.entries.insert(offset, size);
+        let _ = self.entries.insert(offset, size);
     }
 
     /// Whether the deadlist is empty.
@@ -75,18 +84,17 @@ impl Deadlist {
     /// The number of entries.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.entries.numnodes() as usize
     }
 
     /// `dsl_deadlist_first` — the lowest-offset entry (if any).
     #[must_use]
     pub fn first(&self) -> Option<DeadlistEntry> {
         self.entries
-            .iter()
-            .next()
+            .first()
             .map(|(offset, size)| DeadlistEntry {
-                offset: *offset,
-                size: *size,
+                offset,
+                size,
             })
     }
 
@@ -94,24 +102,23 @@ impl Deadlist {
     #[must_use]
     pub fn last(&self) -> Option<DeadlistEntry> {
         self.entries
-            .iter()
-            .next_back()
+            .last()
             .map(|(offset, size)| DeadlistEntry {
-                offset: *offset,
-                size: *size,
+                offset,
+                size,
             })
     }
 
     /// `dsl_deadlist_space` — the total bytes to free.
     #[must_use]
     pub fn space(&self) -> u64 {
-        self.entries.values().sum()
+        self.entries.iter().map(|(_, size)| size).sum()
     }
 
     /// `dsl_deadlist_space_range` — the bytes to free within `[start, end)`.
     #[must_use]
     pub fn space_range(&self, start: u64, end: u64) -> u64 {
-        self.entries.range(start..end).map(|(_, size)| *size).sum()
+        self.entries.iter().filter(|(o, _)| *o >= start && *o < end).map(|(_, size)| size).sum()
     }
 
     /// `dsl_deadlist_regenerate` — rebuild the deadlist from its pending
@@ -136,11 +143,11 @@ impl Deadlist {
     /// offset is the same physical block in both lists; never under-count the
     /// bytes to free).
     pub fn merge(&mut self, other: Self) {
-        for (offset, size) in other.entries {
-            match self.entries.get(&offset) {
-                Some(&current) if current >= size => {}
+        for (offset, size) in other.entries.iter().map(|(o, s)| (o, s)) {
+            match self.entries.find(offset) {
+                Some(current) if current >= size => {}
                 _ => {
-                    self.entries.insert(offset, size);
+                    let _ = self.entries.insert(offset, size);
                 }
             }
         }
@@ -152,8 +159,8 @@ impl Deadlist {
         self.entries
             .iter()
             .map(|(offset, size)| DeadlistEntry {
-                offset: *offset,
-                size: *size,
+                offset,
+                size,
             })
             .collect()
     }
@@ -179,10 +186,8 @@ impl Deadlist {
         let to_free: Vec<(u64, u64)> = match sub {
             Some((start, end)) => self
                 .entries
-                .range(start..end)
-                .map(|(o, s)| (*o, *s))
-                .collect(),
-            None => self.entries.iter().map(|(o, s)| (*o, *s)).collect(),
+                .iter().filter(|(o, _)| *o >= start && *o < end).map(|(o, s)| (o, s)).collect(),
+            None => self.entries.iter().map(|(o, s)| (o, s)).collect(),
         };
         let mut freed = 0u64;
         for (offset, size) in to_free {
@@ -190,7 +195,7 @@ impl Deadlist {
             // its blocks live on top 0. Multi-top (K7-4 phase 4) will carry
             // the DVA's vdev per entry.
             sb.free_block(0, offset, size)?;
-            self.entries.remove(&offset);
+            let _ = self.entries.remove(offset);
             freed += size;
         }
         Ok(freed)
@@ -202,9 +207,9 @@ impl Deadlist {
     /// `{offset, size}` pair each).
     #[must_use]
     pub fn serialize(&self) -> Vec<u8> {
-        let mut v: Vec<u8> = Vec::with_capacity(8 + self.entries.len() * 16);
-        v.extend_from_slice(&(self.entries.len() as u64).to_le_bytes());
-        for (offset, size) in &self.entries {
+        let mut v: Vec<u8> = Vec::with_capacity(8 + self.entries.numnodes() as usize * 16);
+        v.extend_from_slice(&(self.entries.numnodes() as u64).to_le_bytes());
+        for (offset, size) in self.entries.iter().map(|(o, s2)| (o, s2)) {
             v.extend_from_slice(offset.to_le_bytes().as_slice());
             v.extend_from_slice(size.to_le_bytes().as_slice());
         }
@@ -224,7 +229,7 @@ impl Deadlist {
                 .try_into()
                 .map_err(|_| oxidefs_core::Error::Corrupt)?,
         ) as usize;
-        let mut entries = BTreeMap::new();
+        let mut entries = AvlTree::new(oxidefs_arena::u64_compare);
         let mut pos = 8usize;
         for _ in 0..count {
             if pos + 16 > bytes.len() {
@@ -243,7 +248,7 @@ impl Deadlist {
             );
             pos += 8;
             if size != 0 {
-                entries.insert(offset, size);
+                let _ = entries.insert(offset, size);
             }
         }
         Ok(Self { entries })
