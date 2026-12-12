@@ -560,7 +560,15 @@ impl<T> Mutex<T> {
     fn check_reentrancy(&self) {
         let me = current_owner_id();
         if me != OWNER_NONE && self.owner.load(Ordering::Acquire) == me {
-            panic!(
+            // Fatal, but *diagnosable*: the kernel (no_std) build takes the
+            // proven fatal path (C hook `oxidefs_reentrancy_fatal`: pr_emerg +
+            // dump_stack of the recursive caller, then park the task in a
+            // yielding loop) instead of `panic!` — the kernel Rust build is
+            // `-Cpanic=abort` with no `#[panic_handler]`, so a no_std
+            // `panic!` is an unreachable `#UD` trap (a box-killer).  In
+            // userspace the same call panics with this message.  See
+            // `crate::sync_reentrancy_fatal`.
+            crate::sync_reentrancy_fatal(
                 "Mutex re-entrancy: the current thread already holds this lock. \
                  This spinlock is non-reentrant and the recursive lock() would \
                  otherwise spin forever (in the kernel: a hung CPU). \
@@ -607,10 +615,16 @@ impl<T> Mutex<T> {
                 // We now hold the lock.
                 break;
             }
-            // Yield / pause to reduce cache-line contention.
-            // On x86 this maps to `PAUSE`; on other architectures the
-            // compiler may insert an appropriate hint.
-            core::hint::spin_loop();
+            // Cooperative preemption point.  On the kernel (no_std) build
+            // this is a C-shim call to `cond_resched()` — a no-op in
+            // interrupt context, a real preemption point in process
+            // context — so a contended or self-deadlocked lock cannot
+            // starve the iTCO watchdog into a hard box reset.  In
+            // userspace it degrades to `core::hint::spin_loop()`, which
+            // is the right thing to do there (no kernel, no watchdog).
+            // See the `sync_yield_spin` doc for the failure class this
+            // fix addresses (2026-12-03 / 2026-12-04 iTCO deaths).
+            crate::sync_yield_spin();
         }
         // Record ownership for re-entrancy detection (Release so the
         // next re-acquirer's Acquire load observes it).
@@ -795,7 +809,13 @@ fn current_owner_id() -> usize {
     }
     #[cfg(feature = "no_std")]
     {
-        OWNER_NONE
+        // The kernel's current-task id (see `crate::sync_current_task_id` ->
+        // the C shim `oxidefs_current_task_id`).  Restores re-entrancy
+        // detection in the in-kernel build: a recursive `lock()` by the same
+        // task now trips `check_reentrancy()` and takes the diagnostic fatal
+        // path, instead of the old `OWNER_NONE` that silently disabled
+        // detection and let the recursive spin run forever (a hung CPU).
+        crate::sync_current_task_id()
     }
 }
 
@@ -929,7 +949,11 @@ impl Waiter {
     /// [`Waiter::wait_timeout`] instead.
     pub fn wait(&self) {
         while !self.ready.load(Ordering::Acquire) {
-            core::hint::spin_loop();
+            // Preemption point — see [`crate::sync_yield_spin`] and the
+            // `Mutex::lock` note for why a bare `spin_loop()` here was a
+            // box-killer in-kernel (unbounded + non-yielding + no fatal
+            // escape in this variant).
+            crate::sync_yield_spin();
         }
     }
 
@@ -956,7 +980,7 @@ impl Waiter {
             if clock.monotonic_ns().wrapping_sub(start) >= timeout_ns {
                 return false;
             }
-            core::hint::spin_loop();
+            crate::sync_yield_spin();
         }
     }
 

@@ -288,6 +288,20 @@ impl OxidefsContext {
         }
     }
 
+    /// Mark the module aborted **without logging** (allocation-free).
+    ///
+    /// This is the last-resort path used from the Rust allocation-error
+    /// handler, where any `log::`/`format!` call would itself attempt an
+    /// allocation — which, mid-OOM, re-enters the allocation-error handler
+    /// (infinite recursion → stack overflow → kernel oops). The flag flip is
+    /// a lock-free atomic store, so it is safe in that context. The reason
+    /// ("why we halted") is deliberately *not* recorded here — it is second-
+    /// grade information; the primary signal is the flag itself, which makes
+    /// every subsequent ioctl refuse with `EIO` (see [`crate::dispatch::dispatch`]).
+    pub fn halt(&self) {
+        self.aborted.store(true, Ordering::SeqCst);
+    }
+
     /// Whether the module has been aborted (freeze-and-stop).
     #[must_use]
     pub fn is_aborted(&self) -> bool {

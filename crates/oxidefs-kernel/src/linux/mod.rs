@@ -118,28 +118,9 @@ mod ffi {
         pub fn printk(level: u32, fmt: *const u8) -> u32;
         /// `PAGE_SIZE` — the kernel's page size in bytes.
         pub static PAGE_SIZE: usize;
-        /// `get_random_bytes(buf, len)` — kernel crypto RNG
-        /// (SPL `random_get_pseudo_bytes` on Linux).
-        pub fn get_random_bytes(buf: *mut u8, len: usize) -> core::ffi::c_int;
-        /// `virt_to_phys(vaddr)` — kernel virtual → physical.
-        pub fn virt_to_phys(vaddr: usize) -> usize;
-        /// Tunables (C-shim `module_param_named` pair; the same ABI the
-        /// FreeBSD backend uses — see `super::super::freebsd::ffi`).
-        ///
-        /// Declared as the C-shim ABI surface; the Rust `LinuxTunablesProvider`
-        /// is the trait-shape reference and the M2 provider uses this FFI for
-        /// the in-kernel hot path — not every entry is called by this crate.
-        #[allow(dead_code)]
-        pub fn oxidefs_tunable_get_u64(id: u16) -> u64;
-        #[allow(dead_code)]
-        pub fn oxidefs_tunable_set_u64(id: u16, val: u64) -> core::ffi::c_int;
-        /// Block I/O (vdev file shim; the same ABI the FreeBSD backend
-        /// uses — see `super::super::freebsd::ffi`).
-        ///
-        /// `oxidefs_vdev_read` / `_write` / `_fsync` are called by
-        /// [`LinuxBlockIo`]; `open` / `size` / `close` are the C-shim ABI
-        /// surface used by the engine (probe / create / destroy) — not
-        /// every entry is called by this crate.
+        /// Block I/O (vdev file shim; the same ABI the FreeBSD backend uses —
+        /// see `super::super::freebsd::ffi`).  The C-shim
+        /// (`kernel/oxidefs-kmodule/backend.c`) exports these directly.
         #[allow(dead_code)]
         pub fn oxidefs_vdev_open(path: *const core::ffi::c_char, create: u32) -> *mut core::ffi::c_void;
         pub fn oxidefs_vdev_read(file: *mut core::ffi::c_void, buf: *mut u8, len: usize, pos: *mut i64) -> isize;
@@ -536,17 +517,13 @@ impl crate::backend::KernelServices for LinuxServices {
     }
 
     fn virt_to_phys(&self, addr: usize) -> Result<usize, crate::backend::ServiceError> {
-        #[cfg(feature = "no_std")]
-        {
-            // SAFETY: `virt_to_phys` is a Linux kernel function that maps
-            // a kernel virtual address to a physical address.
-            Ok(unsafe { ffi::virt_to_phys(addr) })
-        }
-        #[cfg(not(feature = "no_std"))]
-        {
-            let _ = addr;
-            Err(crate::backend::ServiceError::NotSupported)
-        }
+        let _ = addr;
+        // The kernel C-shim does not export `virt_to_phys` (a kernel macro,
+        // not a linkable symbol), so the facade returns NotSupported for
+        // now.  A direct-DMA backend should add a C-shim export
+        // (`oxidefs_virt_to_phys(u64) -> u64` in `backend.c`) and call
+        // it from here.
+        Err(crate::backend::ServiceError::NotSupported)
     }
 }
 

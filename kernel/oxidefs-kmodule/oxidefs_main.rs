@@ -101,6 +101,9 @@ extern "C" {
     fn oxidefs_kmalloc(size: usize, align: usize) -> *mut core::ffi::c_void;
     fn oxidefs_kfree(ptr: *mut core::ffi::c_void);
     fn oxidefs_alloc_failed(size: usize, align: usize);
+    /// One cooperative yield slice (cond_resched + msleep) for the OOM wait
+    /// loop — see `oxidefs_yield_wait` in backend.c. Must not be inlined away.
+    fn oxidefs_yield_wait();
 }
 
 /// The module's global allocator: the `alloc` chain over the C shim.
@@ -122,22 +125,64 @@ unsafe impl GlobalAlloc for KmallocGlobal {
 #[global_allocator]
 static OXIDEFS_GLOBAL_ALLOC: KmallocGlobal = KmallocGlobal;
 
+// The alloc-error handler. We define the exact `___rustc` linker symbol that
+// `core`/`alloc` reference. The `Cs<crate-hash>` disambiguator is the *kernel
+// core's* crate-hash (extracted from the built `liballoc.rlib` for the current
+// tree — `Cs3Q6h2eaBZD6` on 6.18.67/1.100.1). It changes when the kernel's
+// `core` is rebuilt; if a future build fails with "undefined ___rustc…",
+// re-extract the hash from `liballoc.rlib` (`nm -u liballoc.rlib |
+// grep alloc_error_handler`) and update it here. (The `#[alloc_error_handler]`
+// attribute would be cleaner but requires the unstable feature gate that
+// kbuild's module rustc does not enable here, so we pin the symbol by hand.)
 #[no_mangle]
-fn _RNvCs19qJvbSQqYX_7___rustc26___rust_alloc_error_handler(_size: usize, _align: usize) -> ! {
-    // OOM (a null allocation): unrecoverable in kernel context. Log + dump the
-    // stack BEFORE hanging so an OOM-driven box-killer is distinguishable from
-    // any other silent hang (and shows the requesting caller). The C hook
-    // cannot use the textually-scoped `oxlog!` macro, so it is a C function.
-    unsafe { oxidefs_alloc_failed(_size, _align) };
+fn _RNvCs3Q6h2eaBZD6_7___rustc26___rust_alloc_error_handler(_size: usize, _align: usize) -> ! {
+    // OOM (a null allocation): unrecoverable in kernel context. This handler
+    // is `!`-typed *by the Rust allocator ABI* — it cannot return an
+    // `Err`/errno, so the correct "trap before the FFI" fix is upstream:
+    // make the in-kernel allocations fallible so an OOM surfaces as
+    // `Err(NoSpaceLeft/ENOMEM)` at the ioctl boundary instead of reaching
+    // here. Until that refactor lands, this body is the least-harmful last
+    // resort, and it honors the "cannot continue → halt + refuse" contract:
+    //
+    //  1. Set the sticky `aborted` flag (a lock-free atomic store — NO
+    //     allocation, so it is safe to call from here). From that moment every
+    //     `dispatch()` refuses with `EIO` before touching a pool, so the
+    //     rest of the module is told "oxidefs is dead" and stops mutating.
+    //  2. Log + dump the stack via the allocation-free C hook (distinguishes
+    //     an OOM-driven wedge from any other silent hang and names the caller
+    //     — second-grade info, but the `pr_emerg` + `dump_stack` survive to
+    //     dmesg for post-mortem).
+    //  3. Wait — *yielding*. This handler is `!`-typed (cannot return) and
+    //     runs the task until the box is reset / the task is killed. The body
+    //     here MUST yield the CPU: the 2026-12-03 death was a **non-yielding**
+    //     busy-spin (`core::hint::spin_loop()` → verified by disassembly as a
+    //     bare `pause;jmp` loop with **no** `schedule`/`cond_resched`/sleep)
+    //     that pegged a core, starved the scheduler, and let the armed 30 s
+    //     iTCO heartbeat expire into a hard reset. A *sleeping* yield
+    //     (`cond_resched` preemption point + interruptible `msleep` in
+    //     `oxidefs_yield_wait`) lets the other vCPUs run, the watchdog stay
+    //     fed, and the box survive (readable, halt-flagged) instead of resetting.
+    //     (The prior comment's claim that `spin_loop()` "yields" was wrong —
+    //     `pause` is only a hint to the hardware, not a scheduling point.)
+    unsafe {
+        if !CTX_SLOT.is_null() {
+            let ctx = &*(CTX_SLOT as *const oxidefs_kmod_adapter::OxidefsContext);
+            ctx.halt();
+        }
+        oxidefs_alloc_failed(_size, _align);
+    }
     loop {
-        unsafe { core::hint::unreachable_unchecked() };
+        // Cooperative yield (C side: cond_resched + msleep_interruptible).
+        // `opaque` keeps this a real call the compiler cannot elide.
+        unsafe { oxidefs_yield_wait() };
     }
 }
 
 #[no_mangle]
-fn _RNvCs19qJvbSQqYX_7___rustc35___rust_no_alloc_shim_is_unstable_v2() {
-    // NO-OP on purpose — see the comment above: this must return so the
-    // stable `alloc` free functions can proceed to `__rust_alloc`.
+fn _RNvCs3Q6h2eaBZD6_7___rustc35___rust_no_alloc_shim_is_unstable_v2() {
+    // NO-OP on purpose (crate-hash `Cs3Q6h2eaBZD6` = the current kernel core,
+    // see the `alloc_error_handler` above): this must return so the stable
+    // `alloc` free functions can proceed to `__rust_alloc`.
 }
 
 use kernel::device::Device;
@@ -513,7 +558,14 @@ impl compat::misc::DeviceOps for OxidefsOps {
     /// Build the per-open state from the misc device's reference (the
     /// access-check / open factory the kernel `open` vtable hook runs).
     fn create(device: &Device) -> Result<Self, Error> {
+        // DIAG: first statement of `open()` — before `ARef::from` (the module
+        // refcount inc/dec) so the capture pins whether `open()` was entered
+        // at all. If this line is present but the one below is not, the death
+        // is inside `ARef::from`; if this line is absent, the death is before
+        // `open()` (insmod tail / userspace prologue / first `open()` syscall).
+        oxlog!(info, "DIAG: open() entered (before ARef)\n");
         let dev = ARef::from(device);
+        oxlog!(info, "DIAG: open() — ARef acquired\n");
         // DIAG (INFO so it survives the log level): count per-open creations
         // so a live probe shows how many of the K1 59 opens completed before
         // a hang (vs. dying after the last ioctl / during rmmod).
@@ -626,6 +678,7 @@ impl kernel::InPlaceModule for OxidefsModule {
             "M2 engine module loading (10 implemented / 34 ENOTSUP / 14 ENOTTY)\n"
         );
 
+        oxlog!(info, "DIAG: insmod — engine state allocated; calling misc_register\n");
         // Register the device through `compat` (the version-sensitive
         // misc-device options / `register` call is isolated there).
         try_pin_init! {

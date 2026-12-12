@@ -3,7 +3,7 @@
 //! | Mode      | Mechanism                                              |
 //! |-----------|-------------------------------------------------------|
 //! | userspace | `get` = spec default (the live value lives in the C-shim); `set` enforces `Perm::Ro` → `Err(Error::ReadOnly)` |
-//! | in-kernel | same trait contract; the C-shim's `oxidefs_tunable_get_u64` / `…_set_u64` pair is the FFI surface, backed by `module_param_named` entries (see `super::ffi`) |
+//! | in-kernel | same trait contract; the C-shim's `module_param` variables are the live storage (the M2 provider's in-kernel hot path is expected to add an `oxidefs_tunable_get_u64` / `…_set_u64` pair to `kernel/oxidefs-kmodule/params.c`) |
 //!
 //! C reference (ZFS Linux port): tunables are exposed as
 //! `module_param_named` in `module/zfs/*` and `module/spl/*`:
@@ -15,9 +15,9 @@
 //! ```
 //!
 //! The OxideFS MVP pair (`log_level` / `enforce_secpolicy`) is declared
-//! on the C-shim as `module_param_named(…)` (Linux) or sysctls
-//! (FreeBSD) — the C-shim source is shared and the Rust side only sees
-//! the `TunableProvider` trait.
+//! on the kmodule's C-shim as `module_param_named(…)` (see
+//! `kernel/oxidefs-kmodule/params.c`); this Rust provider is the
+//! trait-shape reference and the userspace test fixture.
 
 use oxidefs_core::tunables::{
     mvp_spec_panic, TunableId, TunableProvider, TunableSpec, TunableValue,

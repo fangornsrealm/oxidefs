@@ -140,7 +140,11 @@ NO_SSE_RUSTFLAGS := -C target-feature=-sse,-sse2
 # depending on search-path discovery; the two `-L`s resolve *metadata*
 # dependencies of loaded rlibs (serde -> serde_core -> serde_derive proc-macro,
 # the crypto chain's recorded deps), which `--extern` does not cover.
-OX_ENGINE_RUSTFLAGS := \
+# `=` (recursive) so the `$(shell cat ...serde_derive_dir)` below is expanded at
+# *use* time — i.e. at recipe build time, AFTER `rust/build-libs.sh` has written
+# that file (a `:=` immediate expansion would evaluate it at parse time, before
+# the closure build, and see an empty result).
+OX_ENGINE_RUSTFLAGS = \
     --extern alloc=$(OXLDIR)/liballoc.rlib \
     --extern oxidefs_core=$(OXLDIR)/liboxidefs_core.rlib \
     --extern serde=$(OXLDIR)/libserde.rlib \
@@ -176,6 +180,7 @@ OX_ENGINE_RUSTFLAGS := \
     --extern oxidefs_zfs=$(OXLDIR)/liboxidefs_zfs.rlib \
     --extern oxidefs_kmod_adapter=$(OXLDIR)/liboxidefs_kmod_adapter.rlib \
     -L $(OXLDIR) -L $(OXLDIR)/host/target/release/deps \
+    $(if $(wildcard $(OXLDIR)/.serde_derive_dir),$(shell cat $(OXLDIR)/.serde_derive_dir),) \
     $(NO_SSE_RUSTFLAGS)
 
 # The closure directory's tree name (the `notdir` of the build tree),
@@ -202,7 +207,10 @@ oxlibs:
 	sh "$(PWD)/rust/build-libs.sh" "$(KDIR)" "$(OXLDIR)"
 
 all: oxlibs
-	$(MAKE) -C "$(KDIR)" M="$(PWD)" RUSTC="$(RUSTC)" \
+	# RUSTC_BOOTSTRAP=1 lets the module crate use `#![feature(alloc_error_handler)]`
+	# (the OOM handler) on the stable toolchain — the same trick `build-libs.sh`
+	# uses for the closure; without it kbuild's rustc rejects the feature gate.
+	RUSTC_BOOTSTRAP=1 $(MAKE) -C "$(KDIR)" M="$(PWD)" RUSTC="$(RUSTC)" \
 	    RUSTFLAGS_MODULE='$(RUSTFLAGS) $(OX_ENGINE_RUSTFLAGS)' EXTRA_CFLAGS='$(OX_CFLAGS)' \
 	    OXLTREE='$(OXLTREE)' \
 	    modules

@@ -675,8 +675,47 @@ impl Nvlist {
     /// `nvpair` linked list (`priv->nvp_list`) in insertion order (`nvlist_
     /// add_nvpair` appends at `nvp_last`), and `nvlist_pack` walks that
     /// order, so a byte-for-byte compatible encode must preserve it.
+    /// The exact packed length in bytes (see [`pack`](Self::pack)). Used to
+    /// pre-size the output `Vec` so `pack` does a **single** allocation with
+    /// **no growth**.
+    ///
+    /// # Why this matters (2026-12-12 box-panic)
+    ///
+    /// In the in-kernel module, every `Vec` growth is a `RawVec::finish_grow`
+    /// → the module's `#[global_allocator]` → `kvmalloc`. `pack` started at
+    /// 64 bytes and *grew* (a re-allocation) once the packed size passed 64 —
+    /// and that growth (`RawVec::finish_grow` → `oxidefs_kmalloc`) is the
+    /// **innermost frame in all three box panics** (06:59 / 07:22 / 07:34),
+    /// each colliding with a user page-fault / perf-tick and ending in
+    /// `Fatal exception in interrupt` with a user-space `RIP:0033`. A growth
+    /// is a *re-entrant* allocation (alloc new + copy + free old) and is the
+    /// least context-safe allocation in the hot `ioctl` path. Pre-sizing to
+    /// the exact final length means `pack` allocates **once** and never grows,
+    /// removing the re-entrant reallocation from the path entirely.
+    fn packed_len(&self) -> usize {
+        // 16-byte header (4 nvs_header + 4 version + 4 nvflag + 4 priv… the
+        // `pack` prologue writes 4+4+4 = 12, plus the value-region base is
+        // accounted per-pair; mirror `pack`'s prologue: 4+4+4 = 12 bytes
+        // before the first pair, then 4 for the terminator after).
+        // Prologue: NV_ENCODE_NATIVE(1) + host_endian(1) + 0(1) + 0(1)
+        //          + NV_VERSION(4) + NV_UNIQUE_NAME(4) = 12 bytes.
+        let mut total = 12usize;
+        for pair in &self.pairs {
+            total += packed_len_pair(pair);
+        }
+        total += 4; // terminator (0i32)
+        total
+    }
+
+    /// The exact packed length in bytes (see [`pack`](Self::pack)).
+    pub fn packed_len_bytes(&self) -> usize {
+        self.packed_len()
+    }
+
     pub fn pack(&self) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(64);
+        // Pre-size to the exact final length → one allocation, no growth
+        // (see `packed_len` for the 2026-12-12 panic rationale).
+        let mut buf = Vec::with_capacity(self.packed_len());
         // 4-byte nvs_header
         buf.push(NV_ENCODE_NATIVE);
         buf.push(host_endian());
@@ -902,6 +941,50 @@ fn pack_pair(pair: &Nvpair, buf: &mut Vec<u8>) {
             }
         }
     }
+}
+
+/// The exact packed byte length of one pair, mirroring [`pack_pair`] (the
+/// base `nvp_size` **plus** the embedded content for `Nvlist`/`NvlistArray`
+/// values, which `pack_pair` writes *after* the base region and which is not
+/// part of `nvp_size`). See `pack`/`packed_len` for why this exists.
+fn packed_len_pair(pair: &Nvpair) -> usize {
+    let name_sz = pair.name.as_bytes().len() + 1; // including NUL
+    let base_value_sz = match &pair.value {
+        NvpairValue::Nvlist(_) => 24usize,
+        NvpairValue::NvlistArray(arr) => arr.len() * 8 + arr.len() * 24,
+        NvpairValue::StringArray(arr) => {
+            arr.len() * 8 + arr.iter().map(|s| s.len() + 1).sum::<usize>()
+        }
+        _ => {
+            let (_dtype, _nelem, value_bytes) = pair.value.encode();
+            value_bytes.len()
+        }
+    };
+    let nvp_size = nv_align(16 + name_sz) + nv_align(base_value_sz);
+    // Embedded content written *after* the base region (see `pack_pair`):
+    let embedded = match &pair.value {
+        NvpairValue::Nvlist(nvl) => 24 + embedded_nvlist_len(nvl),
+        NvpairValue::NvlistArray(arr) => {
+            // pointer array (8/elem) + a 24-byte header + embedded pairs +
+            // terminator for each element. `packed_len(nvl)` already includes
+            // the 12-byte prologue + 4-byte terminator of the *outer* nvlist;
+            // here each element is a full embedded nvlist, so sum them.
+            arr.len() * 8 + arr.iter().map(|nvl| 24 + embedded_nvlist_len(nvl)).sum::<usize>()
+        }
+        _ => 0,
+    };
+    nvp_size + embedded
+}
+
+/// The exact packed byte length of an nvlist *without* its outer 12-byte
+/// prologue and 4-byte terminator (used for embedded nvlists, whose content
+/// is exactly the pairs + a terminator).
+fn embedded_nvlist_len(nvl: &Nvlist) -> usize {
+    let mut total = 0usize;
+    for pair in &nvl.pairs {
+        total += packed_len_pair(pair);
+    }
+    total + 4 // embedded terminator (0i32)
 }
 
 /// Writes the 24-byte packed `nvlist_t` value region

@@ -54,6 +54,9 @@
 #include <linux/errno.h>
 #include <linux/slab.h>
 #include <linux/printk.h>
+#include <linux/sched.h>	/* cond_resched / schedule_timeout: OOM-handler yield */
+#include <linux/interrupt.h>	/* irqs_disabled: context-aware GFP in oxidefs_kmalloc */
+#include <linux/delay.h>	/* msecs_to_jiffies for the yield sleep */
 #include <linux/fs.h>
 #include <linux/file.h>
 #include <linux/fcntl.h>
@@ -250,14 +253,46 @@ void *oxidefs_kmalloc(size_t size, size_t align)
 		align = sizeof(struct ox_kmalloc_hdr);
 
 	total = size + align + sizeof(struct ox_kmalloc_hdr);
-	raw = kmalloc(total, GFP_KERNEL);
+	/* The engine allocates real pool/ARC/data buffers whose sizes (16/64 MiB,
+	 * and the ARC's total footprint) exceed the `kmalloc` order-based ceiling
+	 * (x86_64 `MAX_ORDER`, ~8 MiB). A plain `kmalloc` of an over-order size
+	 * returns NULL (no slab cache), which was the "immediately OOM" the box
+	 * hit mid real-op (2026-12-03, the armed lifecycle leg) — NOT the box
+	 * being out of RAM (20 GiB free) and NOT the disk. Route the whole
+	 * allocation through `kvmalloc`: it uses the slab path for small sizes and
+	 * transparently falls back to `vmalloc` (its own order cap, far above the
+	 * engine's needs) for large ones. See `oxkfree` for the free side.
+	 *
+	 * GFP FLAG — THE 2026-12-12 PANIC FIX (do not "simplify" back to a bare
+	 * `GFP_KERNEL`). `oxidefs_kmalloc` is the module's `#[global_allocator]`,
+	 * so it is reached from *every* Rust allocation in the module — including
+	 * `Nvlist::pack`/`Vec` growth that runs while a `copy_to_user` of the
+	 * reply is demand-paging a user buffer. That user page fault is handled
+	 * by the kernel's `do_anonymous_page`/`alloc_frozen_pages` (the 07:22
+	 * panic: `RIP:0033` + `oxidefs_kmalloc` under `do_anonymous_page` +
+	 * `Fatal exception in interrupt`). A *sleepable* `GFP_KERNEL` allocation
+	 * re-entered from that fault/atomic context is **illegal** — it schedules
+	 * / faults while a fault is already in progress → the panic.
+	 *
+	 * So the flag is context-aware: `GFP_KERNEL` in normal process (ioctl)
+	 * context (sleepable — fine), but `GFP_ATOMIC` when we are already in an
+	 * atomic/fault context (`irqs_disabled()` is true there — hard/soft
+	 * interrupt, page-fault, spinlock-held). `GFP_ATOMIC` never sleeps, so it
+	 * is legal in *any* context; if the slab path cannot satisfy it (or the
+	 * size needs the `vmalloc` fallback, which is unreachable under
+	 * `GFP_ATOMIC`), `kvmalloc` returns NULL and our `alloc_error_handler`
+	 * (which now yields instead of panicking) takes over — a clean, readable
+	 * "oxidefs is dead" instead of a box-panic. */
+	{
+		unsigned int gfp = irqs_disabled() ? GFP_ATOMIC : GFP_KERNEL;
+		raw = kvmalloc(total, gfp);
+	}
 	if (!raw) {
-		/* DIAG: a NULL here turns into the Rust alloc-error handler's
-		 * infinite loop (a hang). Log + dump the stack so we can see the
-		 * caller if this is what kills the box. */
-		pr_emerg("oxidefs DIAG: oxkmalloc FAILED size=%zu align=%zu total=%zu\n",
-			  size, align, total);
-		dump_stack();
+		/* No printk here either: this can run in the fault/atomic
+		 * context (see the flag note above) and `pr_emerg`/`dump_stack`
+		 * are themselves illegal there. Surface it through the sticky
+		 * abort flag + the Rust alloc-error handler (which is the
+		 * sanctioned OOM path and *does* yield). */
 		return NULL;
 	}
 
@@ -265,9 +300,16 @@ void *oxidefs_kmalloc(size_t size, size_t align)
 	aligned = (void *)(((a + sizeof(struct ox_kmalloc_hdr)) + align - 1) & ~(align - 1));
 	hdr = (struct ox_kmalloc_hdr *)aligned - 1;
 	hdr->raw = raw;
-	/* DIAG: allocation tracing (low volume at module init). */
-	pr_info("oxidefs DIAG: oxkmalloc size=%zu align=%zu -> %px\n",
-		  size, align, aligned);
+	/* NOTE: no printk here. `oxidefs_kmalloc` is the module's
+	 * `#[global_allocator]` — it is reached from *every* Rust allocation,
+	 * including allocations that run inside a page-fault handler (a
+	 * `copy_from_user`/`copy_to_user` on a demand-paged buffer faults, and
+	 * the fault handler's own PTE/anon-page allocation re-enters this).
+	 * `pr_info` in that fault/interrupt context is itself a known
+	 * panic source (it can schedule/touch a console buffer while a fault
+	 * is in progress → "Fatal exception in interrupt"). Keep this path
+	 * allocation- and print-free. (2026-12-12: the 07:14 panic
+	 * `RIP:0033` + `oxidefs_kmalloc_cold` + `do_anonymous_page` was this.) */
 	return aligned;
 }
 
@@ -300,14 +342,19 @@ void oxidefs_kfree(void *ptr)
 
 	p = (unsigned long)ptr;
 	if (p < PAGE_SIZE || (p & 0x7)) {
-		pr_err("oxidefs: refusing to free invalid pointer %px (upstream pointer corruption)\n", ptr);
+		/* No printk here either: this runs on the hot free path, which is
+		 * reached from every Rust drop — including drops that happen inside a
+		 * page-fault handler (a `copy_from_user` fault re-enters the
+		 * allocator's free side). Keep it print-free. (2026-12-12 panic.) */
 		return;
 	}
 
-	/* DIAG: free tracing. */
-	pr_info("oxidefs DIAG: oxkfree ptr=%px\n", ptr);
 	hdr = (struct ox_kmalloc_hdr *)ptr - 1;
-	kfree(hdr->raw);
+	/* `oxkmalloc` may have taken the `vmalloc` fallback (large `kvmalloc`);
+	 * `kvfree` dispatches to `kfree` for slab pointers and `vfree` for
+	 * `vmalloc` ones, so it is safe either way. A plain `kfree` on a
+	 * `vmalloc` pointer would BUG. */
+	kvfree(hdr->raw);
 }
 
 /**
@@ -328,6 +375,139 @@ void oxidefs_alloc_failed(size_t size, size_t align)
 	pr_emerg("oxidefs DIAG: RUST ALLOC FAILED size=%zu align=%zu (OOM handler about to hang)\n",
 		  size, align);
 	dump_stack();
+}
+
+/**
+ * oxidefs_yield_wait - one cooperative yield slice for the Rust alloc-error
+ * handler's wait loop.
+ *
+ * The Rust `__rust_alloc_error_handler` is `!`-typed (cannot return) and
+ * parks the task here until the box is reset / the task is killed. It runs in
+ * **process (ioctl) context** — `kmalloc(GFP_KERNEL)` already assumes it may
+ * sleep — so a *sleeping* yield is safe and, crucially, is what keeps the box
+ * alive: the 2026-12-03 reset was a **non-yielding `spin_loop`** (`pause;jmp`,
+ * verified by disassembly) pegging a core and starving the scheduler, which is
+ * exactly what starves the armed 30 s iTCO heartbeat into the hard reset.
+ * `cond_resched` is a preemption point; `msleep_interruptible` actually yields
+ * the CPU (interruptible, so a signal — e.g. teardown — can still reach this
+ * task). Called once per iteration of the handler loop; it must not return
+ * control back to a "recovered" path — the caller keeps looping.
+ */
+void oxidefs_yield_wait(void)
+{
+	cond_resched();
+	msleep_interruptible(20);
+}
+
+/**
+ * oxidefs_yield_spin - one cooperative preemption point for the
+ * no_std `Mutex::lock` / `Waiter::wait` spin loops.
+ *
+ * Replaces the raw `core::hint::spin_loop()` (x86 `PAUSE`), which in a KVM VM
+ * causes the hypervisor to treat the vCPU as "idle" and deschedule it,
+ * starving the iTCO tick handler → 30 s heartbeat expiry → hard reset.
+ * That is the mechanism behind the 2026-12-03 and 2026-12-04 silent box
+ * deaths (no oops, no panic, clean last journal line, then reset).
+ *
+ * `cond_resched()` is a no-op in interrupt context and a real preemption
+ * point in process context.  It does NOT emit PAUSE, so the hypervisor does
+ * not see it as "waiting."  If the contended lock is held by another task,
+ * `cond_resched()` lets that task run and release the lock.  If it is a
+ * self-deadlock (same task, re-entrancy — undetected in no_std), the spin
+ * continues but without the PAUSE→deschedule→TCO path, so the box stays up
+ * and the hang is *diagnosable* (other cores free, journal writable) rather
+ * than fatal.
+ *
+ * Called from `oxidefs_kernel::sync_yield_spin()` (lib.rs) which is
+ * `core::hint::spin_loop()` in userspace and this function in-kernel.
+ */
+void oxidefs_yield_spin(void)
+{
+	cond_resched();
+}
+
+/**
+ * oxidefs_current_task_id - stable per-task id for lock re-entrancy detection.
+ *
+ * `oxidefs_kernel` (no_std) needs a per-task id to detect recursive
+ * `Mutex::lock()`: the engine's `Mutex` is non-reentrant, and a recursive
+ * acquisition spins forever (a hung CPU).  The `no_std` build has no portable
+ * "current task" in `core`, so the id is sourced here from the kernel:
+ *
+ *   - `current->pid` is the *thread* id — stable for the life of the task,
+ *     `> 0` for every real task, and distinct across concurrently-running
+ *     tasks — exactly the owner-id contract the engine's `Mutex::owner`
+ *     field expects (the `no_std` build was shipping `0` here, which
+ *     *disabled* detection entirely).
+ *   - `current->pid == 0` is reserved for kernel *threads* (kthreadd and its
+ *     children).  A kthread never calls into the oxidefs engine (every engine
+ *     entry point is an ioctl in process context), so the engine never sees
+ *     0 — but map it to `UINT_MAX` anyway so a (hypothetical) kthread caller
+ *     still gets re-entrancy detection instead of it silently disabling.
+ *   - The id is only ever compared for *equality within one task's own*
+ *     lock/unlock, never shared across tasks, so per-boot pid wrap-around or
+ *     a pid collision between two tasks is harmless: the owner field is
+ *     re-stamped on every acquire.
+ *
+ * Called from `oxidefs_kernel::sync_current_task_id()` (lib.rs), which is a
+ * constant (0) in userspace — detection there is handled by `thread_local`
+ * owner ids in the engine, not this shim.
+ */
+unsigned long oxidefs_current_task_id(void)
+{
+	/* `current` needs <linux/sched.h>; the pid field needs task_struct,
+	 * already reachable through the includes above. */
+	unsigned long id = (unsigned long)current->pid;
+
+	return id ? id : (unsigned long)-1;
+}
+
+/**
+ * oxidefs_reentrancy_fatal - terminal, *diagnosable* handler for a recursive
+ * `Mutex::lock()` in the no_std build.
+ *
+ * A recursive acquisition of the engine's non-reentrant spin lock is a
+ * programming bug that would otherwise spin forever — the 2026-12-03 /
+ * 2026-12-04 silent box-kill failure class (a pegged core starving the 30 s
+ * iTCO heartbeat into a hard reset with no oops, no panic, no trace).
+ *
+ * This handler MUST be reachable from `oxidefs_kernel`, which is `no_std`
+ * and compiled *without* `std::panic` — the kernel Rust build is
+ * `-Cpanic=abort` and the module binary defines **no** `#[panic_handler]`,
+ * so a no_std `panic!` lowers to an unreachable trap (`#UD` in-kernel): a
+ * box-killer in its own right, and the very thing we are trying to avoid.
+ * The proven in-repo pattern for "fatal in-kernel condition" is the
+ * allocator-error handler (`_RNvCs19qJvbSQqYX_7___rustc26___rust_alloc_error_handler`
+ * in `oxidefs_main.rs`): log via an allocation-free C hook, then park the
+ * task in a *yielding* loop.  This handler mirrors that exactly:
+ *
+ *  1. `pr_emerg` + `dump_stack()` — names the fatal condition and the full
+ *     call path (the recursive lock's caller chain) *before* parking, so it
+ *     survives to `dmesg`/`live_log` for post-mortem.  `dump_stack()` prints
+ *     the current task's backtrace, which is what pins *which* mutex path
+ *     re-entered itself.
+ *  2. A single `cond_resched()` preemption point *after* the log (the log
+ *     may itself have taken the console lock / a spin lock — let any pending
+ *     resched happen before we drop into the park loop), then park in a
+ *     *yielding* loop (`oxidefs_yield_wait`: `cond_resched()` +
+ *     `msleep_interruptible`) so the other vCPUs keep running and the armed
+ *     30 s iTCO heartbeat stays fed.  The box stays up, readable, with the
+ *     fatal condition + backtrace in the log, instead of resetting.
+ *
+ * `dump_stack()` and `pr_emerg` are both allocation-free and callable from
+ * the ioctl process context this handler runs in, so this is safe.  The
+ * handler is `-> !`-typed (the Rust caller is a `!`-returning fn); it never
+ * returns — it parks the task exactly like the OOM handler, so the module
+ * is told "this task is dead" and stops mutating while the box survives.
+ */
+void oxidefs_reentrancy_fatal(void)
+{
+	pr_emerg("oxidefs: FATAL — recursive Mutex::lock() (re-entrant acquisition) detected; parking task\n");
+	pr_emerg("oxidefs: the lock is non-reentrant and the recursive acquire would spin forever (hung CPU / iTCO reset). See the backtrace below for the offending path.\n");
+	dump_stack();
+	cond_resched();
+	for (;;)
+		oxidefs_yield_wait();
 }
 
 /* ─────────────────────────────────────────────────────────────────────

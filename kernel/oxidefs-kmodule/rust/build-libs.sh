@@ -118,7 +118,18 @@ REG=${REG%/}
 # stride-2 byte runs AND 0 SSE instructions in the adapter .o at both
 # -O0 and -O (`tests/kernel/rustc-softfloat-miscompile/scan.py`), no new undefined symbols,
 # `tests/kernel/gate_k1.sh` green (58/58 dispatches, POOL_TRYIMPORT OK).
-KFL="--target=$TARGET --sysroot=/dev/null -L $CACHE/rust/ -L $OUT --crate-type rlib -Zunstable-options -Cpanic=abort -Cembed-bitcode=n -Ccodegen-units=1 -Crelocation-model=static -Ccode-model=kernel -Cno-redzone=y -C target-feature=-sse,-sse2 -O"
+# `-Zindirect-branch-cs-prefix`: the kernel is built with CONFIG_X86_CET=y +
+# CONFIG_X86_KERNEL_IBT=y, so its *prebuilt* `core`/`compiler_builtins` rmetas
+# carry the CET indirect-branch prefix. `liballoc` (compiled here from rust-src)
+# must be built with the SAME flag or rustc rejects the ABI mismatch
+# ("mixing -Zindirect-branch-cs-prefix will cause an ABI mismatch in crate alloc").
+# Matches the kernel's own rustc invocation (its RUSTFLAGS carry this on CET kmods).
+# `-Ax86_softfloat_sse`: rustc >=1.99 (the kernel's 1.100.1) DENIES the
+# x86_softfloat_sse future-incompatibility. `sha2` (via `cpufeatures`) re-enables
+# SSE intrinsics under a `#[target_feature(enable="sse2,...")]` while our target
+# is `-sse,-sse2` (the kernel softfloat config). The kernel's own rustc build
+# tolerates this; we mirror it by *allowing* the lint (not denying).
+KFL="--target=$TARGET --sysroot=/dev/null -L $CACHE/rust/ -L $OUT --crate-type rlib -Zunstable-options -Zindirect-branch-cs-prefix -Ax86_softfloat_sse -Astable_features -Aunused_features -Cpanic=abort -Cembed-bitcode=n -Ccodegen-units=1 -Crelocation-model=static -Ccode-model=kernel -Cno-redzone=y -C target-feature=-sse,-sse2 -O"
 export RUSTC_BOOTSTRAP=1
 
 # The kernel pins CONFIG_RUSTC_VERSION; a mismatched rustc is E0514 at the
@@ -175,9 +186,28 @@ if [ -z "$SERDE_DERIVE" ]; then
   env RUSTC="$RUSTC" "$CARGO" build --release --offline \
     --manifest-path "$OUT/host/sdbuild/Cargo.toml" \
     --target-dir "$OUT/host/target"
-  SERDE_DERIVE=$(ls "$OUT"/host/target/release/deps/libserde_derive-*.so | head -1)
+  SERDE_DERIVE=$(ls "$OUT"/host/target/release/deps/libserde_derive-*.so 2>/dev/null | head -1)
+fi
+# Newer cargo + serde_derive's build script emit the proc-macro .so under
+# build/serde_derive/<hash>/out/ rather than deps/, so search both locations.
+if [ -z "$SERDE_DERIVE" ]; then
+  SERDE_DERIVE=$(find "$OUT"/host/target/release \
+      \( -path '*/deps/libserde_derive-*.so' -o -path '*/out/libserde_derive-*.so' \) \
+      2>/dev/null | head -1)
 fi
 echo "serde_derive = $SERDE_DERIVE"
+
+# Append the serde_derive proc-macro's directory to the shared `-L` search path
+# so *every* downstream crate step (oxidefs-core/kernel/safe/zstd/zfs/adapter)
+# can resolve the `serde`/`serde_core`/`serde_derive` metadata chain without
+# each step carrying it by hand. (serde_derive lives under build/.../out/, not
+# deps/, on this cargo; the -L makes it visible to rustc's metadata loader.)
+if [ -n "$SERDE_DERIVE" ]; then
+  KFL="$KFL -L $(dirname "$SERDE_DERIVE")"
+  # Persist the serde_derive proc-macro dir so the module-crate link (driven by
+  # the Makefile, which cannot compute it at parse time) can add the same -L.
+  printf -- '-L %s\n' "$(dirname "$SERDE_DERIVE")" > "$OUT/.serde_derive_dir"
+fi
 
 # ── liballoc (standard, from rust-src) ──────────────────────────────
 if [ ! -f "$OUT/liballoc.rlib" ]; then
@@ -503,6 +533,7 @@ if stale "$OUT/liboxidefs_core.rlib" "$ROOT/crates/oxidefs-core/src" \
     --extern serde="$OUT/libserde.rlib" \
     --extern libc="$OUT/liblibc.rlib" \
     -L "$OUT" -L "$OUT/host/target/release/deps" \
+    $( [ -n "$SERDE_DERIVE" ] && echo "-L $(dirname "$SERDE_DERIVE")" ) \
     --cfg 'feature="no_std"' \
     -o "$OUT/liboxidefs_core.rlib" "$CORE_SRC"
 fi
@@ -532,6 +563,7 @@ if stale "$OUT/liboxidefs_kernel.rlib" "$ROOT/crates/oxidefs-kernel/src" \
     --extern log="$OUT/liblog.rlib" \
     --extern oxidefs_core="$OUT/liboxidefs_core.rlib" \
     -L "$OUT" -L "$OUT/host/target/release/deps" \
+    $( [ -n "$SERDE_DERIVE" ] && echo "-L $(dirname "$SERDE_DERIVE")" ) \
     --cfg 'feature="no_std"' --cfg 'feature="linux"' \
     -o "$OUT/liboxidefs_kernel.rlib" "$ROOT/crates/oxidefs-kernel/src/lib.rs"
 fi

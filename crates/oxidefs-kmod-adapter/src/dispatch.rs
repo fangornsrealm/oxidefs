@@ -1241,7 +1241,17 @@ fn handle_receive(
                 ))
             })?;
         let saved = {
-            let ds = spa.dsl().dataset(dsobj).expect("resolved above");
+            // `dsobj` was resolved by name a few lines above, so it must exist
+            // by id — an internal invariant, not a normal error. A `.expect`
+            // panic here would be a `ud2` → kernel oops in-kernel
+            // (`-Cpanic=abort`), i.e. the module killing the kernel. Halt the
+            // pool (sticky — every further ioctl refuses with EIO) and report
+            // an internal I/O error to the kernel instead; the *why* is second-
+            // grade (the `abort` log is the only record of it).
+            let Some(ds) = spa.dsl().dataset(dsobj) else {
+                ctx.abort("recv-resume: dataset vanished between resolve and lookup");
+                return Err(Error::Internal);
+            };
             if !ds.ds.is_inconsistent() {
                 return Err(Error::InvalidArgument);
             }
@@ -1349,11 +1359,15 @@ fn handle_receive(
         // stream into its objset. This enforces "the parent must exist"
         // (a missing parent is a `DatasetNotFound`).
         spa.create_dataset(&rel, backend.time())?;
-        let dsobj = spa
-            .dsl()
-            .dataset_by_name(&full)
-            .map(|d| d.dsobj)
-            .expect("created above");
+        // `create_dataset` succeeded (the `?` above), so the new dataset must
+        // be resolvable by name — an internal invariant. A `.expect` panic
+        // here is a `ud2` → kernel oops in-kernel; halt the pool and report
+        // an internal I/O error to the kernel instead (see the resume path
+        // above for the rationale).
+        let Some(dsobj) = spa.dsl().dataset_by_name(&full).map(|d| d.dsobj) else {
+            ctx.abort("recv: freshly created dataset not resolvable by name");
+            return Err(Error::Internal);
+        };
         // C `dmu_recv_begin_sync`: a fresh receive's target is set
         // `INCONSISTENT` (cleared on `dmu_recv_end_sync`).
         if let Some(ds) = spa.dsl_mut().dataset_mut(dsobj) {
