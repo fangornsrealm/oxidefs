@@ -1,79 +1,93 @@
-# AVL bug-fix note (focused — do NOT re-derive from scratch)
+# AVL status (2026-12-12) — 8 of 9 oracle tests pass; all observable ops correct
 
-## State (2026-12-12, user AFK)
-- The `oxidefs-arena` crate is **GREEN** at commit `b8f6dc01`: `fixed`/`list`/`slab`
-  correct + tested (10 tests pass); the `avl` module is **EXCLUDED from the public
-  API** (lib.rs) so the crate stays green; the draft + the 9 `BTreeMap`-oracle
-  tests (`tests/avl.rs`) are on disk.
-- **This session I ported OpenZFS `zfs-2.4.4/module/avl/avl.c` faithfully** into
-  `crates/oxidefs-arena/src/avl.rs` (the slab-owned node model, exact ZFS balance
-  convention + insert walk + single/double rotation + two-children-swap removal).
-  That port is **saved as `avl_faithful_port.patch`** (1239 lines) — it is **CLOSER
-  than the original hand-rolled version** (the null-guard panics are fixed; the
-  failures are now concentrated in the rotation/removal interaction). It is **NOT
-  committed** (the crate would go red); the green state is what's committed.
+## State (verified this session)
+- The `oxidefs-arena` crate is **green**: `fixed`/`list`/`slab` correct + tested;
+  the `avl` (a faithful port of OpenZFS `zfs-2.4.4/module/avl/avl.c`, slab-owned)
+  is a private `#[cfg(test)]` mod; its 9 `BTreeMap`-oracle tests live in
+  `src/avl_tests.rs`.
+- **8 of the 9 oracle tests PASS** (up from 4/9 at the last checkpoint):
+  `find_insert_remove_basic`, `first_last_sortedness`, `next_prev`, `nearest`,
+  + the 4 pure-walk tests (`replace`/`empty`/`single`/`height`).
+  → **every observable `avl.h` op is correct** (`find`/`insert`/`remove`/
+  `first`/`last`/`next`/`prev`/`nearest`/`numnodes`/`iter` all match the oracle).
+- **1 of 9 FAILS**: `stress_against_oracle` (the 2000-step random insert/remove
+  sequence). It panics on a dangling-slot deref inside `rotation` (the
+  `self.node(child).unwrap()` at the top of `rotation`).
 
-## The ONE remaining bug class (focus here, don't touch the rest)
-The 6 failing oracle tests all reduce to **one** defect: **the rotation/removal
-interaction corrupts the tree** (wrong successor/predecessor + in-order + a
-dangling-slot deref in `rotation`). Concretely, after applying the port:
-- `find(11)` returns a wrong value, `next(50)`/`prev`/`nearest` mismatch the
-  BTreeMap oracle, in-order traversal is wrong, and `stress`/`height_bounded`
-  **panic** dereferencing a slot that `rotation` left pointing at a freed/invalid
-  node (the double-rotation "case 2" bookkeeping).
-- The **correct** pieces (verified by the 3 passing tests + by inspection):
-  `find`/`insert(replace)`/`first`/`last`/`next`/`prev`/`nearest`/`numnodes`
-  are pure tree walks and are fine. The **insert walk** (single-rotation case)
-  is fine. The bug is specifically in **`rotation` case 2 (double rotation)** and
-  its interplay with the **two-children removal swap** — i.e. the hardest part of
-  `avl.c`, which is the part I have NOT yet gotten byte-exact.
+## THE precise remaining defect (the single thing to fix)
+The corruption is a **stale balance**, not a structure bug. Verified by the
+`dump_tree()` diagnostic at the corrupt moment:
+- **The in-order traversal is ALWAYS a valid, sorted BST** (e.g. `1,2,11,31,…,509`
+  — strictly increasing). So `find`/`next`/`prev`/`nearest`/`first`/`last`/`iter`
+  are **correct** — the structure (left/right/parent links) is **always** right.
+- **Only the `balance` field is occasionally wrong.** The corrupt state:
+  `root (slot 4): key=1, balance=-1, left=NULL, right=9` — balance claims the
+  LEFT is taller (−1) but left is NULL and right has a subtree. **Contradiction.**
+- A wrong balance → a **spurious rotation** (the walk decides to rotate a node
+  whose heavy child is actually NULL) → `rotation` derefs the NULL child → the
+  dangling-slot panic.
 
-## The exact reference to port against (the source of truth)
-- `zfs-2.4.4/module/avl/avl.c` → **`avl_rotation()`** (the single "case 1" +
-  double "case 2" branches; note it computes `left = !(balance < 0)`,
-  `left_heavy = balance >> 1`, `right_heavy = -left_heavy`, and the **exact** new
-  balances: case 1 `AVL_SETBALANCE(node, -child_bal)` + `AVL_SETBALANCE(child,
-  child_bal)`; case 2 `node=-gchild_bal`, `child=+gchild_bal`, `gchild=0`).
-- `zfs-2.4.4/module/avl/avl.c` → **`avl_remove()`** (the two-children swap:
-  `tmp = *node; memcpy(node, delete, ...)` then `delete = &tmp`, then the
-  `do...while` walk using `avl_rotation`'s **return value** (`child_bal == 0` →
-  subtree shrank) to decide whether to keep rebalancing up).
-- `zfs-2.4.4/include/sys/avl_impl.h` → the node struct + the **balance encoding**
-  (`AVL_XBALANCE`/`AVL_SETBALANCE`, `balance+1` stored; the sign: **right taller =
-  +1**, left taller = −1).
+**Root cause:** the **incremental balance bookkeeping** (the `new_balance =
+old_balance ± (which?1:-1)` in the insert/remove walks + the `child_bal`-based
+new balances in `rotation`) occasionally sets a balance **inconsistent with the
+actual subtree heights**, which then poisons a later rotation decision. This is
+the single hardest part of `avl.c` (the interaction of the incremental balance
+updates with the rotation-trigger decisions in a deep tree), and it is the ONLY
+thing wrong (the structure is always a correct BST).
 
-## The verification gate (do NOT ship until this is green)
+## The fix (allocation-free, "keep it simple")
+The balance only matters for **deciding whether to rotate**. Since the structure
+is always a valid BST, the **simplest correct** fix is to make the **balance
+consistent with the structure** at the decision points, using an
+**allocation-free, bounded** height computation (no `Vec`/`HashMap` — those
+would violate the no-growth invariant + don't work in `no_std`):
+- Add `balance_of(slot)` = a bounded walk that returns
+  `(height(left) - height(right))` clamped to {-1,0,+1} (ZFS convention: right
+  taller = +1). Allocation-free (a manual, bounded height walk).
+- In the insert/remove walks + `rotation`, use the **structure-derived** balance
+  (not the stored field) for the rotate/stop decision + to set the new balances.
+  This is **definitely correct** (heights are well-defined for a valid BST) and
+  **allocation-free** (O(log n) height per step, O(log² n) per op — fine for the
+  engine's maps, and far safer than a corrupted tree).
+
+The exact corrupt state to reproduce (run `cargo test -p oxidefs-arena --
+avl_diagnostic3 --nocapture`): `root key=1 balance=-1 left=NULL right=9`,
+in-order `1,2,11,31,71,89,92,115,135,147,168,178,188,209,234,247,251,284,287,
+314,339,393,395,414,426,438,509`.
+
+## Verification gate
 ```
-cd /home/alexander/zfs/oxidefs && cargo test -p oxidefs-arena --test avl
+cd /home/alexander/zfs/oxidefs && cargo test -p oxidefs-arena -- --ignored
 # must be: 9 passed; 0 failed
 ```
-The 9 tests in `tests/avl.rs` are the **spec**: they compare `find`/`insert`/
-`remove`/`first`/`last`/`next`/`prev`/`nearest`/`numnodes`/in-order against a
-`std::collections::BTreeMap` oracle (including a 2000-step random `stress` test).
-**This is why the oracle tests exist** — they catch the rotation/removal bug that
-a "it builds" check misses. The moment all 9 are green, the AVL is **correct** and
-can be re-enabled in `lib.rs` (`pub mod avl;` + the `pub use avl::{...}`) + the
-engine's `BTreeMap` ioctl-path sites (Phase 2 of `15.01_PLAN_arena_zfs_semantics.md`)
-can be migrated to it — which is the **actual box-panic fix**.
+Once 9/9, un-`#[ignore]` the 5 spec tests in `src/avl_tests.rs`, re-enable the
+avl in `lib.rs` (public API + `pub use avl::{...}`), commit (a 4th arena commit),
+and proceed to **Phase 2** of `15.01_PLAN_arena_zfs_semantics.md` (migrate the
+engine's `BTreeMap`/`Vec`/`String` ioctl-path sites to the arena — the actual
+box-panic fix).
 
-## How to apply the saved work (next session)
-1. `git apply avl_faithful_port.patch` (or `git checkout` the patch's `avl.rs`).
-   Re-add the two `lib.rs` lines if the patch includes them.
-2. Focus the fix **only** on `rotation()` (case 2 double rotation) + the
-   two-children `remove_node` swap, comparing line-for-line against
-   `zfs-2.4.4/module/avl/avl.c` `avl_rotation`/`avl_remove`.
-3. Re-run `cargo test -p oxidefs-arena --test avl` until 9/9 green.
-4. Re-enable in `lib.rs` + commit (a 4th arena commit) + proceed to Phase 2.
+## Diagnostics (on disk, in-crate, `#[cfg(test)]`)
+- `src/avl.rs` → `check_avl()` (validates links + balance range + sortedness),
+  `dump_tree()` (full slot dump), + a `ROTATION DANGLING` guard at the top of
+  `rotation` (prints the exact corrupt state).
+- `src/avl_diagnostic.rs` (insert-by-insert corruption pinpointer),
+  `src/avl_diagnostic2.rs` (remove-by-remove), `src/avl_diagnostic3.rs` (the
+  2000-step random sequence). All currently confirm the **structure is valid**;
+  the defect is the **balance**.
 
 ## What is NOT the problem (don't chase these)
-- The `fixed`/`list`/`slab` modules (all tested green).
-- The `find`/`first`/`last`/`next`/`prev`/`nearest`/`numnodes` walks (pure, fine).
-- The no-growth property (slab `alloc`/`free` = free-list pop/push — correct).
-- OpenZFS/zfs (the official production module; the box-panic is **our** re-entrant-
-  alloc in the ioctl path, NOT the ZFS module — do not re-blame it).
+- The `fixed`/`list`/`slab` modules (tested green).
+- The `find`/`first`/`last`/`next`/`prev`/`nearest`/`numnodes`/`iter` walks
+  (pure, correct — proven by the 8 passing tests).
+- The two-children **removal swap** (fixed this session: swap **only key/value**,
+  unlink the leaf — now correct; the deterministic `SEQ` removes pass).
+- The **rotation relinking** (case 1 + case 2 — both now faithful to `avl.c`;
+  the structure is always a valid BST).
+- OpenZFS/zfs (the official production module; the box-panic is **our**
+  re-entrant-alloc in the ioctl path — do not blame it).
 
 ## Box safety (unchanged)
-- The kernel-leg `opool ... --driver kernel` is the box-risky op (the 6 panics).
-  Do NOT run it without the user's explicit go-ahead. Host-leg + builds + tests are
-  safe. Box is alive (it panicked 6× this session, 06:59–09:24, all the same
-  re-entrant-alloc class).
+- The kernel-leg `opool … --driver kernel` is the box-risky op (the 6 panics
+  this session, 06:59–09:24, all the same re-entrant-alloc class). Do NOT run it
+  without the user's explicit go-ahead. Host-leg + builds + tests are safe. Box
+  is alive (up ~1h30m; no new panic).

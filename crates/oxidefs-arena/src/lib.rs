@@ -109,6 +109,13 @@ mod avl;
 // `#[ignore]`d (the bug-fix gate — run with `cargo test -- --ignored`).
 #[cfg(test)]
 mod avl_tests;
+// DIAGNOSTIC: pinpoint the exact op that corrupts the tree (temp).
+#[cfg(test)]
+mod avl_diagnostic;
+#[cfg(test)]
+mod avl_diagnostic2;
+#[cfg(test)]
+mod avl_diagnostic3;
 // Phase 3 (avlspace) and Phase 2/3 (arc) are added in later steps.
 
 pub use fixed::{CapacityExceeded, FixedString, FixedVec};

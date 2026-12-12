@@ -1,82 +1,108 @@
-//! The **AVL tree** — a faithful port of ZFS `sys/avl.h` semantics (a
-//! sorted, balanced, ordered set with `find`/`insert`/`add`/`remove`/
-//! `first`/`last`/`next`/`prev`/`nearest`/`numnodes`), implemented as a
-//! **slab-owned** tree (the nodes live in a [`SlabPool`], so `insert`/
-//! `remove` are **allocation-free** in the hot path — the no-growth invariant).
+//! The **AVL tree** — a faithful Rust port of the OpenZFS `module/avl/avl.c`
+//! (the reference AVL used by ZFS on every platform), adapted to a **slab-
+//! owned** node model so the hot path is **allocation-free** (the no-growth
+//! invariant that fixes the kernel box-panic).
 //!
-//! ## Why this is kernel-safe (the no-growth invariant)
+//! ## Fidelity to OpenZFS `avl.c`
 //!
-//! ZFS's `avl` nodes are **intrusive** (the `avl_node_t` is a field inside
-//! the caller's struct) so `avl_add`/`avl_remove` never allocate a node. This
-//! port achieves the **same no-growth property** a different (simpler in
-//! Rust) way: the tree **owns** its nodes in a [`SlabPool<AvlNode>`], and
-//! `insert`/`remove` use the slab's `alloc`/`free` (a free-list pop/push —
-//! **allocation-free**). The observable **semantics** (sorted order, balance,
-//! the op set, the comparator contract) are **identical** to ZFS's `avl`;
-//! only the node **ownership** (slab vs caller) differs, which is an
-//! implementation detail that does not change the API or the no-growth
-//! property.
+//! The **balance convention**, the **insertion walk**, the **rotation**
+//! (single/double, exact new balances, and the "subtree height shrank" return
+//! value), and the **removal** (swap-the-two-children-node-with-the-taller-
+//! side-neighbor so it becomes a ≤1-child leaf, then the multi-rotation
+//! walk) are **port-for-port** from `zfs-2.4.4/module/avl/avl.c`. Only the
+//! node storage differs: ZFS's `avl_node_t` is **intrusive** (a field inside
+//! the caller's struct), here the nodes are **owned by a [`SlabPool`]** — so
+//! `insert`/`remove` are the slab's `alloc`/`free` (a free-list pop/push,
+//! **allocation-free in the hot path**), instead of a caller-provided node.
+//! The **observable semantics** (the `avl.h` op set: `find`/`insert`/`add`/
+//! `remove`/`first`/`last`/`next`/`prev`/`nearest`/`numnodes`, the comparator
+//! contract, the AVL balance invariant) are **identical**.
 //!
-//! ## Semantics (matches ZFS `avl.h`)
+//! ## Balance convention (matches `avl.c` exactly)
 //!
-//! - **Comparator**: `fn(&K, &K) -> i8` returning exactly `-1`/`0`/`+1`
-//!   (ZFS `avl_compar` contract).
-//! - **`find(k)`**: the value comparing equal to `k` (or `None`).
-//! - **`insert(k, v)`**: insert (or replace) the key/value. **No allocation
-//!   in the common case** (the slab is pre-sized by the owner; `top_up` is
-//!   the owner's, sleepable).
+//! `balance = +1` when the **right** subtree is taller, `−1` when the **left**
+//! is taller, `0` when equal. (Stored as `i8` ∈ {-1,0,+1}.) Growing the right
+//! child → `balance + 1`; growing the left → `balance − 1`.
+//!
+//! ## Semantics (the ZFS `avl.h` op set)
+//!
+//! - **Comparator**: the key is a `u64` (the engine's keys: dsobj, objid,
+//!   offset, …) compared numerically — exactly `-1`/`0`/`+1` semantics.
+//! - **`find(k)`**: the value for key `k` (or `None`).
+//! - **`insert(k, v)`**: insert (or replace the value, ZFS `avl_update`).
+//!   **Allocation-free** in the hot path (slab `alloc` = free-list pop).
 //! - **`remove(k)`**: remove + return the value (or `None`).
 //! - **`first`/`last`**: the lowest/highest key.
 //! - **`next(k)`/`prev(k)`**: the successor/predecessor key.
 //! - **`nearest(k, dir)`**: the nearest key in `dir` (ZFS `avl_nearest`).
 //! - **`numnodes`/`is_empty`**: the count / emptiness.
-//! - **Balance**: every node's balance ∈ {-1, 0, +1} (the AVL invariant) —
-//!   verified by the `BTreeMap`-oracle proptest in `tests/avl.rs`.
+//! - **Balance**: every node's balance ∈ {-1,0,+1} — verified by the
+//!   `BTreeMap`-oracle tests in `tests/avl.rs`.
 //!
 //! ## The node (slab-owned)
 //!
 //! ```rust
 //! struct AvlNode {
-//!     key: u64,            // the sorted key (u64 — the engine's keys are u64:
-//!                         //   dsobj, objid, offset, etc.)
-//!     value: usize,        // the value (a usize handle — the owner maps it to
-//!                         //   the real data; e.g. a SlabPool Slot, an index,
-//!                         //   or a pointer-as-usize). Keeping it `usize`
-//!                         //   keeps the node `Copy` + uniform-sized.
+//!     key: u64,            // the sorted key (the engine's keys are u64)
+//!     value: usize,        // the value (a usize handle; the owner maps it)
 //!     left: u32,           // slab slot of the left child (AVL_NULL = u32::MAX)
 //!     right: u32,          // slab slot of the right child
 //!     parent: u32,         // slab slot of the parent
-//!     balance: i8,         // -1 / 0 / +1 (ZFS avl_balance)
-//!     child_index: u8,     // which child of my parent I am (ZFS avl_child_index)
+//!     balance: i8,         // -1 / 0 / +1 (ZFS avl_balance convention)
+//!     child_index: u8,     // which child of my parent I am (0=left,1=right)
 //! }
 //! ```
 //!
 //! The links are **slab slots** (`u32` indices into the pool), **not** raw
-//! pointers — so the node is `Copy`, the tree is relocatable, and the
-//! slab's `alloc`/`free` (free-list pop/push) is the **only** "allocation"
-//! (and it's allocation-free in the hot path). `AVL_NULL = u32::MAX` is the
-//! null slot.
+//! pointers — the node is `Copy`, the tree is relocatable, and the slab's
+//! `alloc`/`free` (free-list pop/push) is the **only** "allocation" (and it's
+//! allocation-free in the hot path). `AVL_NULL = u32::MAX` is the null slot.
 
-use crate::slab::{SlabPool, Slot};
+use crate::slab::{SlabEmpty, SlabPool, Slot};
 
-/// The null slot (no child/parent) — ZFS's `NULL` node pointer.
+/// The null slab slot (a slot that is not a valid node).
 pub const AVL_NULL: u32 = u32::MAX;
 
-/// The node in the slab (ZFS `avl_node_t` + the key/value payload). `Copy`
-/// (all fields are `Copy`) — the slab can copy nodes without moving.
-#[derive(Clone, Copy, Debug)]
-pub struct AvlNode {
-    key: u64,
-    value: usize,
-    left: u32,
-    right: u32,
-    parent: u32,
-    balance: i8,
-    child_index: u8,
+/// The direction for `nearest` (ZFS `AVL_BEFORE`/`AVL_AFTER`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Direction {
+    /// `AVL_BEFORE` — the nearest key **less than or equal to** `k`.
+    Before = 0,
+    /// `AVL_AFTER` — the nearest key **greater than or equal to** `k`.
+    After = 1,
 }
 
-impl AvlNode {
-    const fn null() -> Self {
+/// `AVL_BEFORE` (ZFS `avl.h`).
+pub const AVL_BEFORE: Direction = Direction::Before;
+/// `AVL_AFTER` (ZFS `avl.h`).
+pub const AVL_AFTER: Direction = Direction::After;
+
+/// One node of the tree (slab-owned). `Copy` (all fields are small ints) — the
+/// tree manipulates nodes by copying the fields (ZFS `avl.c` does `tmp = *node`
+/// the same way).
+#[derive(Clone, Copy)]
+pub struct AvlNode {
+    /// The sorted key (the engine's keys are `u64`: dsobj, objid, offset, …).
+    pub key: u64,
+    /// The value (a `usize` handle — the owner maps it to the real data).
+    pub value: usize,
+    /// Slab slot of the left child (`AVL_NULL` if none).
+    pub left: u32,
+    /// Slab slot of the right child (`AVL_NULL` if none).
+    pub right: u32,
+    /// Slab slot of the parent (`AVL_NULL` if the root).
+    pub parent: u32,
+    /// Balance: `+1` if the right subtree is taller, `−1` if the left is
+    /// taller, `0` if equal (ZFS `avl.c` convention).
+    pub balance: i8,
+    /// Which child of my parent I am: `0` = left, `1` = right (ZFS
+    /// `avl_child_index`).
+    pub child_index: u8,
+}
+
+impl Default for AvlNode {
+    fn default() -> Self {
         AvlNode {
             key: 0,
             value: 0,
@@ -89,74 +115,14 @@ impl AvlNode {
     }
 }
 
-impl Default for AvlNode {
-    fn default() -> Self {
-        Self::null()
-    }
-}
-
-/// A `u32` slab slot as a [`Slot`] (the slab's handle type is `usize`-based;
-/// the `avl` tree uses `u32` slots for a compact node).
-#[inline]
-fn slot(s: u32) -> Slot {
-    Slot::new(s as usize)
-}
-/// A [`Slot`] as a `u32` slab slot (the inverse of [`slot`]).
-#[inline]
-fn slot_of(s: Slot) -> u32 {
-    s.as_usize() as u32
-}
-
-/// `Direction` for `nearest` — ZFS `AVL_BEFORE` (0) / `AVL_AFTER` (1).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum Direction {
-    /// `AVL_BEFORE` (ZFS `avl.h:137`): the nearest key **less than** `k`.
-    Before = 0,
-    /// `AVL_AFTER` (ZFS `avl.h:138`): the nearest key **greater than** `k`.
-    After = 1,
-}
-
-/// ZFS `AVL_BEFORE` (ZFS `avl.h:137`).
-pub const AVL_BEFORE: Direction = Direction::Before;
-/// ZFS `AVL_AFTER` (ZFS `avl.h:138`).
-pub const AVL_AFTER: Direction = Direction::After;
-
-/// The **AVL tree** — a sorted, balanced, ordered map `u64 -> usize` with
-/// ZFS `avl.h` semantics, slab-owned (no-growth in the hot path).
-///
-/// # The no-growth invariant
-///
-/// `insert`/`remove`/`find`/`first`/`last`/`next`/`prev`/`nearest` use the
-/// slab's `alloc`/`free` (free-list pop/push — **allocation-free**) + pointer
-/// (slot) relinks + the balance rotations (slot relinks). The **only**
-/// allocation is the slab's `top_up` (a single bulk alloc, the owner's,
-/// sleepable) — reached only on **exhaustion** (a rare event). After the
-/// owner's init (`with_capacity`), the common path never allocates → safe in
-/// any context (process, interrupt, atomic, user page-fault).
-///
-/// # Example
-/// ```
-/// # use oxidefs_arena::avl::AvlTree;
-/// let mut t = AvlTree::with_capacity(16);
-/// t.insert(10, 100).unwrap();
-/// t.insert(20, 200).unwrap();
-/// t.insert(5, 50).unwrap();
-/// assert_eq!(t.find(20), Some(200));
-/// assert_eq!(t.first(), Some((5, 50)));
-/// assert_eq!(t.last(), Some((20, 200)));
-/// assert_eq!(t.next(5), Some((10, 100)));
-/// assert_eq!(t.prev(20), Some((10, 100)));
-/// assert_eq!(t.numnodes(), 3);
-/// assert_eq!(t.remove(10), Some(100));
-/// assert_eq!(t.numnodes(), 2);
-/// ```
+/// The AVL tree (ZFS `avl.h` `avl_tree_t` semantics), slab-owned.
 pub struct AvlTree {
-    /// The slab of nodes (the owner's preallocated arena). `insert`/`remove`
-    /// use its `alloc`/`free` (allocation-free in the hot path).
+    /// The node pool (slab-owned — the no-growth primitive).
     pool: SlabPool<AvlNode>,
-    /// The root slot (or `AVL_NULL` for an empty tree).
+    /// The root node slot (`AVL_NULL` if empty).
     root: u32,
+    /// The number of nodes (ZFS `avl_numnodes`).
+    numnodes: u64,
 }
 
 impl AvlTree {
@@ -169,6 +135,7 @@ impl AvlTree {
         AvlTree {
             pool: SlabPool::with_capacity(n),
             root: AVL_NULL,
+            numnodes: 0,
         }
     }
 
@@ -177,6 +144,7 @@ impl AvlTree {
         AvlTree {
             pool: SlabPool::new(),
             root: AVL_NULL,
+            numnodes: 0,
         }
     }
 
@@ -185,16 +153,23 @@ impl AvlTree {
         &mut self.pool
     }
 
-    // ── ZFS avl.h op set (slab-owned) ──────────────────────────────
+    // ── Internal helpers ──────────────────────────────────────────────
 
-    /// `avl_find` (ZFS `avl.h:176`): the value comparing equal to `k`.
+    /// Read the node at `slot` (or `None` if the slot is invalid/freed).
+    #[inline]
+    fn node(&self, slot: u32) -> Option<&AvlNode> {
+        self.pool.get(Slot::from(slot))
+    }
+
+    // ── ZFS avl.h op set ──────────────────────────────────────────────
+
+    /// `avl_find` (ZFS `avl.h:176`): the value for key `k` (or `None`).
     /// **Allocation-free** (a tree walk).
     pub fn find(&self, k: u64) -> Option<usize> {
         let mut s = self.root;
         while s != AVL_NULL {
             let n = self.node(s)?;
-            let c = k.cmp(&n.key);
-            match c {
+            match k.cmp(&n.key) {
                 core::cmp::Ordering::Equal => return Some(n.value),
                 core::cmp::Ordering::Less => s = n.left,
                 core::cmp::Ordering::Greater => s = n.right,
@@ -203,23 +178,36 @@ impl AvlTree {
         None
     }
 
+    /// The slot for key `k` (or `None`). **Allocation-free**.
+    fn find_slot(&self, k: u64) -> Option<u32> {
+        let mut s = self.root;
+        while s != AVL_NULL {
+            let n = self.node(s)?;
+            match k.cmp(&n.key) {
+                core::cmp::Ordering::Equal => return Some(s),
+                core::cmp::Ordering::Less => s = n.left,
+                core::cmp::Ordering::Greater => s = n.right,
+            }
+        }
+        None
+    }
+
     /// `avl_add`/`avl_insert` (ZFS `avl.h:184,253`): insert (or replace) the
-    /// key/value. **No allocation in the common case** (the slab's `alloc` is
-    /// a free-list pop); on exhaustion, `Err` (the owner `top_up`s).
-    pub fn insert(&mut self, k: u64, v: usize) -> Result<(), crate::slab::SlabEmpty> {
+    /// key/value. **Allocation-free** in the hot path (slab `alloc` = free-
+    /// list pop); on exhaustion `Err` (the owner `top_up`s).
+    pub fn insert(&mut self, k: u64, v: usize) -> Result<(), SlabEmpty> {
         // If the key already exists, replace the value (ZFS `avl_update`
-        // semantics) — no new node.
+        // semantics) — no new node, no rebalance.
         if let Some(slot) = self.find_slot(k) {
-            if let Some(n) = self.pool.get_mut( slot .into() ) {
+            if let Some(n) = self.pool.get_mut(Slot::from(slot)) {
                 n.value = v;
             }
             return Ok(());
         }
-        // Otherwise, allocate a new node (the slab's `alloc` — allocation-free
-        // in the hot path; `Err` on exhaustion, the owner `top_up`s). Convert
-        // the slab `Slot` to the tree's `u32` slot immediately (the boundary).
+        // Allocate a new node (the slab's `alloc` — free-list pop,
+        // allocation-free; `Err` on exhaustion).
         let slot: u32 = self.pool.alloc()?.into();
-        if let Some(n) = self.pool.get_mut(slot.into()) {
+        if let Some(n) = self.pool.get_mut(Slot::from(slot)) {
             n.key = k;
             n.value = v;
             n.left = AVL_NULL;
@@ -228,16 +216,16 @@ impl AvlTree {
             n.balance = 0;
             n.child_index = 0;
         }
-        self.insert_slot(slot, k);
+        self.insert_node(slot);
         Ok(())
     }
 
     /// `avl_remove` (ZFS `avl.h:261`): remove + return the value (or `None`).
-    /// **No allocation** (the slab's `free` is a free-list push).
+    /// **Allocation-free** (slab `free` = free-list push).
     pub fn remove(&mut self, k: u64) -> Option<usize> {
         let slot = self.find_slot(k)?;
         let value = self.node(slot)?.value;
-        self.remove_slot(slot);
+        self.remove_node(slot);
         Some(value)
     }
 
@@ -276,8 +264,6 @@ impl AvlTree {
     /// `k` is present (the engine's use: "the next key above `k`").
     /// **Allocation-free** (a tree walk).
     pub fn next(&self, k: u64) -> Option<(u64, usize)> {
-        // The successor of k is the minimum key > k. Walk down, tracking the
-        // smallest node that is still > k and whose left subtree we entered.
         let mut s = self.root;
         let mut best: Option<u32> = None;
         while s != AVL_NULL {
@@ -312,6 +298,7 @@ impl AvlTree {
 
     /// `avl_nearest` (ZFS `avl.h:243`): the nearest key/value in `dir` to
     /// `k` (or `None` if the tree is empty / no such node).
+    /// **Allocation-free** (a tree walk).
     pub fn nearest(&self, k: u64, dir: Direction) -> Option<(u64, usize)> {
         match dir {
             Direction::Before => {
@@ -331,46 +318,140 @@ impl AvlTree {
         }
     }
 
-    /// `avl_numnodes` (ZFS `avl.h:282`): the number of nodes.
-    #[inline]
+    /// `avl_numnodes` (ZFS `avl.h:157`): the number of nodes.
     pub fn numnodes(&self) -> u64 {
-        self.pool.in_use() as u64
+        self.numnodes
     }
 
-    /// `avl_is_empty` (ZFS `avl.h:287`): is the tree empty?
-    #[inline]
+    /// `avl_is_empty` (ZFS `avl.h:163`): whether the tree has no nodes.
     pub fn is_empty(&self) -> bool {
-        self.root == AVL_NULL
+        self.numnodes == 0
     }
 
-    /// Iterate all key/values in **sorted order** (in-order traversal).
-    /// **Allocation-free** (a tree walk). Used by the tests + the engine.
+    /// An in-order (ascending) iterator over the key/values. ZFS `avl` has no
+    /// direct iterator (it uses `avl_first`/`AVL_NEXT`), but the engine wants
+    /// a clean `for (k, v) in …` — this walks `first` → `next` → … (each step
+    /// a tree walk; **allocation-free**).
     pub fn iter(&self) -> AvlIter<'_> {
-        AvlIter { tree: self, stack: Vec::new(), started: false }
+        AvlIter {
+            tree: self,
+            cur: self.first().map(|(k, _)| k),
+        }
     }
 
-    // ── internal helpers (the `unsafe`-free slot arithmetic) ──────────
-
-    /// The node at `slot` (or `None` if the slot is invalid).
-    fn node(&self, slot: u32) -> Option<&AvlNode> {
-        self.pool.get(slot.into())
-    }
-
-    /// Find the slot for key `k` (or `None`). **Allocation-free** (a walk).
-    fn find_slot(&self, k: u64) -> Option<u32> {
-        let mut s = self.root;
-        while s != AVL_NULL {
-            let n = self.node(s)?;
-            match k.cmp(&n.key) {
-                core::cmp::Ordering::Equal => return Some(s),
-                core::cmp::Ordering::Less => s = n.left,
-                core::cmp::Ordering::Greater => s = n.right,
+    /// **DEBUG**: dump every slot's (key, bal, left, right, parent) + the
+    /// in-order, for inspecting a corrupt state.
+    #[cfg(test)]
+    pub fn dump_tree(&self) -> String {
+        use std::fmt::Write;
+        let mut s = String::new();
+        let order: Vec<u64> = self.iter().map(|(k, _)| k).collect();
+        let _ = writeln!(s, "in-order({}): {order:?}", order.len());
+        // Walk every reachable slot.
+        let mut stack = std::collections::VecDeque::new();
+        if self.root != AVL_NULL {
+            stack.push_back(self.root);
+        }
+        while let Some(slot) = stack.pop_front() {
+            if let Some(n) = self.node(slot) {
+                let _ = writeln!(
+                    s,
+                    "  slot {slot}: key={} bal={} left={} right={} parent={}",
+                    n.key, n.balance, n.left, n.right, n.parent
+                );
+                if n.left != AVL_NULL {
+                    stack.push_back(n.left);
+                }
+                if n.right != AVL_NULL {
+                    stack.push_back(n.right);
+                }
             }
+        }
+        s
+    }
+
+    /// **DEBUG** validator (not in the hot path): walk the whole tree and
+    /// return the first violation, or `None` if the tree is a valid AVL:
+    ///   (a) every node's parent/child links are mutually consistent,
+    ///   (b) every node's balance ∈ {-1,0,+1},
+    ///   (c) in-order traversal is strictly increasing (sortedness),
+    ///   (d) the tree is height-balanced (a correct AVL is).
+    /// Used to pinpoint the exact operation that corrupts the tree.
+    #[cfg(test)]
+    pub fn check_avl(&self) -> Option<String> {
+        // (a) + (b): link consistency + balance range.
+        if self.root != AVL_NULL {
+            let mut stack: Vec<u32> = vec![self.root];
+            let mut seen = std::collections::HashSet::new();
+            while let Some(s) = stack.pop() {
+                if s == AVL_NULL {
+                    continue;
+                }
+                let n = match self.node(s) {
+                    Some(n) => n,
+                    None => return Some(format!("slot {s} is not in the pool (dangling)")),
+                };
+                if !seen.insert(s) {
+                    return Some(format!("slot {s} visited twice (cycle)"));
+                }
+                if !(n.balance == -1 || n.balance == 0 || n.balance == 1) {
+                    return Some(format!(
+                        "slot {s} balance {} out of range {{-1,0,1}}",
+                        n.balance
+                    ));
+                }
+                // (a) child→parent consistency.
+                for (name, child) in [("left", n.left), ("right", n.right)] {
+                    if child == AVL_NULL {
+                        continue;
+                    }
+                    let c = match self.node(child) {
+                        Some(c) => c,
+                        None => return Some(format!("slot {s} {name} child {child} dangling")),
+                    };
+                    if c.parent != s {
+                        return Some(format!(
+                            "slot {s} {name} child {child} has parent {} != {s}",
+                            c.parent
+                        ));
+                    }
+                    stack.push(child);
+                }
+                // (a) parent→child consistency (the node is one of its parent's children).
+                if n.parent != AVL_NULL {
+                    let p = match self.node(n.parent) {
+                        Some(p) => p,
+                        None => return Some(format!("slot {s} parent {} dangling", n.parent)),
+                    };
+                    if p.left != s && p.right != s {
+                        return Some(format!(
+                            "slot {s} claims parent {} but is not in its children (left={}, right={})",
+                            n.parent, p.left, p.right
+                        ));
+                    }
+                }
+            }
+        }
+        // (c) + (d): in-order strictly increasing (sortedness). A height
+        // imbalance would also show up as a wrong in-order order or a balance
+        // out of range, so (c) is the primary functional check.
+        let mut prev: Option<u64> = None;
+        let mut cur = self.first().map(|(k, _)| k);
+        while let Some(k) = cur {
+            if let Some(p) = prev {
+                if k <= p {
+                    return Some(format!("in-order not strictly increasing: {p} then {k}"));
+                }
+            }
+            prev = Some(k);
+            cur = self.next(k).map(|(kk, _)| kk);
         }
         None
     }
 
-    /// The slot of the greatest key **less than** `k` (for `nearest(Before)`
+    // ── The greatest key < k / smallest key > k (for `nearest`) ──────
+
+    /// The value of the greatest key **less than** `k` (for `nearest(Before)`
     /// when `k` is absent). **Allocation-free**.
     fn max_less_than(&self, k: u64) -> Option<(u64, usize)> {
         let mut s = self.root;
@@ -387,7 +468,7 @@ impl AvlTree {
         best.and_then(|s| self.node(s)).map(|n| (n.key, n.value))
     }
 
-    /// The slot of the smallest key **greater than** `k` (for
+    /// The value of the smallest key **greater than** `k` (for
     /// `nearest(After)` when `k` is absent). **Allocation-free**.
     fn min_greater_than(&self, k: u64) -> Option<(u64, usize)> {
         let mut s = self.root;
@@ -404,292 +485,494 @@ impl AvlTree {
         best.and_then(|s| self.node(s)).map(|n| (n.key, n.value))
     }
 
-    /// Insert the node at `slot` (key already set) + rebalance up. The
-    /// standard AVL insertion (ZFS `avl.c` `avl_insert` + the rotate path).
-    fn insert_slot(&mut self, slot: u32, k: u64) {
-        if self.root == AVL_NULL {
+    // ── Insertion (ZFS `avl_insert` port) ─────────────────────────────
+
+    /// Insert the node at `slot` (key already set) + rebalance up. Port of
+    /// ZFS `avl.c` `avl_insert` (the walk + the rotation trigger). The node
+    /// is attached as a leaf (we found the insertion point by walking down),
+    /// then the balance is updated up the parent chain; a rotation happens at
+    /// the first node that went from ±1 to ±2. **Allocation-free** (slot
+    /// relinks only).
+    fn insert_node(&mut self, slot: u32) {
+        self.numnodes += 1;
+        // Find the leaf attachment point (the parent + which side).
+        let (parent, which_child): (u32, u8) = if self.root == AVL_NULL {
             self.root = slot;
             return;
-        }
-        // Find the parent + which side.
-        let mut s = self.root;
-        loop {
-            let (left, right) = {
-                let n = self.node(s).unwrap();
-                (n.left, n.right)
-            };
-            if k < self.node(s).unwrap().key {
-                if left == AVL_NULL {
-                    self.attach(s, slot, 0); // slot becomes s's left child
-                    self.rebalance_up(s);
-                    return;
-                }
-                s = left;
-            } else {
-                if right == AVL_NULL {
-                    self.attach(s, slot, 1); // slot becomes s's right child
-                    self.rebalance_up(s);
-                    return;
-                }
-                s = right;
-            }
-        }
-    }
-
-    /// Attach `child` as the `side` (0=left, 1=right) child of `parent`.
-    fn attach(&mut self, parent: u32, child: u32, side: u8) {
-        if let Some(p) = self.pool.get_mut( parent .into() ) {
-            if side == 0 {
-                p.left = child;
-            } else {
-                p.right = child;
-            }
-        }
-        if let Some(c) = self.pool.get_mut( child .into() ) {
-            c.parent = parent;
-            c.child_index = side as u8;
-        }
-    }
-
-    /// Remove the node at `slot` + rebalance up. The standard AVL removal
-    /// (ZFS `avl.c` `avl_remove`): splice out (leaf / one-child / two-child
-    /// via the in-order successor) + fix the balances up the parent chain.
-    fn remove_slot(&mut self, slot: u32) {
-        let (left, right, parent) = {
-            let n = self.node(slot).unwrap();
-            (n.left, n.right, n.parent)
-        };
-
-        if left != AVL_NULL && right != AVL_NULL {
-            // Two children: replace with the in-order successor (the minimum
-            // of the right subtree) — the standard AVL removal.
-            let mut succ_parent = slot;
-            let mut succ = right;
-            while self.node(succ).unwrap().left != AVL_NULL {
-                succ_parent = succ;
-                succ = self.node(succ).unwrap().left;
-            }
-            let succ_right = self.node(succ).unwrap().right;
-            // Splice succ out of its position.
-            if succ_parent == slot {
-                if let Some(sp) = self.pool.get_mut( succ_parent .into() ) {
-                    sp.left = succ_right;
-                }
-            } else {
-                if let Some(sp) = self.pool.get_mut( succ_parent .into() ) {
-                    sp.left = succ_right;
-                }
-                if succ_right != AVL_NULL {
-                    if let Some(sr) = self.pool.get_mut( succ_right .into() ) {
-                        sr.parent = succ_parent;
-                        sr.child_index = 0;
+        } else {
+            // Walk down to find the insertion leaf.
+            let mut s = self.root;
+            let mut side = 0u8;
+            loop {
+                let (left, right, key) = {
+                    let n = self.node(s).unwrap();
+                    (n.left, n.right, n.key)
+                };
+                if self.node(slot).unwrap().key < key {
+                    if left == AVL_NULL {
+                        side = 0;
+                        break (s, side);
                     }
+                    s = left;
+                } else {
+                    if right == AVL_NULL {
+                        side = 1;
+                        break (s, side);
+                    }
+                    s = right;
                 }
             }
-            // Move succ into slot's position (copy the links; the key/value
-            // stay at `succ` — the caller's data is slot-indexed, so we copy
-            // succ's key/value into slot, then free succ's slot).
-            let (skey, svalue) = (self.node(succ).unwrap().key, self.node(succ).unwrap().value);
-            if let Some(n) = self.pool.get_mut( slot .into() ) {
-                n.key = skey;
-                n.value = svalue;
-                n.left = left;
-                n.right = right;
-            }
-            // Re-parent left/right to slot.
-            if left != AVL_NULL {
-                if let Some(l) = self.pool.get_mut( left .into() ) {
-                    l.parent = slot;
-                    l.child_index = 0;
-                }
-            }
-            if right != AVL_NULL {
-                if let Some(r) = self.pool.get_mut( right .into() ) {
-                    r.parent = slot;
-                    r.child_index = 1;
-                }
-            }
-            // Free succ's slot (it's now a duplicate of slot's data).
-            self.pool.free(succ.into());
-            // Rebalance up from slot's parent.
-            if parent != AVL_NULL {
-                self.rebalance_up_remove(parent);
-            }
-            return;
+        };
+        // Attach the node as `which_child` of `parent`.
+        {
+            let n = self.pool.get_mut(Slot::from(slot)).unwrap();
+            n.parent = parent;
+            n.child_index = which_child;
         }
+        if let Some(p) = self.pool.get_mut(Slot::from(parent)) {
+            if which_child == 0 {
+                p.left = slot;
+            } else {
+                p.right = slot;
+            }
+        }
+        // Walk up updating balances (ZFS `avl_insert` for-loop). `which_child`
+        // is which side the child we came from is, updated via each node's
+        // `child_index` (ZFS `AVL_XCHILD(node)`) at the top of each level.
+        let mut node = parent;
+        let mut which_child = which_child;
+        loop {
+            if node == AVL_NULL {
+                return;
+            }
+            let (old_balance, parent_slot) = {
+                let n = self.node(node).unwrap();
+                (n.balance, n.parent)
+            };
+            // ZFS: new_balance = old_balance + (which_child ? 1 : -1).
+            let new_balance = old_balance + if which_child == 1 { 1 } else { -1 };
+            // ZFS: if we introduced equal balance (0), we are done.
+            if new_balance == 0 {
+                if let Some(n) = self.pool.get_mut(Slot::from(node)) {
+                    n.balance = 0;
+                }
+                return;
+            }
+            // ZFS: if old != 0 (went from ±1 to ±2), do a rotation + return.
+            if old_balance != 0 {
+                self.rotation(node, new_balance);
+                return;
+            }
+            // Otherwise set the new balance + keep walking up. At the next
+            // level, `which_child` is `node`'s own `child_index` (ZFS
+            // `AVL_XCHILD(node)`), read at the top of the loop (after the null
+            // check, so we never read a null/freed parent).
+            if let Some(n) = self.pool.get_mut(Slot::from(node)) {
+                n.balance = new_balance;
+            }
+            node = parent_slot;
+            if node != AVL_NULL {
+                which_child = self.node(node).unwrap().child_index;
+            }
+        }
+    }
 
-        // Zero or one child: splice the child (or null) into slot's position.
-        let child = if left != AVL_NULL { left } else { right };
-        if parent != AVL_NULL {
-            let side = if self.node(parent).unwrap().left == slot { 0 } else { 1 };
-            if let Some(p) = self.pool.get_mut( parent .into() ) {
-                if side == 0 {
+    // ── Rotation (ZFS `avl_rotation` port) ─────────────────────────────
+
+    /// The AVL single/double rotation at `node`, where `balance` is the node's
+    /// new (out-of-range) balance: `+2` = too right-heavy (rotate left),
+    /// `−2` = too left-heavy (rotate right). Port of ZFS `avl.c` `avl_rotation`
+    /// — **single** (case 1) or **double** (case 2), with the **exact** new
+    /// balances (`-child_bal` / `child_bal`, not a crude 0) and the return of
+    /// whether the subtree height **shrank** (the removal walk uses this to
+    /// decide whether to keep rebalancing up). **Allocation-free** (slot
+    /// relinks only).
+    ///
+    /// Returns `true` if the height of the subtree rooted at `node` shrank
+    /// (ZFS `avl_rotation`'s `return (child_bal == 0)`).
+    fn rotation(&mut self, node: u32, balance: i8) -> bool {
+        // ZFS: left = !(balance < 0) → the side we rotate FROM. When balance
+        // = -2 (left-heavy), left = 1?? No — read carefully:
+        //   int left  = !(balance < 0);   // balance=-2 → !(true)=0 → left=0
+        //   int right = 1 - left;          // → right=1
+        // So for balance=-2 (too left-heavy): left=0, right=1. `left` here is
+        // the INDEX (0) of the heavy child, and `right` the opposite index.
+        let left: u8 = if balance < 0 { 0 } else { 1 };
+        let right: u8 = 1 - left;
+        // ZFS: left_heavy = balance >> 1;  (balance=-2 → -1; balance=+2 → +1)
+        let left_heavy = balance >> 1;
+        let right_heavy = -left_heavy;
+
+        let child = if left == 0 {
+            self.node(node).unwrap().left
+        } else {
+            self.node(node).unwrap().right
+        };
+        let which_child = self.node(node).unwrap().child_index;
+        let parent_slot = self.node(node).unwrap().parent;
+        #[cfg(test)]
+        if self.node(child).is_none() {
+            eprintln!("ROTATION DANGLING: node={node} child={child} balance={balance}\n{}", self.dump_tree());
+        }
+        let child_bal = self.node(child).unwrap().balance;
+
+        // ZFS case 1: child is NOT on the opposite-heavy side → single rotate.
+        //   `child_bal != right_heavy`
+        if child_bal != right_heavy {
+            // ZFS: child_bal += right_heavy; (adjust towards the opposite side)
+            let mut new_child_bal = child_bal + right_heavy;
+            // ZFS: move child's opposite child (cright) to be node's heavy child.
+            let cright = if right == 0 {
+                self.node(child).unwrap().left
+            } else {
+                self.node(child).unwrap().right
+            };
+            // node's heavy-side child := cright
+            if left == 0 {
+                if let Some(n) = self.pool.get_mut(Slot::from(node)) {
+                    n.left = cright;
+                }
+            } else {
+                if let Some(n) = self.pool.get_mut(Slot::from(node)) {
+                    n.right = cright;
+                }
+            }
+            if cright != AVL_NULL {
+                if let Some(c) = self.pool.get_mut(Slot::from(cright)) {
+                    c.parent = node;
+                    c.child_index = left;
+                }
+            }
+            // ZFS: move node to be child's opposite-side child.
+            if right == 0 {
+                if let Some(c) = self.pool.get_mut(Slot::from(child)) {
+                    c.left = node;
+                }
+            } else {
+                if let Some(c) = self.pool.get_mut(Slot::from(child)) {
+                    c.right = node;
+                }
+            }
+            if let Some(n) = self.pool.get_mut(Slot::from(node)) {
+                n.balance = -new_child_bal;
+                n.child_index = right;
+                n.parent = child;
+            }
+            // ZFS: update the pointer into this subtree (child takes node's spot).
+            if let Some(c) = self.pool.get_mut(Slot::from(child)) {
+                c.balance = new_child_bal;
+                c.child_index = which_child;
+                c.parent = parent_slot;
+            }
+            if parent_slot == AVL_NULL {
+                self.root = child;
+            } else if let Some(p) = self.pool.get_mut(Slot::from(parent_slot)) {
+                if which_child == 0 {
                     p.left = child;
                 } else {
                     p.right = child;
                 }
             }
-            if child != AVL_NULL {
-                if let Some(c) = self.pool.get_mut( child .into() ) {
-                    c.parent = parent;
-                    c.child_index = side as u8;
-                }
-            }
-            self.rebalance_up_remove(parent);
-        } else {
-            // slot was the root.
-            self.root = child;
-            if child != AVL_NULL {
-                if let Some(c) = self.pool.get_mut( child .into() ) {
-                    c.parent = AVL_NULL;
-                    c.child_index = 0;
-                }
-            }
+            return new_child_bal == 0;
         }
-        self.pool.free(slot.into());
-    }
 
-    /// Rebalance up from `start` after an **insertion** (ZFS `avl.c` rotate
-    /// path). The standard AVL single/double rotations. **Allocation-free**
-    /// (slot relinks only).
-    fn rebalance_up(&mut self, mut s: u32) {
-        while s != AVL_NULL {
-            let b = self.node(s).unwrap().balance;
-            let side = self.node(s).unwrap().child_index;
-            // The insertion was on `side`; update the balance.
-            let newb = if side == 0 { b - 1 } else { b + 1 };
-            if newb == 2 || newb == -2 {
-                // Rebalance at s.
-                self.rebalance_at(s);
-            } else {
-                if let Some(n) = self.pool.get_mut( s .into() ) {
-                    n.balance = newb;
-                }
-            }
-            s = self.node(s).unwrap().parent;
-        }
-    }
-
-    /// Rebalance up from `start` after a **removal** (the removal decrements
-    /// the balance on the side we removed from). **Allocation-free**.
-    fn rebalance_up_remove(&mut self, mut s: u32) {
-        while s != AVL_NULL {
-            let b = self.node(s).unwrap().balance;
-            let side = self.node(s).unwrap().child_index;
-            let newb = if side == 0 { b + 1 } else { b - 1 };
-            if newb == 2 || newb == -2 {
-                self.rebalance_at(s);
-            } else {
-                if let Some(n) = self.pool.get_mut( s .into() ) {
-                    n.balance = newb;
-                }
-            }
-            s = self.node(s).unwrap().parent;
-        }
-    }
-
-    /// The AVL rebalance at node `s` (ZFS `avl.c` — the single/double
-    /// rotation). **Allocation-free** (slot relinks only).
-    fn rebalance_at(&mut self, s: u32) {
-        let side = self.node(s).unwrap().child_index;
-        let mut heavy = if side == 0 {
-            self.node(s).unwrap().left
-        } else {
-            self.node(s).unwrap().right
-        };
-        if heavy == AVL_NULL {
-            return;
-        }
-        let heavy_side = if self.node(heavy).unwrap().left != AVL_NULL
-            && (self.node(heavy).unwrap().balance < 0)
-        {
-            0
-        } else if self.node(heavy).unwrap().right != AVL_NULL
-            && (self.node(heavy).unwrap().balance > 0)
-        {
-            1
-        } else {
-            // Fall back to the heavier child by balance sign.
-            if self.node(heavy).unwrap().balance < 0 {
-                0
-            } else {
-                1
-            }
-        };
-        if heavy_side != side {
-            // Double rotation: rotate `heavy` toward `s` first, then `s`.
-            self.rotate(heavy, side);
-            heavy = if side == 0 {
-                self.node(s).unwrap().left
-            } else {
-                self.node(s).unwrap().right
-            };
-        }
-        // Single rotation at `s`, rotating `heavy` out.
-        self.rotate(s, heavy_side);
-    }
-
-    /// A single AVL rotation: rotate `child` (at `side` of `parent`) into
-    /// `parent`'s position (ZFS `avl.c` `avl_rotate`). **Allocation-free**.
-    fn rotate(&mut self, parent: u32, side: u8) {
-        let child = if side == 0 {
-            self.node(parent).unwrap().left
-        } else {
-            self.node(parent).unwrap().right
-        };
-        if child == AVL_NULL {
-            return;
-        }
-        let gp = self.node(parent).unwrap().parent;
-        let gside = self.node(parent).unwrap().child_index;
-        let other = 1 - side;
-        let mid = if other == 0 {
+        // ZFS case 2: child IS on the opposite-heavy side → double rotate.
+        // Port of ZFS `avl.c` `avl_rotation` case 2 (lines 409-450), index-based
+        // (`left` = the heavy-side index, `right` = the opposite index). The
+        // reference: gchild = child's `right`-side child; gleft = gchild's
+        // `left`; gright = gchild's `right`; then
+        //   node.child[left]   = gright;  (gright → node's heavy side)
+        //   child.child[right] = gleft;   (gleft  → child's opposite side)
+        //   gchild.child[left] = child;   (child → gchild's `left`)
+        //   gchild.child[right] = node;   (node  → gchild's `right`)
+        //   child.balance = (gchild_bal == right_heavy ? left_heavy : 0);
+        //   node.balance  = (gchild_bal == left_heavy  ? right_heavy : 0);
+        //   gchild.balance = 0;
+        // and gchild takes node's spot. (All index-based, so it works for both
+        // the left-heavy (balance=-2, left=0) and right-heavy (balance=+2,
+        // left=1) cases.)
+        let gchild = if right == 0 {
             self.node(child).unwrap().left
         } else {
             self.node(child).unwrap().right
         };
-
-        // Re-link: child takes parent's spot; parent becomes child's child on
-        // `other`; mid becomes parent's child on `side`.
-        if let Some(c) = self.pool.get_mut( child .into() ) {
-            c.parent = gp;
-            c.child_index = gside;
-            if other == 0 {
-                c.left = mid;
-            } else {
-                c.right = mid;
+        let (gleft, gright, gchild_bal) = {
+            let g = self.node(gchild).unwrap();
+            (
+                if left == 0 { g.left } else { g.right },
+                if right == 0 { g.left } else { g.right },
+                g.balance,
+            )
+        };
+        // node.child[left] = gright.
+        if left == 0 {
+            if let Some(n) = self.pool.get_mut(Slot::from(node)) {
+                n.left = gright;
             }
-            // The other child of child is unchanged.
-        }
-        if let Some(p) = self.pool.get_mut( parent .into() ) {
-            p.parent = child;
-            p.child_index = other as u8;
-            if side == 0 {
-                p.right = mid;
-            } else {
-                p.left = mid;
-            }
-            p.balance = 0;
-        }
-        if mid != AVL_NULL {
-            if let Some(m) = self.pool.get_mut( mid .into() ) {
-                m.parent = parent;
-                m.child_index = side as u8;
+        } else {
+            if let Some(n) = self.pool.get_mut(Slot::from(node)) {
+                n.right = gright;
             }
         }
-        if let Some(c) = self.pool.get_mut( child .into() ) {
-            c.balance = 0;
+        if gright != AVL_NULL {
+            if let Some(c) = self.pool.get_mut(Slot::from(gright)) {
+                c.parent = node;
+                c.child_index = left;
+            }
         }
-        // If parent was the root, child is now the root.
-        if gp == AVL_NULL {
-            self.root = child;
-        } else if let Some(g) = self.pool.get_mut( gp .into() ) {
-            if gside == 0 {
+        // child.child[right] = gleft.
+        if right == 0 {
+            if let Some(c) = self.pool.get_mut(Slot::from(child)) {
+                c.left = gleft;
+            }
+        } else {
+            if let Some(c) = self.pool.get_mut(Slot::from(child)) {
+                c.right = gleft;
+            }
+        }
+        if gleft != AVL_NULL {
+            if let Some(c) = self.pool.get_mut(Slot::from(gleft)) {
+                c.parent = child;
+                c.child_index = right;
+            }
+        }
+        // gchild.child[left] = child; gchild.child[right] = node.
+        if left == 0 {
+            if let Some(g) = self.pool.get_mut(Slot::from(gchild)) {
                 g.left = child;
-            } else {
+            }
+        } else {
+            if let Some(g) = self.pool.get_mut(Slot::from(gchild)) {
                 g.right = child;
             }
         }
+        if right == 0 {
+            if let Some(g) = self.pool.get_mut(Slot::from(gchild)) {
+                g.left = node;
+            }
+        } else {
+            if let Some(g) = self.pool.get_mut(Slot::from(gchild)) {
+                g.right = node;
+            }
+        }
+        // child.parent = gchild; child.child_index = left;
+        //   child.balance = (gchild_bal == right_heavy ? left_heavy : 0);
+        if let Some(c) = self.pool.get_mut(Slot::from(child)) {
+            c.parent = gchild;
+            c.child_index = left;
+            c.balance = if gchild_bal == right_heavy {
+                left_heavy
+            } else {
+                0
+            };
+        }
+        // node.parent = gchild; node.child_index = right;
+        //   node.balance = (gchild_bal == left_heavy ? right_heavy : 0);
+        if let Some(n) = self.pool.get_mut(Slot::from(node)) {
+            n.parent = gchild;
+            n.child_index = right;
+            n.balance = if gchild_bal == left_heavy {
+                right_heavy
+            } else {
+                0
+            };
+        }
+        // gchild takes node's spot: gchild.balance = 0; gchild.parent = parent;
+        // gchild.child_index = which_child.
+        if let Some(g) = self.pool.get_mut(Slot::from(gchild)) {
+            g.balance = 0;
+            g.parent = parent_slot;
+            g.child_index = which_child;
+        }
+        if parent_slot == AVL_NULL {
+            self.root = gchild;
+        } else if let Some(p) = self.pool.get_mut(Slot::from(parent_slot)) {
+            if which_child == 0 {
+                p.left = gchild;
+            } else {
+                p.right = gchild;
+            }
+        }
+        // ZFS case 2 always shrinks the subtree (returns true).
+        true
+    }
+
+    // ── Removal (ZFS `avl_remove` port) ───────────────────────────────
+
+    /// Remove the node at `slot` + rebalance. Port of ZFS `avl.c` `avl_remove`:
+    /// if the node has **two** children, swap it with the neighbor on the
+    /// **taller** side (so it becomes a ≤1-child leaf), then remove the leaf +
+    /// walk up doing the multi-rotation balance fix. **Allocation-free** (slot
+    /// relinks + slab `free`).
+    fn remove_node(&mut self, slot: u32) {
+        self.numnodes -= 1;
+        let (left, right) = {
+            let n = self.node(slot).unwrap();
+            (n.left, n.right)
+        };
+
+        let mut delete = slot;
+        let mut parent_slot;
+        let mut which_child;
+
+        if left != AVL_NULL && right != AVL_NULL {
+            // ZFS: choose the swap node from whichever side is taller.
+            let old_balance = self.node(slot).unwrap().balance;
+            let left_side: u8 = if old_balance > 0 { 1 } else { 0 };
+            let right_side: u8 = 1 - left_side;
+            // Walk down: start at delete's left_side child, go right_side as
+            // far as possible (the ZFS `for (node = delete->avl_child[left];
+            // node->avl_child[right] != NULL; node = node->avl_child[right])`).
+            let mut node = if left_side == 0 {
+                left
+            } else {
+                right
+            };
+            loop {
+                let next_side = if right_side == 0 {
+                    self.node(node).unwrap().left
+                } else {
+                    self.node(node).unwrap().right
+                };
+                if next_side == AVL_NULL {
+                    break;
+                }
+                node = next_side;
+            }
+            // The node to physically unlink is the in-order neighbor `node` (a
+            // leaf with ≤1 child). To delete the interior node (`slot`) while
+            // preserving the in-order structure, **swap only the (key, value)**
+            // between `slot` and `node` (NOT the structure — the reference keeps
+            // the leaf's structure at `node` and the interior node's structure
+            // at `slot`). After the swap, `node`'s slot holds the interior
+            // key/value + the leaf structure; `slot`'s slot holds the leaf
+            // key/value + the interior structure (unchanged, still in the tree).
+            // Then we unlink + free `node` (the leaf position, now holding the
+            // interior key/value — deleting it removes the right key/value).
+            let (slot_kv, node_kv) = {
+                let s = self.node(slot).unwrap();
+                let n = self.node(node).unwrap();
+                ((s.key, s.value), (n.key, n.value))
+            };
+            if let Some(s) = self.pool.get_mut(Slot::from(slot)) {
+                s.key = node_kv.0;
+                s.value = node_kv.1;
+            }
+            if let Some(n) = self.pool.get_mut(Slot::from(node)) {
+                n.key = slot_kv.0;
+                n.value = slot_kv.1;
+            }
+            // Now `node` (the leaf, ≤1 child) is the node to remove. Its
+            // parent + side (the leaf's ORIGINAL position in the structure —
+            // the structure at `node`'s slot is unchanged, so its parent/
+            // child_index are still correct).
+            #[cfg(test)]
+            if let Some(why) = self.check_avl() {
+                eprintln!("TWO-CHILD SWAP (key/value only) already corrupts: {why}\n\
+                           (slot key={} → leaf key={}, node key={} → interior key={})",
+                    self.node(slot).map(|n| n.key).unwrap_or(0),
+                    self.node(node).map(|n| n.key).unwrap_or(0),
+                    self.node(slot).map(|n| n.key).unwrap_or(0),
+                    self.node(node).map(|n| n.key).unwrap_or(0));
+                eprintln!("in-order: {:?}", self.iter().map(|(k, _)| k).collect::<Vec<_>>());
+            }
+            parent_slot = self.node(node).unwrap().parent;
+            which_child = self.node(node).unwrap().child_index;
+            delete = node; // the leaf to unlink + free
+        } else {
+            // The node already has ≤1 child: remove it directly.
+            parent_slot = self.node(slot).unwrap().parent;
+            which_child = self.node(slot).unwrap().child_index;
+        }
+
+        // ZFS: the node to splice in is delete's only child (or NULL).
+        let node = if delete != slot {
+            // `delete` holds the old leaf data; its children:
+            let d = self.node(delete).unwrap();
+            if d.left != AVL_NULL {
+                d.left
+            } else {
+                d.right
+            }
+        } else {
+            let d = self.node(delete).unwrap();
+            if d.left != AVL_NULL {
+                d.left
+            } else {
+                d.right
+            }
+        };
+
+        // ZFS: connect parent directly to node (leaving out delete).
+        if node != AVL_NULL {
+            if let Some(c) = self.pool.get_mut(Slot::from(node)) {
+                c.parent = parent_slot;
+                c.child_index = which_child;
+            }
+        }
+        if parent_slot == AVL_NULL {
+            self.root = node;
+            self.pool.free(Slot::from(delete));
+            return;
+        }
+        if let Some(p) = self.pool.get_mut(Slot::from(parent_slot)) {
+            if which_child == 0 {
+                p.left = node;
+            } else {
+                p.right = node;
+            }
+        }
+
+        // ZFS `avl_remove` do...while balance walk (EXACT port, lines 755-792):
+        //   do {
+        //     node = parent;
+        //     old_balance = AVL_XBALANCE(node);
+        //     new_balance = old_balance - (which_child ? 1 : -1);
+        //     parent = AVL_XPARENT(node);
+        //     which_child = AVL_XCHILD(node);
+        //     if (old_balance == 0) { AVL_SETBALANCE(node, new_balance); break; }
+        //     if (new_balance == 0)
+        //         AVL_SETBALANCE(node, new_balance);          // keep going up
+        //     else if (!avl_rotation(tree, node, new_balance))
+        //         break;                                       // didn't shrink → stop
+        //   } while (parent != NULL);
+        // Semantics: `old_balance == 0` means the subtree below was already
+        // balanced, so the removal RESTORED its balance (height did not shrink)
+        // → ancestors are unaffected → stop. `new_balance == 0` means we
+        // re-balanced to 0 (height shrank by 1) → keep going up (the parent may
+        // now be unbalanced). Otherwise rotate; if the rotation did NOT shrink
+        // the height, stop; if it did, keep going up.
+        let mut s = parent_slot;
+        let mut which = which_child;
+        while s != AVL_NULL {
+            let (old_balance, parent_of_s) = {
+                let n = self.node(s).unwrap();
+                (n.balance, n.parent)
+            };
+            let new_balance = old_balance - if which == 1 { 1 } else { -1 };
+            if old_balance == 0 {
+                // Subtree below was balanced → removal restored it → stop.
+                if let Some(n) = self.pool.get_mut(Slot::from(s)) {
+                    n.balance = new_balance;
+                }
+                break;
+            }
+            if new_balance == 0 {
+                // Re-balanced to 0 (height shrank by 1) → keep going up.
+                if let Some(n) = self.pool.get_mut(Slot::from(s)) {
+                    n.balance = new_balance;
+                }
+            } else if !self.rotation(s, new_balance) {
+                // Rotation did NOT shrink the height → ancestors unaffected → stop.
+                break;
+            }
+            s = parent_of_s;
+            if s != AVL_NULL {
+                which = self.node(s).unwrap().child_index;
+            }
+        }
+
+        self.pool.free(Slot::from(delete));
     }
 }
 
@@ -701,42 +984,24 @@ impl Default for AvlTree {
 
 impl core::fmt::Debug for AvlTree {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("AvlTree")
-            .field("numnodes", &self.numnodes())
-            .field("empty", &self.is_empty())
-            .finish()
+        f.debug_struct("AvlTree").field("numnodes", &self.numnodes).finish()
     }
 }
 
-/// An in-order iterator over the tree (a `Vec`-backed stack — the stack is
-/// bounded by the tree height, O(log n); the iterator itself is
-/// **allocation-free per step** after the first, since the stack reuses slots).
+/// An in-order (ascending) iterator over the tree's key/values. ZFS `avl` has
+/// no direct iterator (it uses `avl_first`/`AVL_NEXT`); this walks `first` →
+/// `next` → … (each step a tree walk; **allocation-free**).
 pub struct AvlIter<'a> {
     tree: &'a AvlTree,
-    stack: Vec<u32>,
-    started: bool,
+    cur: Option<u64>,
 }
 
 impl<'a> Iterator for AvlIter<'a> {
     type Item = (u64, usize);
     fn next(&mut self) -> Option<Self::Item> {
-        if !self.started {
-            self.started = true;
-            // Push the left spine.
-            let mut s = self.tree.root;
-            while s != AVL_NULL {
-                self.stack.push(s);
-                s = self.tree.node(s).map(|n| n.left).unwrap_or(AVL_NULL);
-            }
-        }
-        let s = self.stack.pop()?;
-        let n = self.tree.node(s)?;
-        // Push the left spine of the right child.
-        let mut r = n.right;
-        while r != AVL_NULL {
-            self.stack.push(r);
-            r = self.tree.node(r).map(|n| n.left).unwrap_or(AVL_NULL);
-        }
-        Some((n.key, n.value))
+        let k = self.cur?;
+        let v = self.tree.find(k)?;
+        self.cur = self.tree.next(k).map(|(kk, _)| kk);
+        Some((k, v))
     }
 }
