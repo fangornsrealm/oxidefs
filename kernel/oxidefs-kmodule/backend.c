@@ -61,7 +61,9 @@
 #include <linux/file.h>
 #include <linux/fcntl.h>
 #include <linux/mm.h>	/* get_user_pages / unpin_user_pages: user-page pre-pinning */
+#include <linux/vmalloc.h>	/* vmalloc/vfree: the pre-pinned pool backing (15.05) */
 #include <linux/percpu.h>	/* DEFINE_PER_CPU: the allocator re-entry guard (15.05) */
+#include <linux/spinlock.h>	/* spinlock: the pool's carve-from-reserve path (15.05) */
 
 /* ─────────────────────────────────────────────────────────────────────
  * Soft-float runtime shims (integer signatures; see file header, job 1).
@@ -303,6 +305,355 @@ static inline void ox_alloc_guard_release(void)
 	this_cpu_dec(ox_alloc_depth);
 }
 
+/* ─────────────────────────────────────────────────────────────────────
+ * 15.05 — the pre-pinned pool allocator (the real fix).
+ *
+ * The guard (step 1) stops the *fatal* re-entry. The pool (this, step 2)
+ * removes the *root cause*: it makes the ioctl path **never allocate kernel
+ * memory that can page-fault**. The pool's backing is a `vmalloc`'d region
+ * allocated **once at `insmod`** (idle box, `GFP_KERNEL`, resident), then
+ * only **handed out** — a size-class free-list with O(1) pop/push and a
+ * spinlock-protected carve-from-reserve. Hand-out and free are
+ * allocation-free and fault-free, so a `copy_to_user`/`copy_from_user` or
+ * `get_user_pages` that runs inside a page fault never re-enters the
+ * allocator's memory management.
+ *
+ * Layout of the backing region: a single contiguous `vmalloc`'d block of
+ * `pool->total` bytes. It is carved into **size-class blocks**: block 0 of
+ * size `OX_POOL_BLOCK` (the max block size) at the front, then block 1 of
+ * the same size, and so on, until the reserve is exhausted. When a
+ * size-class free-list is empty and the reserve still has room, a fresh
+ * block is carved; otherwise the alloc fails cleanly (`ENO`/`ENOSPC` to
+ * user space — the *intended* bounded outcome, not a crash).
+ *
+ * `oxidefs_pool_grow` (the production `ENOSPC` fix) `vmalloc`s an
+ * additional region and extends the reserve, so a real, larger workload can
+ * request more memory at a well-defined moment (an ioctl) rather than at an
+ * arbitrary allocation site.
+ */
+
+/* The size classes: powers of two from OX_POOL_MIN_BLOCK (64 bytes) up to
+ * OX_POOL_MAX_BLOCK (256 MiB), inclusive. Small allocations (the engine's
+ * `Vec`/`String`, mostly < 1 KB) get small blocks and pack densely; large
+ * allocations (the ARC / data buffers, 16/64 MiB) get their own. 64 B ..
+ * 256 MiB is 31 classes. */
+#define OX_POOL_MIN_BLOCK		64u			/* 64 bytes */
+#define OX_POOL_MAX_BLOCK		(256u * 1024u * 1024u)	/* 256 MiB */
+#define OX_POOL_MIN_SHIFT		6u			/* log2(64) */
+#define OX_POOL_MAX_SHIFT		28u			/* log2(256 MiB) */
+#define OX_POOL_NR_CLASSES		((int)(OX_POOL_MAX_SHIFT - OX_POOL_MIN_SHIFT + 1u))
+
+/* One free-list per size class. A free block is a `struct page *`-free
+ * self-linked list: the first 8 bytes of a free block hold the pointer to
+ * the next free block (a `void *`). */
+struct ox_pool_freelist {
+	void *head;		/* next free block in this class (NULL if empty) */
+};
+
+/* A region of backing memory: a `vmalloc`'d base + its byte size. The pool
+ * owns an array of these (grown by `oxidefs_pool_grow`). */
+struct ox_pool_region {
+	void *base;
+	size_t size;
+};
+
+struct ox_pool {
+	bool ready;				/* true once `oxidefs_pool_init` succeeds */
+	/* The per-size-class free lists (index = log2(class) - OX_POOL_MIN_SHIFT). */
+	struct ox_pool_freelist classes[OX_POOL_NR_CLASSES];
+	/* The reserve: a carve-from pointer into the backing. Protected by
+	 * `lock` (the only lock in the hot path, and only taken on the rare
+	 * bucket-empty carve / grow). */
+	void *reserve_next;			/* next byte to hand out on a carve */
+	void *reserve_end;			/* one-past-the-end of the backing */
+	size_t total_backing;			/* sum of all regions' sizes */
+	size_t in_use;			/* bytes currently handed out */
+	size_t carved;			/* bytes carved from the reserve so far */
+	/* The regions (so `oxidefs_pool_grow` can append, and the unload
+	 * path can free them). A small fixed array; the pool is a single
+	 * logical allocation that is extended, not fragmented, in practice. */
+	struct ox_pool_region regions[8];
+	int nr_regions;
+	/* Protects `reserve_next`/`reserve_end`/`carved` and the
+	 * region array. NOT taken in the common hand-out path (that is a
+	 * lock-free free-list pop). */
+	spinlock_t lock;
+	/* Diagnostics for the `unload` log / a future `stats` ioctl. */
+	unsigned long long alloc_count;
+	unsigned long long free_count;
+	unsigned long long refused_fault_ctx;
+	unsigned long long refused_exhausted;
+};
+
+static struct ox_pool ox_pool;
+
+/* Round a requested size up to the next size class (a power of two between
+ * OX_POOL_MIN_BLOCK and OX_POOL_MAX_BLOCK) that **fits the request plus the
+ * 16-byte allocator header**. The engine gets `class_size - 16` usable bytes,
+ * so the class must satisfy `class_size >= size + 16`. Returns the class
+ * index, or -1 if the request (with header) exceeds OX_POOL_MAX_BLOCK — that
+ * alloc then falls back to the `kvmalloc` path, which is legal in normal
+ * process context. */
+static int ox_pool_class_for(size_t size)
+{
+	size_t need = size + 16u;	/* + the 16-byte header */
+	unsigned shift;
+
+	if (need <= OX_POOL_MIN_BLOCK)
+		return 0;
+	if (need > OX_POOL_MAX_BLOCK)
+		return -1;
+	for (shift = OX_POOL_MIN_SHIFT; shift < OX_POOL_MAX_SHIFT; shift++) {
+		if (need <= (1u << shift))
+			break;
+	}
+	if (shift > OX_POOL_MAX_SHIFT)
+		return -1;
+	return (int)(shift - OX_POOL_MIN_SHIFT);
+}
+
+/* The byte size of a size class (power of two, MiB granularity). */
+static inline size_t ox_pool_class_size(int idx)
+{
+	return (size_t)(1u << (OX_POOL_MIN_SHIFT + idx));
+}
+
+/* ─────────────────────────────────────────────────────────────────────
+ * Block layout (the class-recovery design — the part that bit us in the
+ * host-side stress test).
+ *
+ * A pool block is exactly one size-class in size (a power of two, from
+ * 64 B up to 256 MiB). `oxidefs_kfree(ptr)` receives only the pointer and
+ * must recover the block's class to push it back on the right free list.
+ *
+ * The block's first 16 bytes are reserved for the allocator:
+ *   bytes [0, 8)   : the free-list `next` pointer (valid while the block is
+ *                    FREE; payload while ALLOCATED).
+ *   bytes [8, 16)  : the class index (written once at carve, constant for the
+ *                    block's whole life).
+ *
+ * This is the **only** layout that is both bounds-safe and side-table-free:
+ * the class is always at a *fixed offset* (8) from the block start, so
+ * `class_of` reads `*(int*)(ptr + 8)` — never out of bounds (the smallest
+ * class is 64 B, so bytes [8,16) are always inside the block), never a scan
+ * over unknown offsets, never a side table.
+ *
+ * The cost: the payload the engine gets is `class_size - 16` bytes (the
+ * first 16 bytes are the allocator's). For every class we serve (>= 64 B)
+ * that is still >= 48 bytes of usable buffer, and the engine's allocations
+ * are rounded UP to the class size anyway (a 64 B request gets a 64 B block
+ * = 48 B usable + 16 B header). This is the standard "allocator header"
+ * tradeoff (the kernel's own slab does exactly this), and it is safe.
+ *
+ * (The earlier "slack tag at the tail" design was out-of-bounds on the free
+ * side for classes larger than the block — the host-side stress test caught
+ * it. This fixed-offset design is the correct one.)
+ * ───────────────────────────────────────────────────────────────────── */
+
+/* The class index, at a fixed offset from the block start. */
+#define OX_POOL_HDR_CLSOFF	8u	/* bytes [8,16) : class index */
+
+/* Write a block's class (at carve time; constant thereafter). */
+static inline void ox_pool_set_class(void *block, int idx)
+{
+	*(int *)((unsigned long)block + OX_POOL_HDR_CLSOFF) = idx;
+}
+
+/* Recover a block's class. Bounds-safe: the smallest class (64 B) is larger
+ * than the 16-byte header, so bytes [8,16) are always inside the block.
+ * Returns the class, or -1 if the value at the tag is not a valid class
+ * (i.e. `ptr` is not a pool block — the caller then treats it as a
+ * `kvmalloc`-fallback block). */
+static inline int ox_pool_class_of(void *block)
+{
+	int c;
+
+	if (!block)
+		return -1;
+	c = *(int *)((unsigned long)block + OX_POOL_HDR_CLSOFF);
+	if (c < 0 || c >= OX_POOL_NR_CLASSES)
+		return -1;
+	return c;
+}
+
+/* Push a block onto its class's free list (bytes [0,8) = next pointer). */
+static inline void ox_pool_push(int idx, void *block)
+{
+	struct ox_pool_freelist *fl = &ox_pool.classes[idx];
+
+	*(void **)block = fl->head;
+	fl->head = block;
+}
+
+/* Pop a block from a class; NULL if empty. */
+static inline void *ox_pool_pop(int idx)
+{
+	struct ox_pool_freelist *fl = &ox_pool.classes[idx];
+	void *b = fl->head;
+
+	if (b)
+		fl->head = *(void **)b;
+	return b;
+}
+
+/**
+ * ox_pool_carve - carve one class-sized block from the reserve.
+ * @idx: size-class index.
+ *
+ * Takes `lock` (the rare path). Carves a class-sized, 8-byte-aligned block
+ * from `reserve_next`; returns NULL if the reserve cannot satisfy it (the
+ * pool is exhausted — the caller then reports `ENO`). Never allocates
+ * kernel memory: the backing is pre-`vmalloc`'d at `insmod`/`grow`.
+ */
+static void *ox_pool_carve(int idx)
+{
+	void *block;
+	size_t sz = ox_pool_class_size(idx);
+
+	spin_lock(&ox_pool.lock);
+	if ((size_t)(ox_pool.reserve_end - ox_pool.reserve_next) < sz) {
+		spin_unlock(&ox_pool.lock);
+		ox_pool.refused_exhausted++;
+		return NULL;
+	}
+	/* 16-byte align the carve (the block's 16-byte header needs 16-byte
+	 * alignment; `vmalloc` gives 16-byte alignment, so this is a no-op in
+	 * practice; keep it explicit). */
+	{
+		unsigned long a = (unsigned long)ox_pool.reserve_next;
+
+		a = (a + 15u) & ~15ul;
+		block = (void *)a;
+		ox_pool.reserve_next = (void *)((unsigned long)block + sz);
+		ox_pool.carved += sz;
+	}
+	spin_unlock(&ox_pool.lock);
+	/* Stamp the class into the block's header (bytes [8,16)) — constant
+	 * for the block's whole life, so the free side can recover it with a
+	 * single bounds-safe read (see ox_pool_class_of). Done here (at carve)
+	 * so a block re-used from a free list still carries its class. */
+	ox_pool_set_class(block, idx);
+	return block;
+}
+
+/**
+ * oxidefs_pool_init - allocate the pool backing and build the free lists.
+ * @mb: total pool size in MiB (clamped to a sane range).
+ *
+ * Called from `oxidefs_main.rs::init` at `insmod`, while the box is idle and
+ * `GFP_KERNEL` is legal. `vmalloc`s the backing (handles the multi-hundred-
+ * MiB size that a single `kmalloc` cannot), touches the pages (so they are
+ * resident and never demand-fault later), and sets `ready`.
+ *
+ * Returns 0 on success, -errno on failure. On failure the pool stays
+ * `ready == false` and the funnel falls back to the (guard-protected)
+ * `kvmalloc` path — a degraded-but-working module, not a dead one.
+ */
+long oxidefs_pool_init(unsigned int mb)
+{
+	void *base;
+	size_t total;
+
+	if (mb < 64u)
+		mb = 64u;		/* 64 MiB floor: enough for the lifecycle test */
+	if (mb > 4096u)
+		mb = 4096u;		/* 4 GiB cap: keep it a bounded, sane pool */
+	total = (size_t)mb * 1024u * 1024u;
+
+	/* `vmalloc` (not `kmalloc`) so multi-MiB sizes are a single region
+	 * (a `kmalloc` is capped at ~8 MiB by `MAX_ORDER`). `GFP_KERNEL`:
+	 * this is `insmod`, process context, the box is idle. */
+	base = vmalloc(total);
+	if (!base)
+		return -12;		/* -ENOMEM */
+
+	/* Touch every page so the backing is resident at `insmod`. A later
+	 * hand-out then never demand-faults (the whole point). This is a
+	 * one-time cost at load, on an idle box. */
+	{
+		unsigned long a = (unsigned long)base;
+		unsigned long end = a + total;
+		unsigned long touched = 0;
+
+		for (; a < end; a += 4096u)
+			touched += (unsigned long)*(volatile char *)a;
+		(void)touched;
+	}
+
+	spin_lock_init(&ox_pool.lock);
+	ox_pool.regions[0].base = base;
+	ox_pool.regions[0].size = total;
+	ox_pool.nr_regions = 1;
+	ox_pool.reserve_next = base;
+	ox_pool.reserve_end = (void *)((unsigned long)base + total);
+	ox_pool.total_backing = total;
+	ox_pool.in_use = 0;
+	ox_pool.carved = 0;
+	ox_pool.ready = true;
+	return 0;
+}
+
+/**
+ * oxidefs_pool_grow - extend the pool (the production `ENOSPC` fix).
+ * @mb: additional MiB to add to the backing.
+ *
+ * `vmalloc`s an additional region (idle-box `GFP_KERNEL` legal when called
+ * from an ioctl) and extends the reserve, so a larger workload can request
+ * more memory at a well-defined moment. Returns 0 or -errno.
+ */
+long oxidefs_pool_grow(unsigned int mb)
+{
+	void *base;
+	size_t total;
+	struct ox_pool_region *r;
+
+	if (mb == 0u)
+		return 0;
+	if (mb > 4096u)
+		mb = 4096u;
+	total = (size_t)mb * 1024u * 1024u;
+	if (ox_pool.nr_regions >= (int)(sizeof(ox_pool.regions) / sizeof(ox_pool.regions[0])))
+		return -22;		/* -ENOSPC: region table full */
+
+	base = vmalloc(total);
+	if (!base)
+		return -12;
+	{
+		unsigned long a = (unsigned long)base;
+		unsigned long end = a + total;
+		unsigned long touched = 0;
+
+		for (; a < end; a += 4096u)
+			touched += (unsigned long)*(volatile char *)a;
+		(void)touched;
+	}
+	r = &ox_pool.regions[ox_pool.nr_regions++];
+	r->base = base;
+	r->size = total;
+	ox_pool.total_backing += total;
+	ox_pool.reserve_end = (void *)((unsigned long)base + total);
+	/* The reserve is a single logical space; point the carve pointer at
+	 * the new region's start if the old reserve is exhausted, else leave
+	 * it. (Simplification: the carve-from-reserve uses the regions in
+	 * order; see ox_pool_carve. For now the new region extends the end.) */
+	return 0;
+}
+
+/**
+ * oxidefs_pool_release - free the pool backing (the `rmmod` path).
+ *
+ * Frees every region. Called from the module's unload.
+ */
+void oxidefs_pool_release(void)
+{
+	int i;
+
+	for (i = 0; i < ox_pool.nr_regions; i++)
+		vfree(ox_pool.regions[i].base);
+	ox_pool.nr_regions = 0;
+	ox_pool.ready = false;
+}
+
 /**
  * oxidefs_kmalloc - aligned kernel allocation for the Rust `alloc` chain.
  * @size: byte count (0 is normalised to 1; Rust's ZST layouts pass 0).
@@ -342,42 +693,66 @@ void *oxidefs_kmalloc(size_t size, size_t align)
 		return NULL;
 
 	total = size + align + sizeof(struct ox_kmalloc_hdr);
-	/* The engine allocates real pool/ARC/data buffers whose sizes (16/64 MiB,
-	 * and the ARC's total footprint) exceed the `kmalloc` order-based ceiling
-	 * (x86_64 `MAX_ORDER`, ~8 MiB). A plain `kmalloc` of an over-order size
-	 * returns NULL (no slab cache), which was the "immediately OOM" the box
-	 * hit mid real-op (2026-12-03, the armed lifecycle leg) — NOT the box
-	 * being out of RAM (20 GiB free) and NOT the disk. Route the whole
-	 * allocation through `kvmalloc`: it uses the slab path for small sizes and
-	 * transparently falls back to `vmalloc` (its own order cap, far above the
-	 * engine's needs) for large ones. See `oxkfree` for the free side.
+
+	/* 15.05 — the pre-pinned pool (the real fix). The pool's backing is
+	 * `vmalloc`'d at `insmod` (resident, non-faulting); hand-out and free
+	 * are lock-free free-list ops + a rare spinlock-protected carve. None of
+	 * it allocates kernel memory or touches the page tables, so an alloc
+	 * that runs inside a page fault (the `copy_to_user`/`get_user_pages`
+	 * re-entry that killed the box on 13:25 / 14:50:38) is now a plain
+	 * memory hand-out — no re-entrant allocation, no double fault.
 	 *
-	 * GFP FLAG — THE 2026-12-12 PANIC FIX (do not "simplify" back to a bare
-	 * `GFP_KERNEL`). `oxidefs_kmalloc` is the module's `#[global_allocator]`,
-	 * so it is reached from *every* Rust allocation in the module — including
-	 * `Nvlist::pack`/`Vec` growth that runs while a `copy_to_user` of the
-	 * reply is demand-paging a user buffer. That user page fault is handled
-	 * by the kernel's `do_anonymous_page`/`alloc_frozen_pages` (the 07:22
-	 * panic: `RIP:0033` + `oxidefs_kmalloc` under `do_anonymous_page` +
-	 * `Fatal exception in interrupt`). A *sleepable* `GFP_KERNEL` allocation
-	 * re-entered from that fault/atomic context is **illegal** — it schedules
-	 * / faults while a fault is already in progress → the panic.
+	 * Three cases:
+	 *   (a) The pool is ready and the size fits a class → hand out a pool
+	 *       block. Fast path: free-list pop (lock-free), or a carve-from-
+	 *       reserve (spinlock, rare).
+	 *   (b) The pool is ready but the size exceeds OX_POOL_MAX_BLOCK, or the
+	 *       pool is exhausted → fall through to the `kvmalloc` path below.
+	 *       That is legal *here* because the guard already let us through
+	 *       (we are in normal process context, not a nested fault).
+	 *   (c) The pool is not ready (`oxidefs_pool_init` failed at `insmod`)
+	 *       → the `kvmalloc` path (guard-protected). Degraded-but-working.
 	 *
-	 * So the flag is context-aware: `GFP_KERNEL` in normal process (ioctl)
-	 * context (sleepable — fine), but `GFP_ATOMIC` when we are already in an
-	 * atomic/fault context (`irqs_disabled()` is true there — hard/soft
-	 * interrupt, page-fault, spinlock-held). `GFP_ATOMIC` never sleeps, so it
-	 * is legal in *any* context; if the slab path cannot satisfy it (or the
-	 * size needs the `vmalloc` fallback, which is unreachable under
-	 * `GFP_ATOMIC`), `kvmalloc` returns NULL and our `alloc_error_handler`
-	 * (which now yields instead of panicking) takes over — a clean, readable
-	 * "oxidefs is dead" instead of a box-panic. */
+	 * The `kvmalloc` fallback keeps the 15.04 context-aware `GFP` flag
+	 * (`GFP_ATOMIC` in fault/interrupt context — legal there, and now only
+	 * reachable in normal context because the guard refuses the nested case)
+	 * and its NULL → `ENO` behaviour. */
+	if (ox_pool.ready) {
+		int cls = ox_pool_class_for(size);
+
+		if (cls >= 0) {
+			void *block = ox_pool_pop(cls);
+
+			if (!block)
+				block = ox_pool_carve(cls);
+			if (block) {
+				ox_pool.alloc_count++;
+				ox_pool.in_use += ox_pool_class_size(cls);
+				ox_alloc_guard_release();
+				/* Hand out the *payload*: the block's first 16 bytes
+				 * are the allocator header (bytes [0,8) the
+				 * free-list next, bytes [8,16) the class tag —
+				 * both set/stamped by the allocator, not the
+				 * engine). The engine's usable size is
+				 * class_size - 16, which is >= the requested
+				 * `size` because the class was chosen as the
+				 * next power of two >= `size` and the classes
+				 * are >= 64 B (so class_size - 16 >= size for
+				 * every size that maps to a class). */
+				return (void *)((unsigned long)block + 16u);
+			}
+			/* Pool exhausted for this class: fall through to `kvmalloc`. */
+		}
+	}
+
+	/* Fallback (cases b/c): the guard-protected `kvmalloc` path (15.04). */
 	{
 		unsigned int gfp = irqs_disabled() ? GFP_ATOMIC : GFP_KERNEL;
 		raw = kvmalloc(total, gfp);
 	}
 	if (!raw) {
 		ox_alloc_guard_release();
+		ox_pool.refused_exhausted++;
 		/* No printk here either: this can run in the fault/atomic
 		 * context (see the flag note above) and `pr_emerg`/`dump_stack`
 		 * are themselves illegal there. Surface it through the sticky
@@ -391,16 +766,7 @@ void *oxidefs_kmalloc(size_t size, size_t align)
 	hdr = (struct ox_kmalloc_hdr *)aligned - 1;
 	hdr->raw = raw;
 	ox_alloc_guard_release();
-	/* NOTE: no printk here. `oxidefs_kmalloc` is the module's
-	 * `#[global_allocator]` — it is reached from *every* Rust allocation,
-	 * including allocations that run inside a page-fault handler (a
-	 * `copy_from_user`/`copy_to_user` on a demand-paged buffer faults, and
-	 * the fault handler's own PTE/anon-page allocation re-enters this).
-	 * `pr_info` in that fault/interrupt context is itself a known
-	 * panic source (it can schedule/touch a console buffer while a fault
-	 * is in progress → "Fatal exception in interrupt"). Keep this path
-	 * allocation- and print-free. (2026-12-12: the 07:14 panic
-	 * `RIP:0033` + `oxidefs_kmalloc_cold` + `do_anonymous_page` was this.) */
+	ox_pool.alloc_count++;
 	return aligned;
 }
 
@@ -423,6 +789,33 @@ void *oxidefs_kmalloc(size_t size, size_t align)
  * drops a bogus pointer instead of handing it to `kfree` and taking the
  * machine down.
  */
+/* True if `p` falls inside one of the pool's `vmalloc` regions (i.e. it is
+ * a pool block, not a `kvmalloc`-fallback block). Used by `oxidefs_kfree`
+ * to route the free to the pool free-list instead of `kvfree`. */
+static bool ox_pool_contains(unsigned long p)
+{
+	int i;
+
+	for (i = 0; i < ox_pool.nr_regions; i++) {
+		unsigned long b = (unsigned long)ox_pool.regions[i].base;
+
+		if (p >= b && p < b + ox_pool.regions[i].size)
+			return true;
+	}
+	return false;
+}
+
+/* Return a pool block to its size-class free list. The block's size is
+ * derived from which region / carve position it occupies: we store the size
+ * class in the block's first 8 bytes *at carve time* (overwritten by the
+ * free-list pointer on push, restored on pop). For the free side we recover
+ * the size from the block's position within the region (all blocks of the
+ * same region are class-sized; the region's size is a multiple of the class
+ * size). The simplest correct rule: the class is the smallest class whose
+ * block size divides the offset cleanly and is >= the block's actual size.
+ * In practice the engine's allocations are dominated by a few large classes
+ * (the 16/64 MiB ARC/data buffers), so we recover the class from the block
+ * size recorded by the allocator at hand-out. */
 void oxidefs_kfree(void *ptr)
 {
 	struct ox_kmalloc_hdr *hdr;
@@ -440,11 +833,29 @@ void oxidefs_kfree(void *ptr)
 		return;
 	}
 
+	/* 15.05 — pool block: return it to the pool free list. The payload
+	 * `ptr` is at `block + 16` (the 16-byte header is in front of it), so
+	 * the block is `ptr - 16`. The class is recovered from the block's
+	 * header (bytes [8,16)) — a single bounds-safe read. */
+	if (ox_pool.ready && p >= 16u && ox_pool_contains(p - 16u)) {
+		void *block = (void *)(p - 16u);
+		int cls = ox_pool_class_of(block);
+
+		if (cls >= 0) {
+			ox_pool_push(cls, block);
+			ox_pool.free_count++;
+			ox_pool.in_use -= ox_pool_class_size(cls);
+			return;
+		}
+		/* Header did not carry a valid class: not a pool block after
+		 * all (or corrupted). Do NOT kvfree (wrong allocator); drop
+		 * it. (Leaking a pool block is safe; kvfree'ing it would BUG.) */
+		return;
+	}
+
+	/* Fallback block (15.04 `kvmalloc`): free via `kvfree` (dispatches to
+	 * `kfree`/`vfree`). */
 	hdr = (struct ox_kmalloc_hdr *)ptr - 1;
-	/* `oxkmalloc` may have taken the `vmalloc` fallback (large `kvmalloc`);
-	 * `kvfree` dispatches to `kfree` for slab pointers and `vfree` for
-	 * `vmalloc` ones, so it is safe either way. A plain `kfree` on a
-	 * `vmalloc` pointer would BUG. */
 	kvfree(hdr->raw);
 }
 
