@@ -340,4 +340,15 @@ fn host_endian() -> u8 {
     }
 }
 
+// ── NvInput impl (so the dispatch handlers are generic over the input type) ──
+
+impl<'a> super::NvInput for BorrowedNvlist<'a> {
+    fn get_bool(&self, name: &str) -> Option<bool> {
+        self.get_bool(name)
+    }
+    fn get_string(&self, name: &str) -> Option<&str> {
+        self.get_string(name)
+    }
+}
+
 

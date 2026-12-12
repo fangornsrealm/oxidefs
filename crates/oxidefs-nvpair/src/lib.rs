@@ -62,6 +62,21 @@ use alloc::vec::Vec;
 pub mod borrowed;
 pub use borrowed::{BorrowedNvlist, BorrowedNvlistError};
 
+/// A **common getter interface** for nvlist inputs — implemented by both the
+/// owned [`Nvlist`] and the allocation-free [`BorrowedNvlist`]. The dispatch
+/// handlers are generic over this trait (they read the input with these
+/// getters), so they work with **either** input type: the owned `Nvlist`
+/// (the host / test / reply paths, where the allocs are legal or bounded) or
+/// the `BorrowedNvlist` (the kernel ioctl input decode — allocation-free, the
+/// box-panic fix). The handler **bodies** are unchanged (the getter names are
+/// identical); only the input type is generic.
+pub trait NvInput {
+    /// Get a `DATA_TYPE_BOOLEAN` pair (its presence is `true`).
+    fn get_bool(&self, name: &str) -> Option<bool>;
+    /// Get a `DATA_TYPE_STRING` pair as a `&str`.
+    fn get_string(&self, name: &str) -> Option<&str>;
+}
+
 // ─────────────────────────────────────────────────────────────────────
 // Wire-format constants
 // ─────────────────────────────────────────────────────────────────────
@@ -875,6 +890,19 @@ impl Nvlist {
         // always big-endian and endianness-independent.
         let (nvl, _next) = xdr_decode_nvlist_body(buf, 4)?;
         Ok(nvl)
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// NvInput impl for the owned Nvlist (delegates to the inherent getters)
+// ─────────────────────────────────────────────────────────────────────
+
+impl NvInput for Nvlist {
+    fn get_bool(&self, name: &str) -> Option<bool> {
+        self.get_bool(name)
+    }
+    fn get_string(&self, name: &str) -> Option<&str> {
+        self.get_string(name)
     }
 }
 

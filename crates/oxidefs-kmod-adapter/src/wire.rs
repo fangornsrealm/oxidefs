@@ -49,7 +49,16 @@
 
 use oxidefs_core::cabi::ZfsCmd;
 use oxidefs_core::{Error, OxideResult};
-use oxidefs_nvpair::{Nvlist, NvpairError};
+use oxidefs_nvpair::{BorrowedNvlist, BorrowedNvlistError, Nvlist, NvpairError};
+
+/// A valid empty native nvlist (16 bytes: the 12-byte header — encoding 0,
+/// endian little-endian (1), version 0, nvflag 0 — plus the 4-byte trailing
+/// NUL pair terminator `nvp_size == 0`). Used for the "no input"
+/// (`zc_nvlist_src_size == 0`) state of [`ZfsCmdWire::src_nvlist_view`] — a
+/// `BorrowedNvlist` needs a 12-byte header *plus* the NUL pair to `parse`;
+/// this static empty nvlist yields an empty view. (A `static` so it's
+/// allocation-free — no per-call buffer.)
+static EMPTY_NVLIST: [u8; 16] = [0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 
 #[cfg(feature = "no_std")]
 use alloc::vec::Vec;
@@ -282,6 +291,43 @@ impl ZfsCmdWire {
         }
         let bytes = read_user_bytes(self.nvlist_src(), size as usize)?;
         Nvlist::unpack(&bytes).map_err(|_e: NvpairError| Error::InvalidArgument)
+    }
+
+    /// Decode the packed source nvlist (`zc_nvlist_src` /
+    /// `zc_nvlist_src_size`) into an **allocation-free** [`BorrowedNvlist`]
+    /// (a view over the `zc_nvlist_src` buffer — no `Vec`, no `String`, no
+    /// `GFP_KERNEL`).
+    ///
+    /// # The box-panic fix (2026-12-12, 13:25 bluescreen)
+    ///
+    /// The owned [`src_nvlist`](Self::src_nvlist) decodes the input nvlist
+    /// into an owned `Nvlist` (a `String` per field) — a `GFP_KERNEL` alloc in
+    /// the ioctl (fault/atomic) context, which is illegal and panics the
+    /// kernel. `src_nvlist_view` returns a `BorrowedNvlist` (a view over the
+    /// user buffer, allocation-free) instead. The `'a` lifetime ties the view
+    /// to the `zc_nvlist_src` buffer (the user's ioctl argument, valid for the
+    /// duration of the ioctl), so the view is safe to use within the handler
+    /// and must be dropped before the buffer is released.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidArgument`] — `zc_nvlist_src_size` exceeds
+    ///   [`MAX_NVLIST_SRC_SIZE`], or the nvlist is malformed / unsupported.
+    pub fn src_nvlist_view<'a>(&'a self) -> OxideResult<BorrowedNvlist<'a>> {
+        let size = self.nvlist_src_size();
+        if size == 0 {
+            // An empty nvlist (no input) — a valid "no input" state. Use a
+            // static empty nvlist (header + NUL pair) so the view is
+            // allocation-free.
+            return BorrowedNvlist::parse(&EMPTY_NVLIST).map_err(|_| Error::InvalidArgument);
+        }
+        if size > MAX_NVLIST_SRC_SIZE as u64 {
+            return Err(Error::InvalidArgument);
+        }
+        // A view over the user buffer (no copy, no alloc). The buffer is the
+        // user's `zc_nvlist_src`, valid for the duration of the ioctl.
+        let buf = unsafe { core::slice::from_raw_parts(self.nvlist_src() as *const u8, size as usize) };
+        BorrowedNvlist::parse(buf).map_err(|_e: BorrowedNvlistError| Error::InvalidArgument)
     }
 
     /// Encode `nv` as a packed nvlist into the destination buffer
