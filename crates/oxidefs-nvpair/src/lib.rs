@@ -801,7 +801,22 @@ impl Nvlist {
     /// distinct on-disk layout from [`Nvlist::pack`], **not** merely an
     /// endianness swap (see the XDR wire-format notes below).
     pub fn pack_xdr(&self) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(64);
+        // Pre-size to the exact final length → one allocation, **no growth**.
+        //
+        // # Why this matters (2026-12-12 box-panic)
+        //
+        // This is the **XDR** encode used for **pool vdev labels**
+        // (`vdev_label.c`: `nvlist_pack(..., NV_ENCODE_XDR, ...)`), and it is
+        // the encode the `Spa::create` label-write path uses. Starting at
+        // `Vec::with_capacity(64)` and then *growing* (a re-entrant
+        // `RawVec::finish_grow` → the module's `#[global_allocator]` →
+        // `kvmalloc`) is the **innermost frame in the box panics** when
+        // reached during a user page-fault / perf-tick — a sleepable
+        // `GFP_KERNEL` allocation in that atomic/fault context is illegal and
+        // panics with `Fatal exception in interrupt` (user-space `RIP:0033`).
+        // Pre-sizing to the exact final length means `pack_xdr` allocates
+        // **once** and never grows.
+        let mut buf = Vec::with_capacity(4 + xdr_nvlist_body_size(self));
         // nvs_header: encoding, host_endian, 0, 0
         buf.push(NV_ENCODE_XDR);
         buf.push(host_endian());
@@ -1925,6 +1940,30 @@ fn xdr_decode_value(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xdr_pack_len_is_exact_no_growth() {
+        // `pack_xdr` must allocate `4 + xdr_nvlist_body_size(self)` bytes up
+        // front and never grow (2026-12-12 box-panic: the XDR encode is the
+        // label-write path; a growth is a re-entrant alloc that panics in a
+        // fault context). Verify the packed length == the pre-sized length.
+        let mut nvl = Nvlist::new();
+        nvl.set_u64("vdev_id", 0);
+        nvl.set_string("vdev_type", "disk");
+        let mut mirror = Nvlist::new();
+        mirror.set_string("path", "/dev/sda");
+        nvl.set_nvlist("mirror", mirror);
+        nvl.set_u64_array("children", &[0, 1]);
+        nvl.set_bool("online", true);
+        let packed = nvl.pack_xdr();
+        assert_eq!(packed.len(), 4 + xdr_nvlist_body_size(&nvl));
+        // And it must still round-trip.
+        let back = Nvlist::unpack_xdr(&packed).unwrap();
+        assert_eq!(back.get_u64("vdev_id"), Some(0));
+        assert_eq!(back.get_string("vdev_type"), Some("disk"));
+        assert_eq!(back.get_nvlist("mirror").unwrap().get_string("path"), Some("/dev/sda"));
+        assert_eq!(back.get_u64_array("children"), Some(&[0, 1][..]));
+    }
 
     #[test]
     fn empty_nvlist_roundtrip() {
