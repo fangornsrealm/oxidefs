@@ -94,3 +94,21 @@ bool oxidefs_enforce_secpolicy = 1;
 module_param_named(enforce_secpolicy, oxidefs_enforce_secpolicy, bool, 0644);
 MODULE_PARM_DESC(enforce_secpolicy,
 		 "Enforce CAP_SYS_ADMIN secpolicy on all ioctls (1 = default)");
+
+/* 15.05: the pre-pinned pool size in MiB (default 512). The pool backing is
+ * allocated at `insmod` (idle box, `GFP_KERNEL`), sized to this, and serves
+ * the engine's `Vec`/`String`/ARC/data-buffer allocations without ever
+ * allocating kernel memory in the ioctl path (the 13:25 / 14:50:38
+ * double-fault fix). Clamped to [64, 4096] by `oxidefs_pool_init`. */
+unsigned int oxidefs_pool_mb = 512;
+module_param_named(pool_mb, oxidefs_pool_mb, uint, 0644);
+MODULE_PARM_DESC(pool_mb,
+		 "OxideFS pre-pinned pool size in MiB (default 512; clamped 64..4096)");
+
+/* Stable accessor for the Rust side (the parameter variable is external, but
+ * the accessor keeps the FFI surface explicit and lets us apply the clamp
+ * default if needed). */
+unsigned int oxidefs_get_pool_mb(void)
+{
+	return oxidefs_pool_mb;
+}

@@ -104,6 +104,29 @@ extern "C" {
     /// One cooperative yield slice (cond_resched + msleep) for the OOM wait
     /// loop — see `oxidefs_yield_wait` in backend.c. Must not be inlined away.
     fn oxidefs_yield_wait();
+    /// Pin @len bytes of user memory at @addr so subsequent
+    /// `copy_from_user`/`copy_to_user` of those pages are fault-free (the
+    /// 13:25 box-panic fix). Returns 0 on success (the handle in @handle_out)
+    /// or a negative errno. See `oxidefs_pin_user_pages` in backend.c.
+    fn oxidefs_pin_user_pages(
+        addr: usize,
+        len: usize,
+        handle_out: *mut usize,
+    ) -> i64;
+    /// Release a pin taken by `oxidefs_pin_user_pages`. A 0 handle is a no-op.
+    fn oxidefs_unpin_user_pages(handle: usize) -> i64;
+    /// 15.05: allocate the pre-pinned pool backing (`@mb` MiB) at `insmod`,
+    /// while the box is idle and `GFP_KERNEL` is legal. Returns 0 on success
+    /// or a negative errno. See `oxidefs_pool_init` in backend.c.
+    fn oxidefs_pool_init(mb: u32) -> i64;
+    /// 15.05: extend the pool by `@mb` MiB (the production `ENOSPC` fix).
+    /// Called from an ioctl when the pool is exhausted. Returns 0 / -errno.
+    fn oxidefs_pool_grow(mb: u32) -> i64;
+    /// 15.05: free the pool backing (the `rmmod` path).
+    fn oxidefs_pool_release();
+    /// 15.05: the pool size (MiB) from the `pool_mb` module parameter
+    /// (default 512). Defined in params.c.
+    fn oxidefs_get_pool_mb() -> u32;
 }
 
 /// The module's global allocator: the `alloc` chain over the C shim.
@@ -418,6 +441,41 @@ fn wire_heap() -> alloc::boxed::Box<oxidefs_kmod_adapter::wire::ZfsCmdWire> {
     unsafe { alloc::boxed::Box::from_raw(p as *mut oxidefs_kmod_adapter::wire::ZfsCmdWire) }
 }
 
+/// A RAII guard for a pinned user-page range (the 13:25 box-panic fix).
+///
+/// `UserPinGuard::new` pins the user range; on drop it unpins. This is used
+/// around the engine dispatch so that the `copy_from_user`/`copy_to_user` of
+/// the *same* user pages are **fault-free** (the PTEs are present), which
+/// removes the re-entrant fault-context allocation that produced the 13:25
+/// "Fatal exception in interrupt" double fault. The guard is cheap when the
+/// pin is not taken (a 0 handle is a no-op unpin).
+struct UserPinGuard(usize);
+
+impl UserPinGuard {
+    /// Pin `len` bytes of user memory at `addr`. On failure, returns
+    /// `Err(negative errno)` and no pin is held. On success, the guard holds
+    /// the pin for its lifetime.
+    fn new(addr: usize, len: usize) -> Result<Self, i64> {
+        if addr == 0 || len == 0 {
+            return Ok(Self(0));
+        }
+        let mut handle: usize = 0;
+        let rc = unsafe { oxidefs_pin_user_pages(addr, len, &mut handle) };
+        if rc < 0 {
+            return Err(rc);
+        }
+        Ok(Self(handle))
+    }
+}
+
+impl Drop for UserPinGuard {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            unsafe { oxidefs_unpin_user_pages(self.0) };
+        }
+    }
+}
+
 /// The M2 engine path — the wire/nvlist transfer plus the `oxidefs-zfs`
 /// engine call.
 ///
@@ -467,12 +525,6 @@ fn engine_dispatch(name: &str, cmd: u32, arg: usize) -> Result<isize> {
         );
         return Err(compat::err::EINVAL);
     }
-    let mut src_buf = vec![0u8; src_size];
-    if src_size > 0 {
-        compat::uaccess::read_dyn(&mut src_buf, wire.nvlist_src() as usize)?;
-        wire.set_nvlist_src(src_buf.as_ptr() as u64, src_size as u64);
-    }
-
     // Reply nvlist (out): a kernel buffer of the user-declared capacity
     // (capped at the adapter's bound — the packed reply cannot exceed it, and
     // the cap keeps a user-declared size from driving an unbounded kernel
@@ -481,10 +533,43 @@ fn engine_dispatch(name: &str, cmd: u32, arg: usize) -> Result<isize> {
     let user_dst = wire.nvlist_dst();
     let dst_size = wire.nvlist_dst_size() as usize;
     let dst_cap = dst_size.min(oxidefs_kmod_adapter::wire::MAX_NVLIST_SRC_SIZE);
+
+    // ── 13:25 box-panic fix: pin the user pages NOW (process context) ─────
+    // Pin the src nvlist and the dst nvlist regions (and the wire struct,
+    // which is the user's `arg` and is written back at the end) so that the
+    // `copy_from_user`/`copy_to_user` of those pages — and the engine
+    // dispatch's own user-facing copies — are **fault-free**. The pin takes
+    // any needed page faults *here*, in the ioctl's process context, where
+    // they are legal and NOT nested inside a `do_user_addr_fault`. Without
+    // this, a `copy_to_user` demand-paging the reply while the engine's
+    // allocator (the kernel's `srs`, routed through our `#[global_allocator]`
+    // = `oxidefs_kmalloc`) re-enters in the fault context → "Fatal exception
+    // in interrupt" → double fault (the 13:25 bluescreen). The guards are
+    // dropped at the end of the function (after the write-back), on every
+    // path.
+    let src_pin = UserPinGuard::new(wire.nvlist_src() as usize, src_size)
+        .map_err(|rc| compat::err::from_errno(rc as i32))?;
+    let dst_pin = UserPinGuard::new(user_dst as usize, dst_cap)
+        .map_err(|rc| compat::err::from_errno(rc as i32))?;
+    // The wire struct (the user's `arg`) is written back at the end; pin it
+    // too so that write is fault-free. `arg` was already read once above
+    // (line ~443) — that read is before any engine alloc and is legal; this
+    // pin makes the *final* write-back fault-free.
+    let wire_pin = UserPinGuard::new(arg, ZFS_CMD_T_SIZE)
+        .map_err(|rc| compat::err::from_errno(rc as i32))?;
+
+    let mut src_buf = vec![0u8; src_size];
+    if src_size > 0 {
+        compat::uaccess::read_dyn(&mut src_buf, wire.nvlist_src() as usize)?;
+        wire.set_nvlist_src(src_buf.as_ptr() as u64, src_size as u64);
+    }
+
     let mut dst_buf = vec![0u8; dst_cap];
     if dst_cap > 0 {
         wire.set_nvlist_dst(dst_buf.as_ptr() as u64, dst_cap as u64);
     }
+    // (the pin guards `src_pin`/`dst_pin`/`wire_pin` are alive here and
+    // through the engine dispatch + the write-back below)
 
     // The engine call (the 16 implemented commands run; the registered rest
     // return `-ENOTSUP` below). `dispatch` returns `0` on success or the
@@ -636,6 +721,11 @@ impl Drop for EngineFree {
             }
             oxlog!(info, "unload: both slots freed\n");
         }
+        // 15.05: free the pre-pinned pool backing *last* (after the engine
+        // state that allocated from it is dropped). `oxidefs_pool_release`
+        // is a no-op if the pool never initialised.
+        unsafe { oxidefs_pool_release() };
+        oxlog!(info, "unload: pool released\n");
     }
 }
 
@@ -658,6 +748,29 @@ impl kernel::InPlaceModule for OxidefsModule {
     fn init(_module: &'static ThisModule) -> impl PinInit<Self, Error> {
         // NB: the kernel already prefixes the module name ("oxidefs:"), so
         // don't repeat it in the message.
+        //
+        // 15.05: allocate the pre-pinned pool *first*, while the box is idle
+        // and `GFP_KERNEL` is legal. The pool backs every engine allocation
+        // (the `Vec`/`String`/ARC/data buffers) without ever allocating
+        // kernel memory in the ioctl path — the root-cause fix for the
+        // 13:25 / 14:50:38 double faults. If the pool init fails, the module
+        // still loads (the funnel falls back to the guard-protected
+        // `kvmalloc` path), but we log it so the degradation is visible.
+        let pool_mb = unsafe { oxidefs_get_pool_mb() };
+        let pool_rc = unsafe { oxidefs_pool_init(pool_mb) };
+        if pool_rc == 0 {
+            oxlog!(
+                info,
+                "15.05: pre-pinned pool ready ({} MiB)\n",
+                pool_mb
+            );
+        } else {
+            oxlog!(
+                warn,
+                "15.05: pool init FAILED (rc={}); falling back to the guarded kvmalloc path\n",
+                pool_rc
+            );
+        }
         //
         // M2: allocate the module-lifetime engine state — the §2.6
         // `OxidefsContext` registry and the `OxidefsKernelBackend`
