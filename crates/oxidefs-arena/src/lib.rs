@@ -93,10 +93,11 @@
 extern crate alloc;
 use alloc::vec::Vec;
 
-// Phase 1 core. `avl` is the hardest structure (the intrusive AVL tree) and
-// is being rewritten against the BTreeMap oracle (see tests/avl.rs); it is
-// temporarily excluded until that rewrite compiles + passes. `fixed`, `list`,
-// `slab` are the no-growth primitives the engine needs first and are correct.
+// Phase 1 core. `fixed`/`list`/`slab` are the no-growth primitives (correct +
+// tested). `avl` is the slab-owned AVL tree (ZFS avl.h semantics) — its
+// rotation/removal logic is IN PROGRESS (4 of 9 oracle tests pass; the 5
+// failing tests in tests/avl.rs are the exact spec for the bug-fix). It is
+// excluded from the public API until those pass (the crate stays green).
 pub mod fixed;
 pub mod list;
 pub mod slab;

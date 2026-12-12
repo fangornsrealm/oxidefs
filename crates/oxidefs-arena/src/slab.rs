@@ -63,6 +63,36 @@ impl fmt::Display for SlabEmpty {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Slot(usize);
 
+impl Slot {
+    /// Construct a slot from a raw index (the `avl` tree's `u32` slot is
+    /// widened to a `usize` for the slab).
+    #[inline]
+    pub const fn new(idx: usize) -> Self {
+        Slot(idx)
+    }
+    /// The raw index of the slot (the `avl` tree narrows it back to a `u32`).
+    #[inline]
+    pub const fn as_usize(self) -> usize {
+        self.0
+    }
+}
+
+/// `u32` (the `avl` tree's slot type) → `Slot` (the slab's handle). This lets
+/// the `avl` tree write `slot.into()` / `Slot::from(slot)` for its `u32` slots.
+impl From<u32> for Slot {
+    #[inline]
+    fn from(s: u32) -> Self {
+        Slot(s as usize)
+    }
+}
+/// `Slot` → `u32` (the inverse; the `avl` tree narrows the slab handle back).
+impl From<Slot> for u32 {
+    #[inline]
+    fn from(s: Slot) -> Self {
+        s.as_usize() as u32
+    }
+}
+
 /// A **preallocated slab pool** of `T` (ZFS `kmem_cache` / `zfs_kmem`).
 ///
 /// `T: Default` (the arena is initialized with `T::default()`; the owner
