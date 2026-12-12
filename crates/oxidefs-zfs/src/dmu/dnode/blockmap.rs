@@ -151,7 +151,7 @@ impl Dnode {
             if !inner.bptree.contains(l, anc) {
                 inner.bptree.insert(l, anc, BlkPtr::ZERO);
             }
-            inner.dirty_records.insert((l, anc));
+            let _ = inner.dirty_records.insert((l, anc), ());
         }
     }
 }

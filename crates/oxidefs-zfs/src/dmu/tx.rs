@@ -77,6 +77,7 @@
 //! `no_std`-clean: `alloc` for the staged data, no `RefCell`, no `std`.
 
 use alloc::collections::BTreeMap;
+use oxidefs_arena::AvlTree;
 use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 
@@ -433,10 +434,10 @@ impl Tx {
             //    the ARC (the staged bytes come from the shared dnode —
             //    C `db_data`).
             for &(level, blkid) in &hold.writes {
-                dirty.insert((level, blkid));
+                let _ = dirty.insert((level, blkid), ());
                 // The full ancestor chain (a one-level tree has none).
                 for anc in dn.ancestor_chain(level, blkid) {
-                    dirty.insert(anc);
+                    let _ = dirty.insert(anc, ());
                 }
                 let data = dn
                     .staged_data(level, blkid)

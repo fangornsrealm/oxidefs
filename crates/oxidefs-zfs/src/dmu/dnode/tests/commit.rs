@@ -40,8 +40,8 @@ fn encrypted_block_reads_back_under_the_persisted_blkptr() {
         "the stored size is the ciphertext length (the MAC is in the blkptr)"
     );
 
-    let mut dirty = BTreeSet::new();
-    dirty.insert((0, 0));
+    let mut dirty = AvlTree::new(oxidefs_arena::u64_pair_compare);
+    let _ = dirty.insert((0, 0), ());
     dn.dnode_sync(&dirty, &mut sb, &arc, TXG, &rec).unwrap();
 
     // The serialized blkptr: the crypt bit is intact, the psize is the
@@ -606,7 +606,7 @@ fn free_all_collects_and_empties() {
     assert_eq!(sb.free_space(), free_after_write + 3 * DBLKSZ); // everything back
 
     // The zeroed sync.
-    let dirty: BTreeSet<(u64, u64)> = BTreeSet::new();
+    let dirty = AvlTree::new(oxidefs_arena::u64_pair_compare);
     dn.dnode_sync(&dirty, &mut sb, &arc, TXG, &rec).unwrap();
     assert_eq!(dn.phys().dn_nlevels, 0);
     assert_eq!(dn.phys().dn_nblkptr, 0);
@@ -684,7 +684,7 @@ fn reallocate_cancels_a_pending_free_gate() {
 
     // The next `dnode_sync` (a no-op record) must serialize the live
     // record — not zero it.
-    let dirty: BTreeSet<(u64, u64)> = BTreeSet::new();
+    let dirty = AvlTree::new(oxidefs_arena::u64_pair_compare);
     dn.dnode_sync(&dirty, &mut sb, &arc, TXG, &rec).unwrap();
     assert_eq!(
         dn.phys().dn_type,
@@ -718,7 +718,7 @@ fn free_range_holes_the_middle_block() {
     assert!(!dn.block(0, 2).unwrap().is_hole());
     // The extent survives: blocks 0 and 2 are still allocated.
     assert_eq!(dn.phys().dn_maxblkid, 2); // after resync
-    let dirty: BTreeSet<(u64, u64)> = BTreeSet::from([(0, 1)]);
+    let dirty = { let mut t = AvlTree::new(oxidefs_arena::u64_pair_compare); let _ = t.insert((0,1), ()); t };
     dn.dnode_sync(&dirty, &mut sb, &arc, TXG, &rec).unwrap();
     assert_eq!(dn.phys().dn_maxblkid, 2);
     assert!(dn.phys().blkptr(1).is_hole());
@@ -754,7 +754,7 @@ fn drain_of_a_bonus_dnode_syncs_to_c_empty_shape() {
     for (vdev, off, size) in &freed {
         sb.free_block(*vdev, *off, *size).unwrap();
     }
-    let dirty = BTreeSet::from([(0u64, 0u64)]);
+    let dirty = { let mut t = AvlTree::new(oxidefs_arena::u64_pair_compare); let _ = t.insert((0,0), ()); t };
     dn.dnode_sync(&dirty, &mut sb, &arc, TXG, &rec).unwrap();
 
     assert_eq!(dn.phys().dn_nlevels, 1, "C keeps the live dnode at level 1");
@@ -803,7 +803,7 @@ fn dnode_sync_freed_dnode_skips_blocks_and_zeroes_the_record() {
 
     // The sync (with a non-empty dirty set) must write nothing: the
     // record zeroes, the shared blocks survive on disk.
-    let dirty = BTreeSet::from([(0, 0u64), (0, 1), (0, 2)]);
+    let dirty = { let mut t = AvlTree::new(oxidefs_arena::u64_pair_compare); let _ = t.insert((0,0), ()); let _ = t.insert((0,1), ()); let _ = t.insert((0,2), ()); t };
     clone.dnode_sync(&dirty, &mut sb, &arc, TXG2, &rec).unwrap();
 
     assert_eq!(
@@ -836,7 +836,7 @@ fn dnode_sync_fresh_alloc_writes_the_record_only() {
     assert!(dn.is_fresh_alloc(TXG));
     let (mut sb, arc, rec) = pool();
     let writes_before = rec.writes().len();
-    let dirty: BTreeSet<(u64, u64)> = BTreeSet::new();
+    let dirty = AvlTree::new(oxidefs_arena::u64_pair_compare);
     dn.dnode_sync(&dirty, &mut sb, &arc, TXG, &rec).unwrap();
     assert_eq!(rec.writes().len(), writes_before, "no block I/O");
     assert_eq!(dn.phys().dn_type, ot::PLAIN_FILE_CONTENTS);

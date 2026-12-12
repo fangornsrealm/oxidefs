@@ -2,6 +2,7 @@
 //! Clone-mechanics tests.
 
 use super::common::*;
+use oxidefs_arena::AvlTree;
 use super::*;
 
 // -- clone mechanics (K5 D1/D2: C `dnode_sync_clone` / `dnode_block_*`) --
@@ -91,7 +92,7 @@ fn block_remapped_cows_a_regular_block() {
         .sync_block(0, 0, &data_a, &mut sb, &arc, TXG, &rec)
         .unwrap();
     origin
-        .dnode_sync(&BTreeSet::from([(0, 0)]), &mut sb, &arc, TXG, &rec)
+        .dnode_sync((&{ let mut t = AvlTree::new(oxidefs_arena::u64_pair_compare); let _ = t.insert((0,0), ()); t }), &mut sb, &arc, TXG, &rec)
         .unwrap();
     let shared = origin.block(0, 0).unwrap();
 
@@ -164,7 +165,7 @@ fn block_remapped_cows_an_embedded_lz4_block() {
         .unwrap();
     assert!(bp_a.is_embedded(), "the origin's block is embedded LZ4");
     origin
-        .dnode_sync(&BTreeSet::from([(0, 0)]), &mut sb, &arc, TXG, &rec)
+        .dnode_sync((&{ let mut t = AvlTree::new(oxidefs_arena::u64_pair_compare); let _ = t.insert((0,0), ()); t }), &mut sb, &arc, TXG, &rec)
         .unwrap();
     let origin_raw_before = origin.phys().blkptr(0).to_raw();
 

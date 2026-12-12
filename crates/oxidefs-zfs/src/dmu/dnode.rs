@@ -69,7 +69,8 @@
 //! shared state — no `RefCell`, no `std`.
 
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeMap;
+use oxidefs_arena::AvlTree;
 use alloc::vec::Vec;
 use core::mem;
 
@@ -631,7 +632,7 @@ struct Inner {
     staged: BTreeMap<(u64, u64), Vec<u8>>,
     /// The blocks this txg dirtied and that must (re)serialize at sync
     /// (the C `dn_dirty_records`).
-    dirty_records: BTreeSet<(u64, u64)>,
+    dirty_records: AvlTree<(u64, u64), ()>,
 }
 
 impl Inner {
@@ -646,7 +647,7 @@ impl Inner {
             tx_holds: 0,
             dirty: false,
             staged: BTreeMap::new(),
-            dirty_records: BTreeSet::new(),
+            dirty_records: AvlTree::new(oxidefs_arena::u64_pair_compare),
         }
     }
 }

@@ -119,7 +119,7 @@ mod avl_diagnostic2;
 mod avl_diagnostic3;
 // Phase 3 (avlspace) and Phase 2/3 (arc) are added in later steps.
 
-pub use avl::{AvlNode, AvlTree, Direction, u64_compare, AVL_AFTER, AVL_BEFORE};
+pub use avl::{AvlNode, AvlTree, Direction, u64_compare, u64_pair_compare, AVL_AFTER, AVL_BEFORE};
 pub use fixed::{CapacityExceeded, FixedString, FixedVec};
 pub use list::{List, ListNode};
 pub use slab::{SlabEmpty, SlabPool, Slot};

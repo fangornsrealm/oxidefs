@@ -1199,3 +1199,26 @@ impl<'a, K: Copy + Clone + Default + core::fmt::Debug, V: Copy + Clone + Default
         Some((k, v))
     }
 }
+
+/// The `(u64, u64)` pair compare (level first, then blkid — mirrors the
+/// dnode's dirty-record key order). The `AvlTree<(u64, u64), _>`'s
+/// `Compare<(u64, u64)>`.
+pub fn u64_pair_compare(a: &(u64, u64), b: &(u64, u64)) -> i32 {
+    match a.0.cmp(&b.0) {
+        core::cmp::Ordering::Equal => a.1.cmp(&b.1) as i32,
+        core::cmp::Ordering::Less => -1,
+        core::cmp::Ordering::Greater => 1,
+    }
+}
+
+impl<K: Copy + Clone + Default + core::fmt::Debug, V: Copy + Clone + Default> AvlTree<K, V> {
+    /// Remove all nodes (free every slot back to the slab). The tree becomes
+    /// empty (the `AvlTree::new` state).
+    pub fn clear(&mut self) {
+        // Reset the pool (every slot free) and clear the tree state. The
+        // arena's storage is preserved (no-growth).
+        self.pool.reset();
+        self.root = AVL_NULL;
+        self.numnodes = 0;
+    }
+}

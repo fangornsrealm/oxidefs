@@ -67,17 +67,17 @@ pub(super) fn write_n_blocks(
     arc: &ArcCache,
     rec: &Rec,
 ) -> OxideResult<()> {
-    let mut dirty = BTreeSet::new();
+    let mut dirty = AvlTree::new(oxidefs_arena::u64_pair_compare);
     for blkid in 0..n {
         let data: Vec<u8> = (0..DBLKSZ as u32)
             .map(|b| ((blkid * 7 + b as u64) & 0xFF) as u8)
             .collect();
         dn.alloc_block(0, blkid)?;
-        dirty.insert((0, blkid));
+        let _ = dirty.insert((0, blkid), ());
         // Every ancestor interior block (if the tree is promoted) must be
         // (re)serialized at sync — the full parent chain, not just level 1.
         for anc in dn.ancestor_chain(0, blkid) {
-            dirty.insert(anc);
+            let _ = dirty.insert(anc, ());
         }
         dn.sync_block(0, blkid, &data, sb, arc, TXG, rec)?;
     }

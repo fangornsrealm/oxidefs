@@ -2,6 +2,7 @@
 //! The commit path (C `dnode_sync` + `dbuf_write`).
 
 use alloc::boxed::Box;
+use oxidefs_arena::AvlTree;
 use alloc::vec;
 
 use super::*;
@@ -451,7 +452,7 @@ impl Dnode {
     /// - [`Error::NoSpaceLeft`] / the mapped ZIO error on a write failure.
     pub fn dnode_sync(
         &self,
-        dirty: &BTreeSet<(u64, u64)>,
+        dirty: &AvlTree<(u64, u64), ()>,
         sb: &mut DmuSuperblock,
         arc: &ArcCache,
         txg: Txg,
@@ -550,20 +551,16 @@ impl Dnode {
         let mut dirty = dirty.clone();
         let level0: Vec<u64> = dirty
             .iter()
-            .filter(|(l, _)| *l == 0)
-            .map(|(_, b)| *b)
+            .filter(|((l, _), _)| *l == 0)
+            .map(|((_, b), _)| b)
             .collect();
         for blkid in &level0 {
             for l in 1..=top {
                 let anc = Self::ancestor_of(*blkid, 0, l, indblkptrs64_exp);
-                dirty.insert((l, anc));
+                let _ = dirty.insert((l, anc), ());
             }
         }
-        // DEBUG
-        if std::env::var("DBG_DNODE_SYNC").is_ok() {
-            let l1: Vec<(u64,u64)> = dirty.iter().filter(|(l,_)| *l==1).cloned().collect();
-            eprintln!("DBG dnode_sync: top={} level0={} dirty_l1={:?}", top, level0.len(), l1);
-        }
+
         // Honor the dnode's own interior-block geometry (C `dn_indblkshift`):
         // each interior block it (re)serializes carries `indblkptrs` child
         // blkptrs (oxide's default shift 17 → 1024; a C-origin object at
@@ -592,9 +589,9 @@ impl Dnode {
             let maxblk = tree.level_maxblkid(level);
             for i in 0..=maxblk {
                 let dirty_child = (0..indblkptrs as u64).any(|j| {
-                    dirty.contains(&(level - 1, i * indblkptrs64 + j))
+                    dirty.find((level - 1, i * indblkptrs64 + j)).is_some()
                 });
-                let self_dirty = dirty.contains(&(level, i));
+                let self_dirty = dirty.find((level, i)).is_some();
                 if std::env::var("DBG_DNODE_SYNC").is_ok() && level >= 1 {
                     eprintln!("DBG loop: level={} i={} self_dirty={} dirty_child={}", level, i, self_dirty, dirty_child);
                 }

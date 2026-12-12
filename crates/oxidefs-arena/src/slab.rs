@@ -208,6 +208,17 @@ impl<T: Default + Clone> SlabPool<T> {
     pub fn in_use(&self) -> usize {
         self.in_use
     }
+    /// Reset the pool: every slot is free again, `in_use` = 0. The arena's
+    /// storage is preserved (no-growth). The free-list is rebuilt to the full
+    /// range.
+    pub fn reset(&mut self) {
+        let cap = self.arena.len();
+        self.free.clear();
+        for i in (0..cap).rev() {
+            self.free.push(Slot(i));
+        }
+        self.in_use = 0;
+    }
     pub fn is_empty(&self) -> bool {
         self.arena.is_empty()
     }

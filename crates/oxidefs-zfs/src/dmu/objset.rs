@@ -36,6 +36,7 @@
 //! hold refcount — no `RefCell`, no `std`.
 
 use alloc::boxed::Box;
+use oxidefs_arena::AvlTree;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -422,10 +423,10 @@ impl Objset {
         // The dirty set (the C `dn_dirty_records`): the data block, and its
         // full ancestor chain (the interior blocks a two-level tree has, and
         // the deeper chain once the tree promotes past two levels).
-        let mut dirty = BTreeSet::new();
-        dirty.insert((0, blkid));
+        let mut dirty = AvlTree::new(oxidefs_arena::u64_pair_compare);
+        let _ = dirty.insert((0, blkid), ());
         for anc in dn.ancestor_chain(0, blkid) {
-            dirty.insert(anc);
+            let _ = dirty.insert(anc, ());
         }
         dn.dnode_sync(&dirty, &mut *self.sb, arc, txg, executor)
             .map_err(|e| e)?;
@@ -916,7 +917,7 @@ impl Objset {
         // `write` / `free_range` paths use). The sync rewrites no interior
         // block (the claim allocates none): pure bookkeeping, no data movement.
         if claimed > 0 {
-            let empty: BTreeSet<(u64, u64)> = BTreeSet::new();
+            let empty = AvlTree::new(oxidefs_arena::u64_pair_compare);
             dn.dnode_sync(&empty, &mut *self.sb, arc, txg, executor)?;
             self.commit_dnode(objid, txg, arc, executor)?;
         }
@@ -1024,16 +1025,16 @@ impl Objset {
         // (`dnode_diduse_space` per freed block), so a fully freed
         // bonus-holding dnode (a drained space map) must read `dn_used == 0`
         // — and the stale interior blkptrs on a multi-level tree.
-        let mut dirty = BTreeSet::new();
+        let mut dirty = AvlTree::new(oxidefs_arena::u64_pair_compare);
         {
             let blksz = dn.dblksz();
             if blksz != 0 && len > 0 {
                 let first = off / blksz;
                 let last = (off + len - 1) / blksz;
                 for blkid in first..=last {
-                    dirty.insert((0, blkid));
+                    let _ = dirty.insert((0, blkid), ());
                     for anc in dn.ancestor_chain(0, blkid) {
-                        dirty.insert(anc);
+                        let _ = dirty.insert(anc, ());
                     }
                 }
             }
@@ -1269,10 +1270,10 @@ impl Objset {
         // embedded blkptr lives in the in-memory block map until this —
         // without it the durable record (`dn.phys()`) carries the old tail
         // and the block is lost on the next load.
-        let mut dirty = BTreeSet::new();
-        dirty.insert((0, blkid));
+        let mut dirty = AvlTree::new(oxidefs_arena::u64_pair_compare);
+        let _ = dirty.insert((0, blkid), ());
         for anc in dn.ancestor_chain(0, blkid) {
-            dirty.insert(anc);
+            let _ = dirty.insert(anc, ());
         }
         dn.dnode_sync(&dirty, &mut *self.sb, arc, txg, executor)?;
 
@@ -1556,7 +1557,7 @@ impl Objset {
     pub fn sync_dnode(
         &mut self,
         objid: u64,
-        dirty: &BTreeSet<(u64, u64)>,
+        dirty: &AvlTree<(u64, u64), ()>,
         arc: &ArcCache,
         txg: Txg,
         executor: &impl ZioExecutor,

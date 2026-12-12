@@ -59,12 +59,14 @@ impl Dnode {
     /// (C `dn_dirty_records` bookkeeping). Idempotent.
     pub fn mark_dirty_block(&self, level: u64, blkid: u64) {
         let mut inner = self.inner.lock();
-        inner.dirty_records.insert((level, blkid));
+        let _ = inner.dirty_records.insert((level, blkid), ());
     }
 
     /// The blocks marked dirty for the next sync (C `dn_dirty_records`).
+    /// Returns a clone (the AVL is `Clone`); the caller reads it
+    /// (`.find`/`.numnodes`) and passes it to [`Self::dnode_sync`].
     #[must_use]
-    pub fn dirty_records(&self) -> BTreeSet<(u64, u64)> {
+    pub fn dirty_records(&self) -> AvlTree<(u64, u64), ()> {
         self.inner.lock().dirty_records.clone()
     }
 
