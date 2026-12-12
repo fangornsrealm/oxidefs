@@ -55,6 +55,13 @@ use alloc::string::ToString;
 use alloc::vec;
 use alloc::vec::Vec;
 
+/// The **allocation-free, borrowed** nvlist view (the box-panic fix for the
+/// kernel ioctl path — see `15.03_NVLIST_BOX_PANIC.md`). The kernel input
+/// decode returns this instead of an owned `Nvlist` (which allocates a
+/// `String` per field — illegal in the ioctl fault/atomic context).
+pub mod borrowed;
+pub use borrowed::{BorrowedNvlist, BorrowedNvlistError};
+
 // ─────────────────────────────────────────────────────────────────────
 // Wire-format constants
 // ─────────────────────────────────────────────────────────────────────
@@ -2515,6 +2522,100 @@ mod tests {
             buf.extend_from_slice(&[0u8; 16]);
             assert!(Nvlist::unpack_xdr(&buf).is_err(), "dtype {dtype}");
         }
+    }
+
+    // ── BorrowedNvlist (the box-panic fix) round-trip vs the owned Nvlist ──
+    // The oracle: build an owned Nvlist, pack() it (the wire bytes), parse it
+    // with BorrowedNvlist::parse (allocation-free), and verify the getters
+    // match the owned Nvlist's getters. This proves the borrowed view reads
+    // the wire format identically to the owned decode (which allocates).
+
+    #[test]
+    fn borrowed_get_bool_matches_owned() {
+        let mut nvl = Nvlist::new();
+        nvl.set_bool("force", true);
+        nvl.set_bool("recursive", true);
+        nvl.set_bool("absent", true); // present = true
+        let packed = nvl.pack();
+        let borrowed = BorrowedNvlist::parse(&packed).expect("parse");
+        assert_eq!(borrowed.get_bool("force"), nvl.get_bool("force"));
+        assert_eq!(borrowed.get_bool("recursive"), nvl.get_bool("recursive"));
+        assert_eq!(borrowed.get_bool("missing"), nvl.get_bool("missing")); // None
+    }
+
+    #[test]
+    fn borrowed_get_string_matches_owned() {
+        let mut nvl = Nvlist::new();
+        nvl.set_string("path", "/dev/sda");
+        nvl.set_string("origin", "tank/origin");
+        nvl.set_string("empty", "");
+        let packed = nvl.pack();
+        let borrowed = BorrowedNvlist::parse(&packed).expect("parse");
+        assert_eq!(borrowed.get_string("path"), nvl.get_string("path"));
+        assert_eq!(borrowed.get_string("origin"), nvl.get_string("origin"));
+        assert_eq!(borrowed.get_string("empty"), nvl.get_string("empty"));
+        assert_eq!(borrowed.get_string("missing"), nvl.get_string("missing")); // None
+    }
+
+    #[test]
+    fn borrowed_get_u64_matches_owned() {
+        let mut nvl = Nvlist::new();
+        nvl.set_u64("prop", 42);
+        nvl.set_u64("max", u64::MAX);
+        nvl.set_u64("zero", 0);
+        let packed = nvl.pack();
+        let borrowed = BorrowedNvlist::parse(&packed).expect("parse");
+        assert_eq!(borrowed.get_u64("prop"), nvl.get_u64("prop"));
+        assert_eq!(borrowed.get_u64("max"), nvl.get_u64("max"));
+        assert_eq!(borrowed.get_u64("zero"), nvl.get_u64("zero"));
+        assert_eq!(borrowed.get_u64("missing"), nvl.get_u64("missing")); // None
+    }
+
+    #[test]
+    fn borrowed_get_u32_matches_owned() {
+        let mut nvl = Nvlist::new();
+        nvl.set_u32("vdev_id", 7);
+        let packed = nvl.pack();
+        let borrowed = BorrowedNvlist::parse(&packed).expect("parse");
+        assert_eq!(borrowed.get_u32("vdev_id"), nvl.get_u32("vdev_id"));
+        assert_eq!(borrowed.get_u32("missing"), nvl.get_u32("missing")); // None
+    }
+
+    #[test]
+    fn borrowed_mixed_types_all_match() {
+        // A realistic zfs_cmd_t-style input nvlist (the shape the kernel ioctl
+        // actually decodes — a handful of bool/string/u64 pairs).
+        let mut nvl = Nvlist::new();
+        nvl.set_bool("force", true);
+        nvl.set_bool("recursive", true);
+        nvl.set_string("name", "tank");
+        nvl.set_string("origin", "tank/snap1");
+        nvl.set_u64("txg", 12345);
+        nvl.set_u64("size", 1 << 30);
+        nvl.set_u32("vdev_id", 3);
+        let packed = nvl.pack();
+        let borrowed = BorrowedNvlist::parse(&packed).expect("parse");
+        // Every getter matches the owned oracle.
+        assert_eq!(borrowed.get_bool("force"), nvl.get_bool("force"));
+        assert_eq!(borrowed.get_bool("recursive"), nvl.get_bool("recursive"));
+        assert_eq!(borrowed.get_string("name"), nvl.get_string("name"));
+        assert_eq!(borrowed.get_string("origin"), nvl.get_string("origin"));
+        assert_eq!(borrowed.get_u64("txg"), nvl.get_u64("txg"));
+        assert_eq!(borrowed.get_u64("size"), nvl.get_u64("size"));
+        assert_eq!(borrowed.get_u32("vdev_id"), nvl.get_u32("vdev_id"));
+        assert_eq!(borrowed.len(), nvl.len());
+        assert!(borrowed.contains("name"));
+        assert!(!borrowed.contains("nope"));
+    }
+
+    #[test]
+    fn borrowed_rejects_malformed() {
+        // Too short (no nvlist header).
+        assert!(BorrowedNvlist::parse(&[0, 1, 2]).is_err());
+        // Wrong encoding.
+        let mut bad = [0u8; 24];
+        bad[0] = 1; // NV_ENCODE_XDR (unsupported)
+        assert!(BorrowedNvlist::parse(&bad).is_err());
     }
 }
 
