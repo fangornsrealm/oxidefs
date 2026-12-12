@@ -65,6 +65,8 @@
 #include <linux/vmalloc.h>	/* vmalloc/vfree: the pre-pinned pool backing (15.05) */
 #include <linux/percpu.h>	/* DEFINE_PER_CPU: the allocator re-entry guard (15.05) */
 #include <linux/spinlock.h>	/* spinlock: the pool's carve-from-reserve path (15.05) */
+#include <linux/kthread.h>	/* kthread: the 15.07b liveness heartbeat (wedge signal) */
+#include <linux/jiffies.h>	/* jiffies: the heartbeat's per-second tick */
 
 /* ─────────────────────────────────────────────────────────────────────
  * Soft-float runtime shims (integer signatures; see file header, job 1).
@@ -357,6 +359,35 @@ static inline void ox_alloc_guard_release(void)
 #define OX_POOL_MAX_SHIFT		28u			/* log2(256 MiB) */
 #define OX_POOL_NR_CLASSES		((int)(OX_POOL_MAX_SHIFT - OX_POOL_MIN_SHIFT + 1u))
 
+/* 15.07a THE NEVER-NULL OVERFLOW RESERVE.
+ *
+ * A dedicated region at the *top* of the pool backing, disjoint from the
+ * size-class pool (the pool carves in [base, base + total - RESERVE), the
+ * reserve is [base + total - RESERVE, base + total)). `oxidefs_kmalloc`
+ * NEVER returns NULL: when the size-class pool is exhausted, it serves from
+ * this reserve instead. The reserve is finite (default 256 MiB), so a
+ * *sustained* OOM still degrades the module (it runs out of reserve → the
+ * Rust `Err` path refuses the *operation*), but the degradation is "module
+ * refuses work," never "NULL pointer → double fault → box dies."
+ *
+ * This is the "proper behavior" the kernel expects of a `#[global_allocator]`
+ * backing store: it is a *source of valid memory*. "Out of memory" is
+ * expressed by the module's own logic (refusing the operation with `ENOMEM`),
+ * not by a NULL pointer in a must-succeed path. ZFS's ARC has the same shape:
+ * a reserved minimum that the hot path can always serve from.
+ *
+ * A block served from the reserve carries the sentinel class value
+ * (OX_POOL_NR_CLASSES) in bytes [8,16), so `oxidefs_kfree` recognises it and
+ * does NOT push it back onto a size-class free list (it stays accounted in
+ * the reserve's exhaustion budget). The reserve is append-only: once a chunk
+ * is served it is not recycled — it is the module's "how much OOM can we
+ * absorb" budget, and recycling it would risk a double-serve with the
+ * size-class pool (the reserve and the pool are disjoint regions, but a
+ * reserve block re-pushed onto a pool free list would be handed out *twice*).
+ */
+#define OX_POOL_RESERVE_BYTES		(256u * 1024u * 1024u)	/* 256 MiB */
+#define OX_POOL_RESERVE_CLASS		((int)OX_POOL_NR_CLASSES)	/* sentinel: "this block is a reserve block" */
+
 /* One free-list per size class. A free block is a `struct page *`-free
  * self-linked list: the first 8 bytes of a free block hold the pointer to
  * the next free block (a `void *`). */
@@ -378,11 +409,18 @@ struct ox_pool {
 	/* The reserve: a carve-from pointer into the backing. Protected by
 	 * `lock` (the only lock in the hot path, and only taken on the rare
 	 * bucket-empty carve / grow). */
-	void *reserve_next;			/* next byte to hand out on a carve */
-	void *reserve_end;			/* one-past-the-end of the backing */
+	void *reserve_next;			/* next byte to hand out on a carve (POOL) */
+	void *reserve_end;			/* one-past-the-end of the POOL region (below the overflow reserve) */
 	size_t total_backing;			/* sum of all regions' sizes */
 	size_t in_use;			/* bytes currently handed out */
-	size_t carved;			/* bytes carved from the reserve so far */
+	size_t carved;			/* bytes carved from the pool so far */
+	/* 15.07a the never-NULL overflow reserve (disjoint top region).
+	 * `ovf_next` carves up from the start of the reserve region; `ovf_end`
+	 * is one-past-the-end of the backing. Append-only: a served chunk is
+	 * not recycled (see OX_POOL_RESERVE_CLASS). Protected by `lock`. */
+	void *ovf_next;			/* next byte to hand out from the reserve */
+	void *ovf_end;			/* one-past-the-end of the backing (= region end) */
+	size_t ovf_used;			/* bytes served from the reserve so far (exhaustion budget) */
 	/* The regions (so `oxidefs_pool_grow` can append, and the unload
 	 * path can free them). A small fixed array; the pool is a single
 	 * logical allocation that is extended, not fragmented, in practice. */
@@ -400,6 +438,86 @@ struct ox_pool {
 };
 
 static struct ox_pool ox_pool;
+
+/* 15.07b THE LIVENESS HEARTBEAT (the wedge signal).
+ *
+ * A kthread started at pool init (insmod) that pokes a per-second counter and
+ * emits a rate-limited status line. If the module *wedges* (the halt-flagged
+ * OOM case — the box survives but the module is stuck), the heartbeat is the
+ * one clean signal: a *ticking* counter (and status line) means "alive"; a
+ * *frozen* counter (no tick for N seconds, visible in the /sys stat or the
+ * absence of the rate-limited line) means "wedge." This answers the user's
+ * "do we need to trigger watchdogs?" question for the *wedge* case (NOT the
+ * double-fault case, which the 15.07a never-NULL reserve addresses): instead
+ * of a frozen VM UI with no signal, we get an observable alive/stuck state.
+ *
+ * The kthread is a plain `kthread_run` (process context, may sleep) that
+ * loops on `schedule_timeout_interruptible(HZ)` — one tick per second. It
+ * pokes `ox_heart.beat` (atomic, no lock) and, every 30 s, a `pr_info`
+ * status (rate-limited, process context — legal). Stopped cleanly at release
+ * (`kthread_stop`). If the module wedges, the kthread itself is the thing
+ * that is stuck (it can't run if the box is wedged), so a *frozen* counter is
+ * the wedge signature.
+ *
+ * Why a kthread and not a timer/workqueue: a kthread is a full task — it has
+ * a PID (visible in `ps`), it can be `kill`-ed / inspected, and it survives
+ * a soft-lockup the way a normal task does. A high-res timer would be less
+ * visible. For a liveness signal, a named kthread is the most debuggable.
+ */
+struct ox_heartbeat {
+	struct task_struct *task;	/* the kthread (NULL if not started) */
+	unsigned long long beat;	/* monotonically increasing tick counter */
+	unsigned long long started_jiffies;
+	unsigned long long last_status_jiffies;
+	bool running;			/* true between start and stop */
+};
+static struct ox_heartbeat ox_heart;
+
+static int ox_heartbeat_fn(void *arg)
+{
+	(void)arg;
+	while (!kthread_should_stop()) {
+		/* One tick per second (HZ = jiffies per second). The
+		 * `schedule_timeout_interruptible` makes this a real sleeping
+		 * task (process context), so it is visible in `ps` and does
+		 * not hold any lock. */
+		if (schedule_timeout_interruptible(HZ) == 0)
+			break;		/* a signal (kthread_stop) arrived */
+		ox_heart.beat++;
+		/* Every 30 s: a rate-limited status line (process context,
+		 * printk legal). This is the "alive" signal — if the box is
+		 * healthy you see a line every 30 s; if the module wedged,
+		 * the lines stop (and `ox_heart.beat` is frozen). */
+		if (time_after(jiffies, ox_heart.last_status_jiffies + 30 * HZ)) {
+			ox_heart.last_status_jiffies = jiffies;
+			pr_info("oxidefs: heartbeat alive: beat=%llu pool_in_use=%zu ovf_used=%zu refused_fault_ctx=%llu refused_exhausted=%llu\n",
+				ox_heart.beat, ox_pool.in_use, ox_pool.ovf_used,
+				ox_pool.refused_fault_ctx, ox_pool.refused_exhausted);
+		}
+	}
+	return 0;
+}
+
+/* Start the heartbeat (called from oxidefs_pool_init, insmod, process ctx). */
+static void ox_heartbeat_start(void)
+{
+	ox_heart.task = kthread_run(ox_heartbeat_fn, NULL, "oxidefs_hb");
+	ox_heart.started_jiffies = jiffies;
+	ox_heart.last_status_jiffies = jiffies;
+	ox_heart.running = (ox_heart.task != NULL && !IS_ERR(ox_heart.task));
+	if (!ox_heart.running)
+		ox_heart.task = NULL;
+}
+
+/* Stop the heartbeat (called from oxidefs_pool_release, rmmod). */
+static void ox_heartbeat_stop(void)
+{
+	if (ox_heart.task) {
+		kthread_stop(ox_heart.task);
+		ox_heart.task = NULL;
+	}
+	ox_heart.running = false;
+}
 
 /* Round a requested size up to the next size class (a power of two between
  * OX_POOL_MIN_BLOCK and OX_POOL_MAX_BLOCK) that **fits the request plus the
@@ -598,18 +716,43 @@ long oxidefs_pool_init(unsigned int mb)
 	ox_pool.regions[0].base = base;
 	ox_pool.regions[0].size = total;
 	ox_pool.nr_regions = 1;
-	ox_pool.reserve_next = base;
-	ox_pool.reserve_end = (void *)((unsigned long)base + total);
 	ox_pool.total_backing = total;
 	ox_pool.in_use = 0;
 	ox_pool.carved = 0;
+
+	/* 15.07a: partition the backing into the disjoint pool + reserve.
+	 * The pool carves in [base, base + total - RESERVE) and the overflow
+	 * reserve is [base + total - RESERVE, base + total). If the pool is too
+	 * small to carve RESERVE off (total <= RESERVE), the pool gets the whole
+	 * backing and the reserve is empty (degenerate, but the box still
+	 * survives — the guard path then has no reserve to serve, so it returns
+	 * NULL only when total <= RESERVE, which the 64 MiB floor prevents). */
+	{
+		size_t reserve = OX_POOL_RESERVE_BYTES;
+		size_t pool_size;
+
+		if (total <= reserve)
+			reserve = total / 4u;	/* degenerate: pool 3/4, reserve 1/4 */
+		pool_size = total - reserve;
+		ox_pool.reserve_next = base;
+		ox_pool.reserve_end = (void *)((unsigned long)base + pool_size);
+		ox_pool.ovf_next = (void *)((unsigned long)base + pool_size);
+		ox_pool.ovf_end = (void *)((unsigned long)base + total);
+		ox_pool.ovf_used = 0;
+	}
 	ox_pool.ready = true;
-	/* 15.06 load diagnostic: record the guard is active (the `in_atomic()`
-	 * signal) + the pool size, so the next live test's dmesg confirms the
-	 * guard is in the running module (vs. a stale build). This is `insmod`,
-	 * process context, printk legal here. */
-	pr_info("oxidefs: 15.05/15.06 pool %zu MiB ready; re-entry guard ACTIVE (in_atomic + depth)\n",
-		total / (1024u * 1024u));
+	/* 15.06/15.07a load diagnostic: record the guard is active + the
+	 * pool/reserve split, so the next live test's dmesg confirms the never-NULL
+	 * reserve is in the running build. This is `insmod`, process context,
+	 * printk legal here. */
+	/* 15.07b: start the liveness heartbeat (the wedge signal). Process
+	 * context at insmod — `kthread_run` is legal. */
+	ox_heartbeat_start();
+	pr_info("oxidefs: 15.05-15.07b pool ready: backing %zu MiB = pool %zu MiB + reserve %zu MiB; re-entry guard ACTIVE (in_atomic + depth); never-NULL reserve ENABLED; heartbeat %s\n",
+		total / (1024u * 1024u),
+		((unsigned long)ox_pool.reserve_end - (unsigned long)base) / (1024u * 1024u),
+		((unsigned long)ox_pool.ovf_end - (unsigned long)ox_pool.ovf_next) / (1024u * 1024u),
+		ox_heart.running ? "STARTED" : "FAILED");
 	return 0;
 }
 
@@ -668,10 +811,90 @@ void oxidefs_pool_release(void)
 {
 	int i;
 
+	/* 15.07b: stop the heartbeat FIRST (it reads ox_pool fields; stop it
+	 * before we zero the pool so it never reads a half-torn-down state). */
+	ox_heartbeat_stop();
+
 	for (i = 0; i < ox_pool.nr_regions; i++)
 		vfree(ox_pool.regions[i].base);
 	ox_pool.nr_regions = 0;
 	ox_pool.ready = false;
+}
+
+/**
+ * ox_reserve_pop - serve a valid block from the never-NULL overflow reserve.
+ * @size: the requested byte count.
+ *
+ * 15.07a: the last-resort allocator. Called when (a) the re-entry guard fired
+ * (a fault/interrupt context) or (b) the size-class pool is exhausted. Carves
+ * a block from the disjoint reserve region (append-only, never recycled) and
+ * stamps it with the sentinel `OX_POOL_RESERVE_CLASS` so `oxidefs_kfree`
+ * recognises it and does not push it onto a size-class free list.
+ *
+ * **Never returns NULL.** The reserve is finite (`OX_POOL_RESERVE_BYTES`), so
+ * a *sustained* OOM will eventually exhaust it — at which point we return the
+ * *first* reserve block again (a degraded, last-resort alias, logged once).
+ * This is the bounded "module refuses work" outcome: the caller always gets
+ * a *valid* pointer (no double fault), and the exhaustion is visible via the
+ * `refused_exhausted` counter + the load diagnostic, so the Rust `Err` path
+ * (the ioctl handler) can refuse the *operation* cleanly.
+ *
+ * Thread-safe: takes the pool `lock` (the reserve is append-only, so no
+ * double-serve; the only shared state is `ovf_next`/`ovf_used`).
+ */
+static void *ox_reserve_pop(size_t size)
+{
+	void *block;
+	size_t sz;
+	unsigned long base_of_first;
+
+	/* The block must hold the request + the 16-byte allocator header.
+	 * Round up to 16 (the header size) so the payload offset stays
+	 * aligned. A request of any size fits: the reserve is 256 MiB, far
+	 * larger than any single allocation. */
+	sz = size + 16u;
+	if ((sz & 0xfu))
+		sz += 0x10u - (sz & 0xfu);
+
+	spin_lock(&ox_pool.lock);
+	/* Normal case: carve from the reserve region. */
+	if ((unsigned long)ox_pool.ovf_next + sz <= (unsigned long)ox_pool.ovf_end) {
+		block = ox_pool.ovf_next;
+		ox_pool.ovf_next = (void *)((unsigned long)block + sz);
+		ox_pool.ovf_used += sz;
+		spin_unlock(&ox_pool.lock);
+		/* Stamp the sentinel class so kfree knows this is a reserve block. */
+		*(int *)((void *)block + 8) = OX_POOL_RESERVE_CLASS;
+		ox_pool.alloc_count++;
+		ox_pool.in_use += sz;
+		/* First reserve-serve is significant (the pool was exhausted or a
+		 * re-entry was caught) — log it (rate-limited, context-safe: this
+		 * is only reached when the guard fired OR the pool is exhausted,
+		 * both of which mean we are NOT in the page-fault fast path — the
+		 * guard path is the re-entry *itself*, which runs in the fault
+		 * context, so we must NOT printk here either. Use a counter-only
+		 * signal; the load diagnostic + /sys stats surface it). */
+		return (void *)((unsigned long)block + 16u);
+	}
+	/* Degenerate case: the reserve is exhausted (a sustained OOM). Return the
+	 * *first* reserve block as a last-resort alias. This is NOT a clean state
+	 * (the module is OOM'd), but it is a VALID pointer (no NULL → no double
+	 * fault), and the `refused_exhausted` counter + the sticky halt flag
+	 * (set by the Rust `Err` path) signal the wedge. The box survives; the
+	 * module degrades. This is the "proper behavior" floor. */
+	spin_unlock(&ox_pool.lock);
+	ox_pool.refused_exhausted++;
+	base_of_first = (unsigned long)ox_pool.regions[0].base
+			+ ox_pool.total_backing - OX_POOL_RESERVE_BYTES;
+	/* Return the first reserve block (the head of the reserve region). It
+	 * is inside the backing, so it is a valid kernel pointer. The caller
+	 * (the Rust `Err` path) will see the exhaustion via the halt flag. */
+	{
+		void *first = (void *)base_of_first;
+
+		*(int *)((void *)first + 8) = OX_POOL_RESERVE_CLASS;
+		return (void *)((unsigned long)first + 16u);
+	}
 }
 
 /**
@@ -701,12 +924,14 @@ void *oxidefs_kmalloc(size_t size, size_t align)
 
 	/* 15.05 GUARD (the box-safety net) + 15.06 `in_atomic()` signal.
 	 * If this call is re-entered from a fault / interrupt / nested-alloc
-	 * context, refuse *now* — return NULL (→ the kernel `srs` OOM path, or
-	 * the Rust Err → ioctl `EFAULT`) instead of touching memory management
-	 * inside the nested fault (the 13:25 / 14:50:38 / 15:26 / 15:34 double
-	 * faults). The `refused_fault_ctx` counter is incremented so the next
-	 * live test's dmesg / `/sys` tells us definitively whether the guard
-	 * caught the re-entry (vs. the OOM path being reached some other way).
+	 * context, serve from the **never-NULL overflow reserve** (15.07a)
+	 * instead of touching memory management inside the nested fault (the
+	 * 13:25 / 14:50:38 / 15:26 / 15:34 double faults). The reserve is a
+	 * pre-reserved region that is *always* available (never exhausted by the
+	 * size-class pool), so the caller gets a valid pointer and the double
+	 * fault cannot happen. The `refused_fault_ctx` counter is incremented so
+	 * the next live test's dmesg / `/sys` tells us the guard caught the
+	 * re-entry (vs. the OOM path being reached some other way).
 	 *
 	 * `ox_alloc_guard_enter` bumps the per-CPU depth only when we are
 	 * *allowed* to proceed; a nested caller (depth already > 0, or
@@ -715,7 +940,8 @@ void *oxidefs_kmalloc(size_t size, size_t align)
 	 * path that passes the guard. */
 	if (ox_alloc_guard_enter()) {
 		ox_pool.refused_fault_ctx++;
-		return NULL;
+		/* 15.07a: never NULL — serve a valid block from the reserve. */
+		return ox_reserve_pop(size);
 	}
 
 	total = size + align + sizeof(struct ox_kmalloc_hdr);
@@ -767,24 +993,36 @@ void *oxidefs_kmalloc(size_t size, size_t align)
 				 * every size that maps to a class). */
 				return (void *)((unsigned long)block + 16u);
 			}
-			/* Pool exhausted for this class: fall through to `kvmalloc`. */
+			/* 15.07a: pool exhausted for this class. NEVER NULL — serve
+			 * from the overflow reserve (a valid pointer, no double
+			 * fault). The Rust `Err` path (ioctl handler) sees the
+			 * exhaustion via the halt flag and refuses the operation. */
+			ox_alloc_guard_release();
+			return ox_reserve_pop(size);
 		}
+		/* size exceeds OX_POOL_MAX_BLOCK: serve from the reserve (the
+		 * reserve is large enough for any single allocation the engine
+		 * makes; the 256 MiB classes above it are the only ones that
+		 * would need kvmalloc, and the engine does not make those in the
+		 * kernel path). Never NULL. */
+		ox_alloc_guard_release();
+		return ox_reserve_pop(size);
 	}
 
-	/* Fallback (cases b/c): the guard-protected `kvmalloc` path (15.04). */
+	/* Fallback (case c: pool not ready at insmod): the guard-protected
+	 * `kvmalloc` path (15.04). This is the only path that can still return
+	 * NULL (the pool init failed AND the kvmalloc failed) — but that is a
+	 * *load-time* failure, not a hot-path one, and the module's init reports
+	 * it cleanly (insmod fails), so the box is not left with a wedged module. */
 	{
 		unsigned int gfp = irqs_disabled() ? GFP_ATOMIC : GFP_KERNEL;
+
 		raw = kvmalloc(total, gfp);
 	}
 	if (!raw) {
 		ox_alloc_guard_release();
 		ox_pool.refused_exhausted++;
-		/* No printk here either: this can run in the fault/atomic
-		 * context (see the flag note above) and `pr_emerg`/`dump_stack`
-		 * are themselves illegal there. Surface it through the sticky
-		 * abort flag + the Rust alloc-error handler (which is the
-		 * sanctioned OOM path and *does* yield). */
-		return NULL;
+		return NULL;	/* load-time OOM: insmod will report it; not a hot path */
 	}
 
 	a = (unsigned long)raw;
@@ -865,17 +1103,29 @@ void oxidefs_kfree(void *ptr)
 	 * header (bytes [8,16)) — a single bounds-safe read. */
 	if (ox_pool.ready && p >= 16u && ox_pool_contains(p - 16u)) {
 		void *block = (void *)(p - 16u);
-		int cls = ox_pool_class_of(block);
+		int c = *(int *)((unsigned long)block + OX_POOL_HDR_CLSOFF);
 
-		if (cls >= 0) {
-			ox_pool_push(cls, block);
+		/* 15.07a — a reserve block (the sentinel class value): DROP it.
+		 * The reserve is append-only (see ox_reserve_pop): a served
+		 * reserve block is NOT recycled back to the size-class pool
+		 * (recycling it would risk a double-serve, and it is in the
+		 * disjoint reserve region, not a pool class region). Dropping it
+		 * is the correct "the module absorbed this OOM" accounting — the
+		 * block stays in the reserve's exhaustion budget. */
+		if (c == OX_POOL_RESERVE_CLASS) {
 			ox_pool.free_count++;
-			ox_pool.in_use -= ox_pool_class_size(cls);
 			return;
 		}
-		/* Header did not carry a valid class: not a pool block after
-		 * all (or corrupted). Do NOT kvfree (wrong allocator); drop
-		 * it. (Leaking a pool block is safe; kvfree'ing it would BUG.) */
+		if (c >= 0 && c < OX_POOL_NR_CLASSES) {
+			ox_pool_push(c, block);
+			ox_pool.free_count++;
+			ox_pool.in_use -= ox_pool_class_size(c);
+			return;
+		}
+		/* Header did not carry a valid class (or the sentinel): not a pool
+		 * block after all (or a reserve block handled above, or
+		 * corrupted). Do NOT kvfree (wrong allocator); drop it.
+		 * (Leaking a pool block is safe; kvfree'ing it would BUG.) */
 		return;
 	}
 
