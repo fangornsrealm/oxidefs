@@ -55,11 +55,13 @@
 #include <linux/slab.h>
 #include <linux/printk.h>
 #include <linux/sched.h>	/* cond_resched / schedule_timeout: OOM-handler yield */
-#include <linux/interrupt.h>	/* irqs_disabled: context-aware GFP in oxidefs_kmalloc */
+#include <linux/interrupt.h>	/* irqs_disabled: context-aware GFP + fault-context guard */
 #include <linux/delay.h>	/* msecs_to_jiffies for the yield sleep */
 #include <linux/fs.h>
 #include <linux/file.h>
 #include <linux/fcntl.h>
+#include <linux/mm.h>	/* get_user_pages / unpin_user_pages: user-page pre-pinning */
+#include <linux/percpu.h>	/* DEFINE_PER_CPU: the allocator re-entry guard (15.05) */
 
 /* ─────────────────────────────────────────────────────────────────────
  * Soft-float runtime shims (integer signatures; see file header, job 1).
@@ -227,6 +229,80 @@ struct ox_kmalloc_hdr {
 	void *raw;
 };
 
+/* ─────────────────────────────────────────────────────────────────────
+ * 15.05 — the fault-context re-entry guard (the box-safety net).
+ *
+ * THE 13:25 / 14:50:38 DOUBLE FAULT, ROOT MECHANISM. `oxidefs_kmalloc` is
+ * the module's `#[global_allocator]`, so it is reached from *every* Rust
+ * allocation — and the kernel's own page-fault handler (a
+ * `copy_from_user`/`copy_to_user` on a demand-paged buffer, and
+ * `get_user_pages`'s memcg accounting) allocates while it runs, which
+ * re-enters `oxidefs_kmalloc` *while the fault is already in progress*.
+ * The C shim then touches page tables / slab / `kvmalloc` inside the
+ * nested fault → "Fatal exception in interrupt" → double fault → box dies.
+ * The 15.04 `GFP_ATOMIC` flag was necessary but *not sufficient*: a nested
+ * `kvmalloc(GFP_ATOMIC)` still touches the page tables and double-faulted
+ * (the 14:50:38 trace: `oxidefs_kmalloc` under `do_user_addr_fault`).
+ *
+ * The fix is a **guard**, not a flag: if `oxidefs_kmalloc` is called from a
+ * context where a fresh allocation could itself demand-page (sleepable /
+ * atomic / a nested fault), and we are *already inside such a path*, return
+ * `NULL`. The Rust `alloc` chain turns `NULL` into an `Err`, the engine's
+ * `?` turns that into a negative errno, and the ioctl returns `EFAULT` to
+ * user space — **the box stays up** instead of double-faulting.
+ *
+ * Two signals, used together:
+ *   (1) `irqs_disabled()` — true in hard/soft interrupt, in the page-fault
+ *       entry path, and when a spinlock is held. This is the *primary*
+ *       re-entry indicator: a re-entrant alloc in fault/interrupt context
+ *       is exactly the case where interrupts are disabled.
+ *   (2) a per-CPU recursion depth — `ox_alloc_depth`. We bump it the moment
+ *       we enter `oxidefs_kmalloc` in a (1)-ish context; a *nested* call
+ *       sees depth > 0 and returns `NULL` immediately, before it can touch
+ *       memory management. This catches the re-entry even if (1) is
+ *       ambiguous (e.g. a PREEMPT_RT fault handler that runs with irqs on).
+ *
+ * The guard is the **minimal** change that makes the next live run
+ * non-fatal: even before the pre-pinned pool (step 2) is in, the allocator
+ * can no longer kill the box — a nested alloc returns `NULL` → `EFAULT`.
+ */
+DEFINE_PER_CPU(int, ox_alloc_depth);
+
+/* True when we must NOT allocate (a fresh allocation could demand-page,
+ * and we are already in a context where that would re-enter the fault
+ * path). Conservative: in doubt, refuse. A refused alloc is a clean `ENO`
+ * / `EFAULT` to user space; a *granted* alloc in a bad context is a double
+ * fault — so the asymmetry is in the safe direction. */
+static bool ox_alloc_forbidden_context(void)
+{
+	/* Primary signal: an atomic / fault / interrupt context, where a
+	 * sleepable (or even `GFP_ATOMIC` `kvmalloc`) allocation is the
+	 * double-fault trigger. */
+	if (irqs_disabled())
+		return true;
+	/* Secondary signal: we are already inside a guarded allocation on
+	 * this CPU (a nested call). */
+	if (this_cpu_read(ox_alloc_depth) != 0)
+		return true;
+	return false;
+}
+
+/* Bump the recursion depth around a guarded allocation. Returns true (and
+ * leaves depth untouched) if we are forbidden; otherwise bumps depth and
+ * returns false (caller must call `ox_alloc_guard_release` exactly once). */
+static inline bool ox_alloc_guard_enter(void)
+{
+	if (ox_alloc_forbidden_context())
+		return true;
+	this_cpu_inc(ox_alloc_depth);
+	return false;
+}
+
+static inline void ox_alloc_guard_release(void)
+{
+	this_cpu_dec(ox_alloc_depth);
+}
+
 /**
  * oxidefs_kmalloc - aligned kernel allocation for the Rust `alloc` chain.
  * @size: byte count (0 is normalised to 1; Rust's ZST layouts pass 0).
@@ -251,6 +327,19 @@ void *oxidefs_kmalloc(size_t size, size_t align)
 		size = 1;
 	if (align < sizeof(struct ox_kmalloc_hdr))
 		align = sizeof(struct ox_kmalloc_hdr);
+
+	/* 15.05 GUARD (the box-safety net). If this call is re-entered from a
+	 * fault / interrupt / nested-alloc context, refuse *now* — return NULL
+	 * (→ Rust Err → ioctl `EFAULT`) instead of touching memory management
+	 * inside the nested fault (the 13:25 / 14:50:38 double fault).
+	 *
+	 * `ox_alloc_guard_enter` bumps the per-CPU depth only when we are
+	 * *allowed* to proceed; a nested caller (depth already > 0, or
+	 * `irqs_disabled()` true in the fault handler) is refused and leaves the
+	 * counter untouched. The matching `ox_alloc_guard_release` runs on every
+	 * path that passes the guard. */
+	if (ox_alloc_guard_enter())
+		return NULL;
 
 	total = size + align + sizeof(struct ox_kmalloc_hdr);
 	/* The engine allocates real pool/ARC/data buffers whose sizes (16/64 MiB,
@@ -288,6 +377,7 @@ void *oxidefs_kmalloc(size_t size, size_t align)
 		raw = kvmalloc(total, gfp);
 	}
 	if (!raw) {
+		ox_alloc_guard_release();
 		/* No printk here either: this can run in the fault/atomic
 		 * context (see the flag note above) and `pr_emerg`/`dump_stack`
 		 * are themselves illegal there. Surface it through the sticky
@@ -300,6 +390,7 @@ void *oxidefs_kmalloc(size_t size, size_t align)
 	aligned = (void *)(((a + sizeof(struct ox_kmalloc_hdr)) + align - 1) & ~(align - 1));
 	hdr = (struct ox_kmalloc_hdr *)aligned - 1;
 	hdr->raw = raw;
+	ox_alloc_guard_release();
 	/* NOTE: no printk here. `oxidefs_kmalloc` is the module's
 	 * `#[global_allocator]` — it is reached from *every* Rust allocation,
 	 * including allocations that run inside a page-fault handler (a
@@ -660,6 +751,160 @@ void oxidefs_vdev_close(struct file *file)
 	if (!oxidefs_file_valid(file))
 		return;
 	fput(file);
+}
+
+/* ─────────────────────────────────────────────────────────────────────
+ * User-page pre-pinning (the 2026-12-12 13:25 box-panic fix).
+ *
+ * The 13:25 double fault (RIP: oxidefs_kmalloc under do_user_addr_fault →
+ * "Fatal exception in interrupt") was a *re-entrant* allocation: a
+ * `copy_from_user`/`copy_to_user` in `engine_dispatch` demand-paged a user
+ * buffer (do_user_addr_fault → handle_mm_fault → count_memcg_events →
+ * __alloc_pages), and that fault path — routed through the module's global
+ * Rust allocator (the kernel's `srs` slab, which resolves the module's
+ * `#[global_allocator]` = our `oxidefs_kmalloc` C-shim) — re-entered
+ * `oxidefs_kmalloc` *while the fault was already in progress*. A second
+ * allocation/fault inside a live fault handler is the double fault.
+ *
+ * The fix is NOT to de-allocate the engine (those allocs are legal in the
+ * ioctl's process context) and NOT to change the allocator architecture
+ * (the kernel does not export `srs` to out-of-tree modules — verified: 0
+ * `EXPORT_SYMBOL`s for srs_alloc / GlobalAlloc / kbox). The fix is to make
+ * the user buffers **fault-free before the engine runs**: pin the user pages
+ * with `get_user_pages` (faults are taken *now*, in process context, where
+ * they are legal and the allocator re-entry is not nested inside a fault),
+ * run the engine, then `unpin_user_pages`. After the pin, the
+ * `copy_from_user`/`copy_to_user` of those same pages are **fault-free**
+ * (the PTEs are present), so the copy can never demand-page → never takes
+ * `do_user_addr_fault` → never re-enters the allocator inside a fault.
+ *
+ * The two functions below wrap the FFI: `oxidefs_pin_user_pages(addr, len)`
+ * returns 0 on success (all pages pinned) or a negative errno; the caller
+ * then does the user copies. `oxidefs_unpin_user_pages(addr, len)` releases
+ * them. The pin is on the *current* process's user mapping (the ioctl
+ * caller), which is exactly the buffer the copies use. `get_user_pages`
+ * with `FOLL_WRITE` is used so both the read (src) and the write (dst) are
+ * covered; the engine's own heap (the wire, the src_buf, the dst_buf) is
+ * kernel memory and is *not* pinned.
+ * ───────────────────────────────────────────────────────────────────── */
+
+/**
+ * oxidefs_pin_user_pages - pin @len bytes of the current process's user memory
+ * starting at @addr so subsequent `copy_from_user`/`copy_to_user` are
+ * fault-free.
+ * @addr: user virtual address (byte-aligned, non-NULL).
+ * @len: byte count (> 0).
+ *
+ * Returns 0 on success (every page in the range is pinned) or a negative
+ * errno (`-EFAULT` if any page cannot be pinned, `-EINVAL` for a bad
+ * argument). The caller is responsible for calling
+ * `oxidefs_unpin_user_pages` on success. The pin is held across the engine
+ * dispatch; it is a bounded, one-shot pin (at most `len` / PAGE_SIZE pages),
+ * not a long-lived pin, so it does not pressure the process's page-table
+ * pin quota beyond the buffer size.
+ */
+/* The pinned-pages handle: the `struct page **` array (owned), the page
+ * count, the user address and byte length (for the unpin's ownership check).
+ * Keeping the state in a heap-allocated handle (returned to the Rust side as
+ * an opaque pointer) avoids a module-global mutable slot — each pin is its
+ * own object, so there is no cross-call shared state and no need to assume a
+ * single in-flight ioctl. */
+struct ox_pin {
+	struct page **pages;
+	long npages;
+	unsigned long addr;
+	size_t len;
+};
+
+/**
+ * oxidefs_pin_user_pages - pin @len bytes of the current process's user memory
+ * starting at @addr so subsequent `copy_from_user`/`copy_to_user` of those
+ * pages are fault-free.
+ * @addr: user virtual address (byte-aligned, non-NULL).
+ * @len: byte count (> 0).
+ * @handle_out: receives the opaque pin handle (release with
+ *              `oxidefs_unpin_user_pages`). NULL if the caller does not need
+ *              it (the pin is still held for the caller's own copies, but
+ *              *cannot* be released — only used when the caller manages the
+ *              unpin itself; the engine_dispatch path always passes a slot).
+ *
+ * Returns 0 on success (all pages in the range pinned) or a negative errno
+ * (`-EFAULT` if any page cannot be pinned, `-EINVAL`/`-ENOMEM` for bad
+ * arguments / OOM). On success the pages are pinned for the current process;
+ * the caller *must* call `oxidefs_unpin_user_pages(*handle_out)` to release.
+ *
+ * The pin is taken in the ioctl's process context (not inside a fault), so
+ * the `get_user_pages` faults it takes are legal and, crucially, are not
+ * nested inside a `do_user_addr_fault` — that nesting is what produced the
+ * 13:25 "Fatal exception in interrupt" double fault.
+ */
+long oxidefs_pin_user_pages(unsigned long addr, size_t len, unsigned long *handle_out)
+{
+	struct ox_pin *pin;
+	long npages;
+	long ret;
+
+	if (addr == 0 || len == 0 || !handle_out)
+		return -EINVAL;
+
+	npages = (len + (PAGE_SIZE - 1)) / PAGE_SIZE;
+	pin = kmalloc(sizeof(*pin), GFP_KERNEL);
+	if (!pin)
+		return -ENOMEM;
+	pin->pages = kmalloc_array(npages, sizeof(*pin->pages), GFP_KERNEL);
+	if (!pin->pages) {
+		kfree(pin);
+		return -ENOMEM;
+	}
+	pin->npages = 0;
+	pin->addr = addr;
+	pin->len = len;
+
+	/* FOLL_WRITE: cover both the read (src nvlist) and the write (dst
+	 * nvlist / wire struct) copies. FOLL_FORCE is NOT used — a bad user
+	 * pointer must still be `EFAULT` (the module's errno contract), so we
+	 * want a *real* fault, not a forced mapping, on a pointer that is not
+	 * legitimately ours. (6.18 `get_user_pages` is the 4-arg form — no
+	 * `tsk` parameter — unlike the 5-arg form on some older trees.) */
+	ret = get_user_pages(addr, npages, FOLL_WRITE, pin->pages);
+	if (ret <= 0) {
+		if (ret > 0)
+			unpin_user_pages(pin->pages, ret);
+		kfree(pin->pages);
+		kfree(pin);
+		return (ret < 0) ? ret : -EFAULT;
+	}
+	if (ret < npages) {
+		unpin_user_pages(pin->pages, ret);
+		kfree(pin->pages);
+		kfree(pin);
+		return -EFAULT;
+	}
+	pin->npages = ret;
+	*handle_out = (unsigned long)pin;
+	return 0;
+}
+
+/**
+ * oxidefs_unpin_user_pages - release a pin taken by `oxidefs_pin_user_pages`.
+ * @handle: the opaque pointer returned by `oxidefs_pin_user_pages` (or 0 for
+ *          a no-op / a pin that was never taken).
+ *
+ * Idempotent: a 0 handle is a no-op. The pin owns its `struct page **` array,
+ * so this frees it. Returns 0.
+ */
+long oxidefs_unpin_user_pages(unsigned long handle)
+{
+	struct ox_pin *pin;
+
+	if (handle == 0)
+		return 0;
+	pin = (struct ox_pin *)(unsigned long)handle;
+	if (pin->npages > 0)
+		unpin_user_pages(pin->pages, pin->npages);
+	kfree(pin->pages);
+	kfree(pin);
+	return 0;
 }
 
 /* ─────────────────────────────────────────────────────────────────────
