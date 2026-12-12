@@ -101,6 +101,10 @@ use alloc::vec::Vec;
 pub mod fixed;
 pub mod list;
 pub mod slab;
+/// The no-growth, fixed-size I/O buffer arena (the C `arc_buf_slab` /
+/// `zio_buf_alloc` analog) — Phase 3 core, the fix for the remaining
+/// `Vec`-backed data-buffer allocs on the hot path.
+pub mod buf_arena;
 // The AVL tree is COMPLETE (9/9 oracle tests green, incl. the 2000-step random
 // stress vs a BTreeMap oracle) → part of the public API.
 pub mod avl;
@@ -120,6 +124,7 @@ mod avl_diagnostic3;
 // Phase 3 (avlspace) and Phase 2/3 (arc) are added in later steps.
 
 pub use avl::{AvlNode, AvlTree, Direction, u64_compare, u64_pair_compare, AVL_AFTER, AVL_BEFORE};
+pub use buf_arena::{BufArena, BufFull, BufHandle};
 pub use fixed::{CapacityExceeded, FixedString, FixedVec};
 pub use list::{List, ListNode};
 pub use slab::{SlabEmpty, SlabPool, Slot};
