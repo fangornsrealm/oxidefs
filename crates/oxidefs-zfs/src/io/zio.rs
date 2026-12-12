@@ -2179,13 +2179,21 @@ impl ZioExecutor for BlockIoExecutor {
     fn read(&self, zio: &Zio) -> Result<(), ZioError> {
         let size = zio.phys_size() as usize;
         let offset = zio.offset();
-        // Read into a fresh contiguous buffer, then install it (works for any
-        // prior buffer state, including multi-segment).
-        let mut tmp = vec![0u8; size];
-        if let Err(e) = self.backend.read(offset, &mut tmp) {
+        // Read directly into the zio's data buffer (the C `zio_buf_alloc` +
+        // `zio_read` into the zio's own `arc_buf`), not a fresh per-read heap
+        // temp. The buffer is sized once (a `Zio` is reused across its
+        // retries), so the steady-state hot path does **no** heap allocation:
+        // `ZioBuf::resize` reuses the existing segment backing when it is
+        // already `size` bytes (the common case).
+        let mut data = zio.data.lock();
+        if data.len() < size {
+            data.resize(size);
+        }
+        let buf = data.as_mut_slice();
+        debug_assert!(buf.len() >= size, "ZioBuf too small for the read");
+        if let Err(e) = self.backend.read(offset, &mut buf[..size]) {
             return Err(ZioError::from_blockio_error(e));
         }
-        zio.data.lock().copy_from_slice(&tmp);
         Ok(())
     }
 
