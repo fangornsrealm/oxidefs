@@ -67,12 +67,12 @@ fn bonus_dnode_routes_blocks_through_interior() {
     // comes back through the ARC.
     let phys = dn.phys();
     let tree_before: Vec<(u64, u64, BlkPtr)> =
-        dn.bptree().iter().map(|(l, b, bp)| (l, b, *bp)).collect();
+        dn.bptree().iter().map(|(l, b, bp)| (l, b, bp)).collect();
     let dn2 = Dnode::from_phys(OS, OBJ, 16384, &phys);
     assert_eq!(&dn2.phys().bonus()[..BONUSLEN], &bonus);
     dn2.load_blocks(&arc, TXG, &rec).unwrap();
     let tree_after: Vec<(u64, u64, BlkPtr)> =
-        dn2.bptree().iter().map(|(l, b, bp)| (l, b, *bp)).collect();
+        dn2.bptree().iter().map(|(l, b, bp)| (l, b, bp)).collect();
     assert_eq!(tree_before, tree_after);
 
     let bp = dn2.block(0, 3).unwrap();

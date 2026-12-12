@@ -177,7 +177,7 @@ fn first_multi_column_mos_block(
                         .column_map(bp.blk_dva[0].offset, size)
                         .expect("the block maps to a row");
                     if cols.len() >= nparity + 2 {
-                        return (objid, blkid, *bp);
+                        return (objid, blkid, bp);
                     }
                 }
             }

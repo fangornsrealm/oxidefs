@@ -73,7 +73,7 @@ impl Spa {
                     continue;
                 };
                 for (level, blkid, bp) in dn.bptree().iter() {
-                    blocks.push((dn.bookmark(level, blkid), *bp));
+                    blocks.push((dn.bookmark(level, blkid), bp));
                 }
             }
         }

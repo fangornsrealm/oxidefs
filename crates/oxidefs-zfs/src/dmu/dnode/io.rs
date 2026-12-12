@@ -89,7 +89,7 @@ impl Dnode {
                     // Return every replica (a ditto block reserves one
                     // allocation per DVA, C `metaslab_free` per copy).
                     for dva in bp.blk_dva.iter().filter(|d| !d.is_empty()) {
-                        freed.push((dva.vdev, dva.offset, Self::block_size(bp)));
+                        freed.push((dva.vdev, dva.offset, Self::block_size(&bp)));
                     }
                 }
             }
@@ -139,7 +139,7 @@ impl Dnode {
                     if !bp.is_embedded() {
                         // Return every replica (see `free_all`).
                         for dva in bp.blk_dva.iter().filter(|d| !d.is_empty()) {
-                            freed.push((dva.vdev, dva.offset, Self::block_size(bp)));
+                            freed.push((dva.vdev, dva.offset, Self::block_size(&bp)));
                         }
                     }
                     inner.bptree.set(0, blkid, BlkPtr::ZERO);

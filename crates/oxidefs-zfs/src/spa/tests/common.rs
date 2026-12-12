@@ -170,7 +170,7 @@ pub(super) fn first_real_mos_block(spa: &Spa) -> (u64, u64, BlkPtr) {
         if let Some(dn) = os.dnode(objid) {
             for (level, blkid, bp) in dn.bptree().iter() {
                 if level == 0 && !bp.is_hole() && !bp.is_embedded() {
-                    return (objid, blkid, *bp);
+                    return (objid, blkid, bp);
                 }
             }
         }
@@ -190,7 +190,7 @@ pub(super) fn first_real_dataset_block(spa: &Spa, dsobj: u64) -> (u64, u64, BlkP
         if let Some(dn) = os.dnode(objid) {
             for (level, blkid, bp) in dn.bptree().iter() {
                 if level == 0 && !bp.is_hole() && !bp.is_embedded() {
-                    return (objid, blkid, *bp);
+                    return (objid, blkid, bp);
                 }
             }
         }

@@ -131,6 +131,7 @@ impl<K: Default, V: Default> Default for AvlNode<K, V> {
 /// over the key `K` + value `V` (so it can back any fixed-size `BTreeMap<K,V>`
 /// in the engine: `ddt`, `bptree`, `sa`, …). `K: Copy + Debug` (Debug for the
 /// diagnostic helpers), `V: Copy`.
+#[derive(Clone)]
 pub struct AvlTree<K, V> {
     /// The node pool (slab-owned — the no-growth primitive).
     pool: SlabPool<AvlNode<K, V>>,
@@ -233,8 +234,17 @@ impl<K: Copy + Clone + Default + core::fmt::Debug, V: Copy + Clone + Default> Av
             return Ok(());
         }
         // Allocate a new node (the slab's `alloc` — free-list pop,
-        // allocation-free; `Err` on exhaustion).
-        let slot: u32 = self.pool.alloc()?.into();
+        // allocation-free; on exhaustion, `top_up` and retry).
+        let slot: u32 = match self.pool.alloc() {
+            Ok(s) => s.into(),
+            Err(_) => {
+                // The slab is exhausted: grow it (a single bulk alloc, the
+                // owner's init in a sleepable context) and retry once.
+                let grow = self.pool.capacity().max(64);
+                self.pool.top_up(grow);
+                self.pool.alloc()?.into()
+            }
+        };
         if let Some(n) = self.pool.get_mut(Slot::from(slot)) {
             n.key = k;
             n.value = v;

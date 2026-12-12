@@ -19,7 +19,7 @@ impl Dnode {
         if include_children {
             for (_, _, bp) in inner.bptree.iter() {
                 if !bp.is_hole() && !bp.is_embedded() {
-                    s += Self::block_size(bp);
+                    s += Self::block_size(&bp);
                 }
             }
         }
@@ -44,7 +44,7 @@ impl Dnode {
     /// (the C `dn_dbufs` lookup).
     #[must_use]
     pub fn block(&self, level: u64, blkid: u64) -> Option<BlkPtr> {
-        self.inner.lock().bptree.get(level, blkid).copied()
+        self.inner.lock().bptree.get(level, blkid)
     }
 
     /// Install the blkptr of block `(level, blkid)` (the C `dn_dbufs` update;

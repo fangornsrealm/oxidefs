@@ -539,6 +539,31 @@ impl Dnode {
         if top + 1 > MAX_NLEVELS as u64 {
             return Err(Error::NotSupported);
         }
+        // Expand the dirty set to include **every** ancestor of each dirty
+        // leaf (C `dbuf_will_dirty` holds the parent — and, by induction, the
+        // full ancestor chain — at dirty-time, so the dirty-record tree is
+        // complete). The caller's set captures the ancestors *before* a write
+        // promotes the tree; a freshly inserted interior slot (a
+        // `dnode_increase_indirection` ancestor) is not in it, so add it now
+        // (post-promotion) so its (re)serialization below is not skipped.
+        let indblkptrs64_exp = Self::indblkptrs(&self.phys());
+        let mut dirty = dirty.clone();
+        let level0: Vec<u64> = dirty
+            .iter()
+            .filter(|(l, _)| *l == 0)
+            .map(|(_, b)| *b)
+            .collect();
+        for blkid in &level0 {
+            for l in 1..=top {
+                let anc = Self::ancestor_of(*blkid, 0, l, indblkptrs64_exp);
+                dirty.insert((l, anc));
+            }
+        }
+        // DEBUG
+        if std::env::var("DBG_DNODE_SYNC").is_ok() {
+            let l1: Vec<(u64,u64)> = dirty.iter().filter(|(l,_)| *l==1).cloned().collect();
+            eprintln!("DBG dnode_sync: top={} level0={} dirty_l1={:?}", top, level0.len(), l1);
+        }
         // Honor the dnode's own interior-block geometry (C `dn_indblkshift`):
         // each interior block it (re)serializes carries `indblkptrs` child
         // blkptrs (oxide's default shift 17 → 1024; a C-origin object at
@@ -553,10 +578,27 @@ impl Dnode {
         //    children are read from a *fresh* snapshot: a child level written
         //    earlier in this walk carries its just-installed blkptrs (C
         //    `dnode_sync` serializes on the live `dn_dbufs`).
+        //
+        // A slot is (re)serialized iff it is marked dirty **or** one of its
+        // children was dirtied in this txg (C `dbuf_will_dirty` attaches a
+        // child's dirty record to its parent's `dr_children`, and
+        // `dbuf_write_ready`'s `*db->db_blkptr = *bp` then writes the parent
+        // with the child's final blkptr). The caller's `dirty` set captures
+        // the ancestors *before* a write promotes the tree, so a freshly
+        // inserted interior slot (a `dnode_increase_indirection` ancestor) is
+        // not in it — but its child is, and the slot must still be written.
+        // A slot with neither is untouched and stays on disk.
         for level in 1..=top {
             let maxblk = tree.level_maxblkid(level);
             for i in 0..=maxblk {
-                if !dirty.contains(&(level, i)) {
+                let dirty_child = (0..indblkptrs as u64).any(|j| {
+                    dirty.contains(&(level - 1, i * indblkptrs64 + j))
+                });
+                let self_dirty = dirty.contains(&(level, i));
+                if std::env::var("DBG_DNODE_SYNC").is_ok() && level >= 1 {
+                    eprintln!("DBG loop: level={} i={} self_dirty={} dirty_child={}", level, i, self_dirty, dirty_child);
+                }
+                if !self_dirty && !dirty_child {
                     continue; // an untouched interior block stays on disk
                 }
                 let children = self.bptree();
@@ -565,7 +607,6 @@ impl Dnode {
                     let cbid = i * indblkptrs64 + j as u64;
                     let cbp = children
                         .get(level - 1, cbid)
-                        .copied()
                         .unwrap_or(BlkPtr::ZERO);
                     let raw = blkptr_raw_to_bytes(&cbp.to_raw());
                     let off = j * mem::size_of::<BlkPtrRaw>();

@@ -153,14 +153,14 @@ fn load_roundtrip_two_levels() {
     write_n_blocks(&dn, 33, &mut sb, &arc, &rec).unwrap();
     let phys = dn.phys();
     let tree_before: Vec<(u64, u64, BlkPtr)> =
-        dn.bptree().iter().map(|(l, b, bp)| (l, b, *bp)).collect();
+        dn.bptree().iter().map(|(l, b, bp)| (l, b, bp)).collect();
 
     let dn2 = Dnode::from_phys(OS, OBJ, 8192, &phys);
     assert!(dn2.bptree().is_empty());
     dn2.load_blocks(&arc, TXG, &rec).unwrap();
 
     let tree_after: Vec<(u64, u64, BlkPtr)> =
-        dn2.bptree().iter().map(|(l, b, bp)| (l, b, *bp)).collect();
+        dn2.bptree().iter().map(|(l, b, bp)| (l, b, bp)).collect();
     assert_eq!(tree_before, tree_after);
     assert_eq!(dn2.phys(), phys);
 

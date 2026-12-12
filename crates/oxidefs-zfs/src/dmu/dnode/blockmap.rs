@@ -71,6 +71,9 @@ impl Dnode {
                 if !inner.bptree.contains(0, blkid) {
                     inner.bptree.insert(0, blkid, BlkPtr::ZERO);
                 }
+                if std::env::var("DBG_ALLOC").is_ok() && blkid % 500 == 0 {
+                    eprintln!("DBG alloc_block(0,{}): count={} top={}", blkid, inner.bptree.count(), inner.bptree.top_level());
+                }
                 Ok(())
             }
             _ => {
@@ -95,7 +98,7 @@ impl Dnode {
     /// The C `dnode_next_offset_level` inverse: the slot at `top` that owns
     /// a level-`level` block `blkid` is `blkid / indptrs^(top − level)`
     /// (`indptrs` = this dnode's interior-block children-per-block).
-    const fn ancestor_of(blkid: u64, level: u64, top: u64, indptrs: u64) -> u64 {
+    pub(super) const fn ancestor_of(blkid: u64, level: u64, top: u64, indptrs: u64) -> u64 {
         let mut shift = 1u64;
         let mut i = 0u64;
         while i < top - level {

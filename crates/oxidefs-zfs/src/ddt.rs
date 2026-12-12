@@ -354,7 +354,11 @@ impl Ddt {
                 DdtInsert::Dedup
             }
             None => {
-                self.entries.insert(
+                // `lookup` just missed: the key is absent, so this is always
+                // a fresh node (never a replace) — `Ok` unless the slab ran
+                // dry (the owner's `top_up` duty, as everywhere on the
+                // no-growth hot path).
+                let _ = self.entries.insert(
                     key,
                     DdtEntry {
                         dvas: bp.blk_dva,

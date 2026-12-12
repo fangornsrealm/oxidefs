@@ -111,6 +111,7 @@ impl From<Slot> for u32 {
 /// assert!(b != a || true);               // (the slot index may be reused)
 /// # let _ = (a, b);
 /// ```
+#[derive(Clone)]
 pub struct SlabPool<T> {
     /// The preallocated arena of `T` (a `Vec<T>` in std; the caller's storage
     /// in no_std — modeled here as a `Vec<T>` for the std build).

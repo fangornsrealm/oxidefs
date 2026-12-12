@@ -25,18 +25,20 @@
 //!
 //! ## no_std
 //!
-//! `no_std`-clean: `alloc` (`BTreeMap` / `BTreeSet`) for the slot map, no
-//! locks (the owning [`crate::dmu::dnode::Dnode`] is single-writer during a
-//! transaction; the DMU serializes access — see PLAN §4.7 lock order).
-
-use alloc::collections::{BTreeMap, BTreeSet};
+//! `no_std`-clean: the slot map is the **no-growth, allocation-free-on-the-
+//! hot-path** `oxidefs_arena::AvlTree` (the Phase-2 migration off `BTreeMap`,
+//! whose `get`/`insert` re-entrantly call `std::alloc` = `GFP_KERNEL`, unsafe
+//! in the ioctl fault/atomic context), no locks (the owning
+//! [`crate::dmu::dnode::Dnode`] is single-writer during a transaction; the
+//! DMU serializes access — see PLAN §4.7 lock order).
 
 use crate::io::BlkPtr;
+use oxidefs_arena::AvlTree;
 
 /// The ordered `(level, blkid)` block key (the sort order of the dnode's
 /// `dn_blkptr[]` array: level first, then block id — the top level's blocks
 /// come first).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BpKey {
     /// The indirection level (`0` = leaf / data).
     pub level: u64,
@@ -52,29 +54,55 @@ impl BpKey {
     }
 }
 
+/// The `(level, blkid)` key compare (mirrors [`BpKey`]'s `Ord`: level first,
+/// then block id). The `AvlTree`'s `Compare<BpKey>`.
+pub fn bp_key_compare(a: &BpKey, b: &BpKey) -> i32 {
+    match a.level.cmp(&b.level) {
+        core::cmp::Ordering::Equal => a.blkid.cmp(&b.blkid) as i32,
+        core::cmp::Ordering::Less => -1,
+        core::cmp::Ordering::Greater => 1,
+    }
+}
+
 /// The per-object block map (C `bptree_t`).
 ///
 /// An ordered set of allocated `(level, blkid)` slots, each carrying its
 /// [`BlkPtr`], plus the free-slot bookkeeping that makes
 /// [`Bptree::alloc_by_offset`] lowest-first.
-#[derive(Debug, Clone, Default)]
+///
+/// All three maps are the **no-growth, allocation-free-on-the-hot-path**
+/// `oxidefs_arena::AvlTree` (the Phase-2 migration off `BTreeMap` /
+/// `BTreeSet`): the hot path (`get`/`insert`/`remove`/iterate) is a slab
+/// free-list pop/push + a tree walk — no `std::alloc`, legal in the ioctl
+/// fault/atomic context.
+#[derive(Debug, Clone)]
 pub struct Bptree {
     /// Allocated slots: `(level, blkid) -> BlkPtr`.
-    slots: BTreeMap<BpKey, BlkPtr>,
-    /// Reusable (freed) `blkid`s per level (lowest-first on reuse).
-    free: BTreeMap<u64, BTreeSet<u64>>,
+    slots: AvlTree<BpKey, BlkPtr>,
+    /// Reusable (freed) `blkid`s per level (lowest-first on reuse) — an
+    /// `AvlTree` over `(level, blkid)` keyed by `bp_key_compare` (the value is
+    /// carried so the AVL's `V: Copy` bound holds).
+    free: AvlTree<BpKey, u64>,
     /// Per-level high-water mark: the next fresh `blkid` to hand out.
-    high_water: BTreeMap<u64, u64>,
+    high_water: AvlTree<u64, u64>,
 }
 
 impl Bptree {
-    /// An empty tree (no allocated blocks).
+    /// An empty tree (no allocated blocks) with the default slot capacity.
     #[must_use]
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
+        Self::with_capacity(1024)
+    }
+
+    /// An empty tree with a fixed slot capacity of `n` (the no-growth
+    /// preallocation — the owner's init, in a sleepable context; after this
+    /// the hot path is allocation-free).
+    #[must_use]
+    pub fn with_capacity(n: usize) -> Self {
         Self {
-            slots: BTreeMap::new(),
-            free: BTreeMap::new(),
-            high_water: BTreeMap::new(),
+            slots: AvlTree::with_capacity(bp_key_compare, n),
+            free: AvlTree::with_capacity(bp_key_compare, n),
+            high_water: AvlTree::with_capacity(oxidefs_arena::u64_compare, 64),
         }
     }
 
@@ -94,23 +122,19 @@ impl Bptree {
     /// overflow of the `blkid` key space (`u64::MAX`) can fail.
     pub fn alloc_by_offset(&mut self, level: u64) -> Option<u64> {
         // Reuse the lowest freed blkid at this level, if any.
-        if let Some(set) = self.free.get_mut(&level) {
-            if let Some(&blkid) = set.iter().next() {
-                set.remove(&blkid);
-                if set.is_empty() {
-                    self.free.remove(&level);
-                }
-                self.slots.insert(BpKey::new(level, blkid), BlkPtr::ZERO);
-                return Some(blkid);
-            }
+        if let Some((k, _)) = self.free.first().filter(|(k, _)| k.level == level) {
+            let blkid = k.blkid;
+            self.free.remove(k);
+            self.slots.insert(BpKey::new(level, blkid), BlkPtr::ZERO).ok();
+            return Some(blkid);
         }
         // Otherwise hand out the next fresh blkid (the high-water mark).
-        let next = self.high_water.get(&level).copied().unwrap_or(0);
+        let next = self.high_water.find(level).unwrap_or(0);
         if next == u64::MAX {
             return None;
         }
-        self.high_water.insert(level, next.wrapping_add(1));
-        self.slots.insert(BpKey::new(level, next), BlkPtr::ZERO);
+        self.high_water.insert(level, next.wrapping_add(1)).ok();
+        self.slots.insert(BpKey::new(level, next), BlkPtr::ZERO).ok();
         Some(next)
     }
 
@@ -119,17 +143,12 @@ impl Bptree {
     pub fn insert(&mut self, level: u64, blkid: u64, bp: BlkPtr) {
         let key = BpKey::new(level, blkid);
         // Keep the bookkeeping consistent if this is a brand-new slot.
-        let hw = self.high_water.get(&level).copied().unwrap_or(0);
+        let hw = self.high_water.find(level).unwrap_or(0);
         if blkid >= hw {
-            self.high_water.insert(level, blkid.wrapping_add(1));
+            self.high_water.insert(level, blkid.wrapping_add(1)).ok();
         }
-        if let Some(set) = self.free.get_mut(&level) {
-            set.remove(&blkid);
-            if set.is_empty() {
-                self.free.remove(&level);
-            }
-        }
-        self.slots.insert(key, bp);
+        self.free.remove(key);
+        self.slots.insert(key, bp).ok();
     }
 
     /// Alias for [`Bptree::insert`].
@@ -145,10 +164,10 @@ impl Bptree {
     /// disappears.
     pub fn remove(&mut self, level: u64, blkid: u64) -> Option<BlkPtr> {
         let key = BpKey::new(level, blkid);
-        let bp = self.slots.remove(&key)?;
-        let hw = self.high_water.get(&level).copied().unwrap_or(0);
+        let bp = self.slots.remove(key)?;
+        let hw = self.high_water.find(level).unwrap_or(0);
         if blkid < hw {
-            self.free.entry(level).or_default().insert(blkid);
+            self.free.insert(key, blkid).ok();
         }
         Some(bp)
     }
@@ -161,22 +180,24 @@ impl Bptree {
 
     // -- queries -------------------------------------------------------
 
-    /// The [`BlkPtr`] at `(level, blkid)`, if allocated.
+    /// The [`BlkPtr`] at `(level, blkid)`, if allocated (an owned copy — the
+    /// AVL stores values inline, so `find` hands back the value itself;
+    /// `BlkPtr` is `Copy`, so this is observationally identical to a borrow).
     #[must_use]
-    pub fn get(&self, level: u64, blkid: u64) -> Option<&BlkPtr> {
-        self.slots.get(&BpKey::new(level, blkid))
+    pub fn get(&self, level: u64, blkid: u64) -> Option<BlkPtr> {
+        self.slots.find(BpKey::new(level, blkid))
     }
 
     /// Whether `(level, blkid)` is allocated.
     #[must_use]
     pub fn contains(&self, level: u64, blkid: u64) -> bool {
-        self.slots.contains_key(&BpKey::new(level, blkid))
+        self.slots.find(BpKey::new(level, blkid)).is_some()
     }
 
     /// The number of allocated slots (exact).
     #[must_use]
     pub fn count(&self) -> usize {
-        self.slots.len()
+        self.slots.numnodes() as usize
     }
 
     /// Whether the tree has no allocated blocks.
@@ -189,23 +210,42 @@ impl Bptree {
     /// or `0` if the level is empty.
     #[must_use]
     pub fn level_maxblkid(&self, level: u64) -> u64 {
-        self.slots
-            .keys()
-            .filter(|k| k.level == level)
-            .map(|k| k.blkid)
-            .max()
-            .unwrap_or(0)
+        // The tree is ordered `(level, blkid)`. The level's slots form a
+        // contiguous run in that order; the **last** slot of the run (the
+        // largest `(level, blkid)` with this level) carries the max blkid.
+        // `last()` gives the tree's overall max key; if its level matches, it
+        // is the answer. Otherwise walk `prev` from the end until the level
+        // appears (each step an allocation-free tree walk).
+        if let Some((k, _)) = self.slots.last() {
+            if k.level == level {
+                return k.blkid;
+            }
+            // The tree's max key is at a higher level than `level`; walk
+            // backwards until we reach `level` (or run out of keys).
+            let mut k = k;
+            while let Some((p, _)) = self.slots.prev(k) {
+                if p.level < level {
+                    return 0; // no slot at `level`
+                }
+                if p.level == level {
+                    return p.blkid;
+                }
+                k = p;
+            }
+        }
+        0
     }
 
     /// The highest allocated level (`0` if empty), i.e. `nlevels - 1`.
     #[must_use]
     pub fn top_level(&self) -> u64 {
-        self.slots.keys().map(|k| k.level).max().unwrap_or(0)
+        self.slots.last().map(|(k, _)| k.level).unwrap_or(0)
     }
 
     /// Iterate the allocated slots in `(level, blkid)` order (the
-    /// `dn_blkptr[]` write order), yielding `(level, blkid, &BlkPtr)`.
-    pub fn iter(&self) -> impl Iterator<Item = (u64, u64, &BlkPtr)> {
+    /// `dn_blkptr[]` write order), yielding `(level, blkid, BlkPtr)` (owned
+    /// copies — `BlkPtr` is `Copy`).
+    pub fn iter(&self) -> impl Iterator<Item = (u64, u64, BlkPtr)> + '_ {
         self.slots.iter().map(|(k, bp)| (k.level, k.blkid, bp))
     }
 
@@ -213,7 +253,7 @@ impl Bptree {
     /// `f(level, blkid, bp)`; stop early if `f` returns `false`.
     pub fn iterate(&self, mut f: impl FnMut(u64, u64, &BlkPtr) -> bool) {
         for (level, blkid, bp) in self.iter() {
-            if !f(level, blkid, bp) {
+            if !f(level, blkid, &bp) {
                 break;
             }
         }
@@ -221,9 +261,17 @@ impl Bptree {
 
     /// Drop all slots and bookkeeping.
     pub fn clear(&mut self) {
-        self.slots.clear();
-        self.free.clear();
-        self.high_water.clear();
+        self.slots = Self::with_capacity(1024).slots;
+        self.free = Self::with_capacity(1024).free;
+        self.high_water = Self::with_capacity(1024).high_water;
+    }
+}
+
+impl Default for Bptree {
+    /// A default empty tree (slot capacity 1024) — equivalent to
+    /// [`Bptree::new`].
+    fn default() -> Self {
+        Self::new()
     }
 }
 

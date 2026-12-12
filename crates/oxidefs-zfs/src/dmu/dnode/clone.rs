@@ -66,7 +66,7 @@ impl Dnode {
             inner.phys.dn_flags |= dnode_flags::CLONE | dnode_flags::CLONED_OBJECT;
             for (level, blkid, bp) in op_tree.iter() {
                 if !bp.is_hole() {
-                    inner.bptree.insert(level, blkid, *bp);
+                    inner.bptree.insert(level, blkid, bp);
                 }
             }
             inner.dirty = true;
@@ -139,7 +139,7 @@ impl Dnode {
     /// or is a hole.
     pub fn block_claim(&self, level: u64, blkid: u64, txg: Txg) -> OxideResult<()> {
         let mut inner = self.inner.lock();
-        let bp = match inner.bptree.get(level, blkid).copied() {
+        let bp = match inner.bptree.get(level, blkid) {
             Some(bp) if !bp.is_hole() => bp,
             _ => return Err(Error::NotFound),
         };
@@ -167,7 +167,7 @@ impl Dnode {
     pub fn claim_shared_blocks(&self, txg: Txg, gate: Txg) -> usize {
         let mut inner = self.inner.lock();
         let slots: Vec<(u64, u64, BlkPtr)> =
-            inner.bptree.iter().map(|(l, b, bp)| (l, b, *bp)).collect();
+            inner.bptree.iter().map(|(l, b, bp)| (l, b, bp)).collect();
         let mut claimed = 0usize;
         for (level, blkid, bp) in slots {
             if bp.is_hole() || bp.birth_word[1] > gate.0 {
@@ -199,7 +199,7 @@ impl Dnode {
     pub fn block_kill(&self, level: u64, blkid: u64, snap_txg: Txg) -> Vec<(u64, u64, u64)> {
         let mut inner = self.inner.lock();
         let mut freed = Vec::new();
-        let bp = match inner.bptree.get(level, blkid).copied() {
+        let bp = match inner.bptree.get(level, blkid) {
             Some(bp) if !bp.is_hole() => bp,
             _ => return freed, // a hole (or missing slot): nothing to free
         };
@@ -235,7 +235,7 @@ impl Dnode {
         let mut inner = self.inner.lock();
         let mut freed = Vec::new();
         let slots: Vec<(u64, u64, BlkPtr)> =
-            inner.bptree.iter().map(|(l, b, bp)| (l, b, *bp)).collect();
+            inner.bptree.iter().map(|(l, b, bp)| (l, b, bp)).collect();
         for (level, blkid, bp) in slots {
             if bp.is_hole() || bp.birth_word[1] <= snap_txg.0 {
                 continue; // unallocated, or shared — the other holder keeps it
