@@ -78,15 +78,27 @@ pub const AVL_BEFORE: Direction = Direction::Before;
 /// `AVL_AFTER` (ZFS `avl.h`).
 pub const AVL_AFTER: Direction = Direction::After;
 
-/// One node of the tree (slab-owned). `Copy` (all fields are small ints) — the
-/// tree manipulates nodes by copying the fields (ZFS `avl.c` does `tmp = *node`
-/// the same way).
+/// A **comparison** for `AvlTree` keys: `negative` if `a < b`, `zero` if
+/// `a == b`, `positive` if `a > b` (ZFS `avl_compare_t` returns −1/0/+1). The
+/// owner supplies it (ZFS `avl_create(tree, compare, …)`). A function pointer
+/// (stored in the tree + called in the allocation-free hot path).
+pub type Compare<K> = fn(&K, &K) -> i32;
+
+/// A numeric `u64` key compare (the common engine case): `a.cmp(b)` as −1/0/+1.
+pub fn u64_compare(a: &u64, b: &u64) -> i32 {
+    a.cmp(b) as i32
+}
+
+/// One node of the tree (slab-owned), **generic** over the key `K` + value
+/// `V` (both `Copy` — the owner stores fixed-size, heap-free payloads). `Copy`
+/// — the tree manipulates nodes by copying the fields (ZFS `avl.c` does
+/// `tmp = *node` the same way).
 #[derive(Clone, Copy)]
-pub struct AvlNode {
-    /// The sorted key (the engine's keys are `u64`: dsobj, objid, offset, …).
-    pub key: u64,
-    /// The value (a `usize` handle — the owner maps it to the real data).
-    pub value: usize,
+pub struct AvlNode<K, V> {
+    /// The sorted key (compared with the tree's compare fn).
+    pub key: K,
+    /// The value (the owner's payload — fixed-size, no heap).
+    pub value: V,
     /// Slab slot of the left child (`AVL_NULL` if none).
     pub left: u32,
     /// Slab slot of the right child (`AVL_NULL` if none).
@@ -101,11 +113,11 @@ pub struct AvlNode {
     pub child_index: u8,
 }
 
-impl Default for AvlNode {
+impl<K: Default, V: Default> Default for AvlNode<K, V> {
     fn default() -> Self {
         AvlNode {
-            key: 0,
-            value: 0,
+            key: K::default(),
+            value: V::default(),
             left: AVL_NULL,
             right: AVL_NULL,
             parent: AVL_NULL,
@@ -115,41 +127,49 @@ impl Default for AvlNode {
     }
 }
 
-/// The AVL tree (ZFS `avl.h` `avl_tree_t` semantics), slab-owned.
-pub struct AvlTree {
+/// The AVL tree (ZFS `avl.h` `avl_tree_t` semantics), slab-owned + **generic**
+/// over the key `K` + value `V` (so it can back any fixed-size `BTreeMap<K,V>`
+/// in the engine: `ddt`, `bptree`, `sa`, …). `K: Copy + Debug` (Debug for the
+/// diagnostic helpers), `V: Copy`.
+pub struct AvlTree<K, V> {
     /// The node pool (slab-owned — the no-growth primitive).
-    pool: SlabPool<AvlNode>,
+    pool: SlabPool<AvlNode<K, V>>,
     /// The root node slot (`AVL_NULL` if empty).
     root: u32,
     /// The number of nodes (ZFS `avl_numnodes`).
     numnodes: u64,
+    /// The key comparator (ZFS `avl_compare_t`).
+    cmp: Compare<K>,
 }
 
-impl AvlTree {
+impl<K: Copy + Clone + Default + core::fmt::Debug, V: Copy + Clone + Default> AvlTree<K, V> {
     /// Create an empty tree with a slab capacity of `n` nodes (the owner's
-    /// init, in a sleepable context — one allocation of `n` nodes). The hot
-    /// path (`insert`/`remove`/`find`/…) is allocation-free after this (the
+    /// init, in a sleepable context — one allocation of `n` nodes) + a key
+    /// comparator `cmp` (ZFS `avl_create(tree, compare, …)`). The hot path
+    /// (`insert`/`remove`/`find`/…) is allocation-free after this (the
     /// slab's `alloc`/`free` are free-list pop/push); on exhaustion the owner
     /// calls `top_up` (a single bulk alloc, sleepable).
-    pub fn with_capacity(n: usize) -> Self {
+    pub fn with_capacity(cmp: Compare<K>, n: usize) -> Self {
         AvlTree {
             pool: SlabPool::with_capacity(n),
             root: AVL_NULL,
             numnodes: 0,
+            cmp,
         }
     }
 
     /// An empty tree (capacity 0) — the owner `top_up`s as needed.
-    pub fn new() -> Self {
+    pub fn new(cmp: Compare<K>) -> Self {
         AvlTree {
             pool: SlabPool::new(),
             root: AVL_NULL,
             numnodes: 0,
+            cmp,
         }
     }
 
     /// The slab (for the owner to `top_up` on exhaustion).
-    pub fn pool(&mut self) -> &mut SlabPool<AvlNode> {
+    pub fn pool(&mut self) -> &mut SlabPool<AvlNode<K, V>> {
         &mut self.pool
     }
 
@@ -157,7 +177,7 @@ impl AvlTree {
 
     /// Read the node at `slot` (or `None` if the slot is invalid/freed).
     #[inline]
-    fn node(&self, slot: u32) -> Option<&AvlNode> {
+    fn node(&self, slot: u32) -> Option<&AvlNode<K, V>> {
         self.pool.get(Slot::from(slot))
     }
 
@@ -165,28 +185,28 @@ impl AvlTree {
 
     /// `avl_find` (ZFS `avl.h:176`): the value for key `k` (or `None`).
     /// **Allocation-free** (a tree walk).
-    pub fn find(&self, k: u64) -> Option<usize> {
+    pub fn find(&self, k: K) -> Option<V> {
         let mut s = self.root;
         while s != AVL_NULL {
             let n = self.node(s)?;
-            match k.cmp(&n.key) {
-                core::cmp::Ordering::Equal => return Some(n.value),
-                core::cmp::Ordering::Less => s = n.left,
-                core::cmp::Ordering::Greater => s = n.right,
+            match (self.cmp)(&k, &n.key) {
+                0 => return Some(n.value),
+                c if c < 0 => s = n.left,
+                _ => s = n.right,
             }
         }
         None
     }
 
     /// The slot for key `k` (or `None`). **Allocation-free**.
-    fn find_slot(&self, k: u64) -> Option<u32> {
+    fn find_slot(&self, k: K) -> Option<u32> {
         let mut s = self.root;
         while s != AVL_NULL {
             let n = self.node(s)?;
-            match k.cmp(&n.key) {
-                core::cmp::Ordering::Equal => return Some(s),
-                core::cmp::Ordering::Less => s = n.left,
-                core::cmp::Ordering::Greater => s = n.right,
+            match (self.cmp)(&k, &n.key) {
+                0 => return Some(s),
+                c if c < 0 => s = n.left,
+                _ => s = n.right,
             }
         }
         None
@@ -195,7 +215,7 @@ impl AvlTree {
     /// `avl_add`/`avl_insert` (ZFS `avl.h:184,253`): insert (or replace) the
     /// key/value. **Allocation-free** in the hot path (slab `alloc` = free-
     /// list pop); on exhaustion `Err` (the owner `top_up`s).
-    pub fn insert(&mut self, k: u64, v: usize) -> Result<(), SlabEmpty> {
+    pub fn insert(&mut self, k: K, v: V) -> Result<(), SlabEmpty> {
         // If the key already exists, replace the value (ZFS `avl_update`
         // semantics) — no new node, no rebalance.
         if let Some(slot) = self.find_slot(k) {
@@ -222,7 +242,7 @@ impl AvlTree {
 
     /// `avl_remove` (ZFS `avl.h:261`): remove + return the value (or `None`).
     /// **Allocation-free** (slab `free` = free-list push).
-    pub fn remove(&mut self, k: u64) -> Option<usize> {
+    pub fn remove(&mut self, k: K) -> Option<V> {
         let slot = self.find_slot(k)?;
         let value = self.node(slot)?.value;
         self.remove_node(slot);
@@ -230,7 +250,7 @@ impl AvlTree {
     }
 
     /// `avl_first` (ZFS `avl.h:206`): the lowest key/value (or `None`).
-    pub fn first(&self) -> Option<(u64, usize)> {
+    pub fn first(&self) -> Option<(K, V)> {
         if self.root == AVL_NULL {
             return None;
         }
@@ -245,7 +265,7 @@ impl AvlTree {
     }
 
     /// `avl_last` (ZFS `avl.h:207`): the highest key/value (or `None`).
-    pub fn last(&self) -> Option<(u64, usize)> {
+    pub fn last(&self) -> Option<(K, V)> {
         if self.root == AVL_NULL {
             return None;
         }
@@ -263,12 +283,12 @@ impl AvlTree {
     /// strictly greater than `k`** (or `None` if none). Works whether or not
     /// `k` is present (the engine's use: "the next key above `k`").
     /// **Allocation-free** (a tree walk).
-    pub fn next(&self, k: u64) -> Option<(u64, usize)> {
+    pub fn next(&self, k: K) -> Option<(K, V)> {
         let mut s = self.root;
         let mut best: Option<u32> = None;
         while s != AVL_NULL {
             let n = self.node(s)?;
-            if n.key > k {
+            if (self.cmp)(&n.key, &k) > 0 {
                 best = Some(s);
                 s = n.left; // try to find a smaller key that is still > k
             } else {
@@ -281,12 +301,12 @@ impl AvlTree {
     /// `AVL_PREV`/`avl_walk(AVL_BEFORE)` (ZFS `avl.h:218`): the **largest key
     /// strictly less than `k`** (or `None` if none). Works whether or not
     /// `k` is present. **Allocation-free** (a tree walk).
-    pub fn prev(&self, k: u64) -> Option<(u64, usize)> {
+    pub fn prev(&self, k: K) -> Option<(K, V)> {
         let mut s = self.root;
         let mut best: Option<u32> = None;
         while s != AVL_NULL {
             let n = self.node(s)?;
-            if n.key < k {
+            if (self.cmp)(&n.key, &k) < 0 {
                 best = Some(s);
                 s = n.right; // try to find a larger key that is still < k
             } else {
@@ -299,7 +319,7 @@ impl AvlTree {
     /// `avl_nearest` (ZFS `avl.h:243`): the nearest key/value in `dir` to
     /// `k` (or `None` if the tree is empty / no such node).
     /// **Allocation-free** (a tree walk).
-    pub fn nearest(&self, k: u64, dir: Direction) -> Option<(u64, usize)> {
+    pub fn nearest(&self, k: K, dir: Direction) -> Option<(K, V)> {
         match dir {
             Direction::Before => {
                 // nearest <= k: find k; if present, it; else the predecessor
@@ -332,7 +352,7 @@ impl AvlTree {
     /// direct iterator (it uses `avl_first`/`AVL_NEXT`), but the engine wants
     /// a clean `for (k, v) in …` — this walks `first` → `next` → … (each step
     /// a tree walk; **allocation-free**).
-    pub fn iter(&self) -> AvlIter<'_> {
+    pub fn iter(&self) -> AvlIter<'_, K, V> {
         AvlIter {
             tree: self,
             cur: self.first().map(|(k, _)| k),
@@ -345,7 +365,7 @@ impl AvlTree {
     pub fn dump_tree(&self) -> String {
         use std::fmt::Write;
         let mut s = String::new();
-        let order: Vec<u64> = self.iter().map(|(k, _)| k).collect();
+        let order: Vec<K> = self.iter().map(|(k, _)| k).collect();
         let _ = writeln!(s, "in-order({}): {order:?}", order.len());
         // Walk every reachable slot.
         let mut stack = std::collections::VecDeque::new();
@@ -356,7 +376,7 @@ impl AvlTree {
             if let Some(n) = self.node(slot) {
                 let _ = writeln!(
                     s,
-                    "  slot {slot}: key={} bal={} left={} right={} parent={}",
+                    "  slot {slot}: key={:?} bal={} left={} right={} parent={}",
                     n.key, n.balance, n.left, n.right, n.parent
                 );
                 if n.left != AVL_NULL {
@@ -434,13 +454,16 @@ impl AvlTree {
         }
         // (c) + (d): in-order strictly increasing (sortedness). A height
         // imbalance would also show up as a wrong in-order order or a balance
-        // out of range, so (c) is the primary functional check.
-        let mut prev: Option<u64> = None;
+        // out of range, so (c) is the primary functional check. Uses the
+        // tree's compare fn (so it works for any key type).
+        let mut prev: Option<K> = None;
         let mut cur = self.first().map(|(k, _)| k);
         while let Some(k) = cur {
             if let Some(p) = prev {
-                if k <= p {
-                    return Some(format!("in-order not strictly increasing: {p} then {k}"));
+                if (self.cmp)(&k, &p) <= 0 {
+                    return Some(format!(
+                        "in-order not strictly increasing: {p:?} then {k:?}",
+                    ));
                 }
             }
             prev = Some(k);
@@ -453,12 +476,12 @@ impl AvlTree {
 
     /// The value of the greatest key **less than** `k` (for `nearest(Before)`
     /// when `k` is absent). **Allocation-free**.
-    fn max_less_than(&self, k: u64) -> Option<(u64, usize)> {
+    fn max_less_than(&self, k: K) -> Option<(K, V)> {
         let mut s = self.root;
         let mut best: Option<u32> = None;
         while s != AVL_NULL {
             let n = self.node(s)?;
-            if n.key < k {
+            if (self.cmp)(&n.key, &k) < 0 {
                 best = Some(s);
                 s = n.right;
             } else {
@@ -470,12 +493,12 @@ impl AvlTree {
 
     /// The value of the smallest key **greater than** `k` (for
     /// `nearest(After)` when `k` is absent). **Allocation-free**.
-    fn min_greater_than(&self, k: u64) -> Option<(u64, usize)> {
+    fn min_greater_than(&self, k: K) -> Option<(K, V)> {
         let mut s = self.root;
         let mut best: Option<u32> = None;
         while s != AVL_NULL {
             let n = self.node(s)?;
-            if n.key > k {
+            if (self.cmp)(&n.key, &k) > 0 {
                 best = Some(s);
                 s = n.left;
             } else {
@@ -503,12 +526,13 @@ impl AvlTree {
             // Walk down to find the insertion leaf.
             let mut s = self.root;
             let mut side = 0u8;
+            let new_key = self.node(slot).unwrap().key;
             loop {
                 let (left, right, key) = {
                     let n = self.node(s).unwrap();
                     (n.left, n.right, n.key)
                 };
-                if self.node(slot).unwrap().key < key {
+                if (self.cmp)(&new_key, &key) < 0 {
                     if left == AVL_NULL {
                         side = 0;
                         break (s, side);
@@ -606,7 +630,7 @@ impl AvlTree {
     /// **Allocation-free** (a manual post-order walk; bounded by the subtree
     /// size, which is O(log n) for a balanced tree). `no_std`-compatible
     /// (no `Vec`/`HashMap` — a fixed bounded stack + an accumulator).
-    fn subtree_height(tree: &AvlTree, slot: u32) -> u32 {
+    fn subtree_height(tree: &AvlTree<K, V>, slot: u32) -> u32 {
         // Iterative post-order. A node's height = 1 + max(left_h, right_h).
         // We only need the max height (not every node's), so use a worklist of
         // (slot, child_remaining) and track the running max. Bounded: the tree
@@ -662,7 +686,7 @@ impl AvlTree {
     /// Fallback: a simple allocation-free height (the max depth) via a
     /// breadth/depth walk. Used only if the bounded stack guard trips (a much
     /// larger tree than expected). `O(n)` but allocation-free + correct.
-    fn naive_height(tree: &AvlTree, slot: u32) -> u32 {
+    fn naive_height(tree: &AvlTree<K, V>, slot: u32) -> u32 {
         // Count the max depth with a simple iterative DFS (a bounded stack).
         let mut stack: [u32; 256] = [AVL_NULL; 256];
         let mut top = 0usize;
@@ -1021,12 +1045,13 @@ impl AvlTree {
             // child_index are still correct).
             #[cfg(test)]
             if let Some(why) = self.check_avl() {
-                eprintln!("TWO-CHILD SWAP (key/value only) already corrupts: {why}\n\
-                           (slot key={} → leaf key={}, node key={} → interior key={})",
-                    self.node(slot).map(|n| n.key).unwrap_or(0),
-                    self.node(node).map(|n| n.key).unwrap_or(0),
-                    self.node(slot).map(|n| n.key).unwrap_or(0),
-                    self.node(node).map(|n| n.key).unwrap_or(0));
+                eprintln!("TWO-CHILD SWAP (key/value only) already corrupts: {why}");
+                eprintln!(
+                    "slot key={:?} leaf key={:?} interior key={:?}",
+                    self.node(slot).map(|n| n.key),
+                    self.node(node).map(|n| n.key),
+                    self.node(slot).map(|n| n.key)
+                );
                 eprintln!("in-order: {:?}", self.iter().map(|(k, _)| k).collect::<Vec<_>>());
             }
             parent_slot = self.node(node).unwrap().parent;
@@ -1129,28 +1154,26 @@ impl AvlTree {
     }
 }
 
-impl Default for AvlTree {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl core::fmt::Debug for AvlTree {
+impl<K: Copy + core::fmt::Debug, V: Copy> core::fmt::Debug for AvlTree<K, V> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("AvlTree").field("numnodes", &self.numnodes).finish()
+        f.debug_struct("AvlTree")
+            .field("numnodes", &self.numnodes)
+            .finish()
     }
 }
 
 /// An in-order (ascending) iterator over the tree's key/values. ZFS `avl` has
 /// no direct iterator (it uses `avl_first`/`AVL_NEXT`); this walks `first` →
 /// `next` → … (each step a tree walk; **allocation-free**).
-pub struct AvlIter<'a> {
-    tree: &'a AvlTree,
-    cur: Option<u64>,
+pub struct AvlIter<'a, K, V> {
+    tree: &'a AvlTree<K, V>,
+    cur: Option<K>,
 }
 
-impl<'a> Iterator for AvlIter<'a> {
-    type Item = (u64, usize);
+impl<'a, K: Copy + Clone + Default + core::fmt::Debug, V: Copy + Clone + Default> Iterator
+    for AvlIter<'a, K, V>
+{
+    type Item = (K, V);
     fn next(&mut self) -> Option<Self::Item> {
         let k = self.cur?;
         let v = self.tree.find(k)?;

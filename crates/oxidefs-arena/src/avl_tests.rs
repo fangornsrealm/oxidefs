@@ -27,7 +27,7 @@
 // re-enabling the avl in the public API + committing + Phase 2).
 #[cfg(test)]
 mod avl_tests {
-    use crate::avl::{AvlTree, Direction, AVL_AFTER, AVL_BEFORE};
+    use crate::avl::{u64_compare, AvlTree, Direction, AVL_AFTER, AVL_BEFORE};
     use std::collections::BTreeMap;
 
     /// A small deterministic sequence (no RNG — reproducible).
@@ -40,7 +40,7 @@ mod avl_tests {
 
     #[test]
     fn avl_replace_on_insert() {
-        let mut t = AvlTree::with_capacity(16);
+        let mut t = AvlTree::<u64, usize>::with_capacity(u64_compare, 16);
         t.insert(10, 100).unwrap();
         t.insert(10, 200).unwrap(); // replace (ZFS avl_update semantics)
         assert_eq!(t.find(10), Some(200));
@@ -49,7 +49,7 @@ mod avl_tests {
 
     #[test]
     fn avl_empty_tree() {
-        let mut t = AvlTree::with_capacity(16);
+        let mut t = AvlTree::<u64, usize>::with_capacity(u64_compare, 16);
         assert!(t.is_empty());
         assert_eq!(t.numnodes(), 0);
         assert_eq!(t.find(1), None);
@@ -64,7 +64,7 @@ mod avl_tests {
 
     #[test]
     fn avl_single_node() {
-        let mut t = AvlTree::with_capacity(16);
+        let mut t = AvlTree::<u64, usize>::with_capacity(u64_compare, 16);
         t.insert(42, 420).unwrap();
         assert_eq!(t.numnodes(), 1);
         assert_eq!(t.first(), Some((42, 420)));
@@ -79,7 +79,7 @@ mod avl_tests {
     #[test]
     fn avl_height_bounded_trivial() {
         // A single insert (no rotation) stays a valid 1-node tree.
-        let mut t = AvlTree::with_capacity(16);
+        let mut t = AvlTree::<u64, usize>::with_capacity(u64_compare, 16);
         t.insert(5, 50).unwrap();
         assert_eq!(t.numnodes(), 1);
         assert_eq!(t.find(5), Some(50));
@@ -89,7 +89,7 @@ mod avl_tests {
 
     #[test]
     fn avl_find_insert_remove_basic() {
-        let mut t = AvlTree::with_capacity(64);
+        let mut t = AvlTree::<u64, usize>::with_capacity(u64_compare, 64);
         let mut oracle: BTreeMap<u64, usize> = BTreeMap::new();
         for &k in SEQ {
             let v = (k * 7) as usize;
@@ -121,7 +121,7 @@ mod avl_tests {
 
     #[test]
     fn avl_first_last_sortedness() {
-        let mut t = AvlTree::with_capacity(128);
+        let mut t = AvlTree::<u64, usize>::with_capacity(u64_compare, 128);
         let mut oracle: BTreeMap<u64, usize> = BTreeMap::new();
         for &k in SEQ {
             t.insert(k, k as usize).unwrap();
@@ -140,7 +140,7 @@ mod avl_tests {
 
     #[test]
     fn avl_next_prev() {
-        let mut t = AvlTree::with_capacity(128);
+        let mut t = AvlTree::<u64, usize>::with_capacity(u64_compare, 128);
         let mut oracle: BTreeMap<u64, usize> = BTreeMap::new();
         for &k in SEQ {
             t.insert(k, k as usize).unwrap();
@@ -157,7 +157,7 @@ mod avl_tests {
 
     #[test]
     fn avl_nearest() {
-        let mut t = AvlTree::with_capacity(128);
+        let mut t = AvlTree::<u64, usize>::with_capacity(u64_compare, 128);
         let mut oracle: BTreeMap<u64, usize> = BTreeMap::new();
         for &k in SEQ {
             t.insert(k, k as usize).unwrap();
@@ -180,7 +180,7 @@ mod avl_tests {
 
     #[test]
     fn avl_stress_against_oracle() {
-        let mut t = AvlTree::with_capacity(4096);
+        let mut t = AvlTree::<u64, usize>::with_capacity(u64_compare, 4096);
         let mut oracle: BTreeMap<u64, usize> = BTreeMap::new();
         let mut seed: u64 = 0x1234_5678_9abc_def0;
         let mut lcg = || {

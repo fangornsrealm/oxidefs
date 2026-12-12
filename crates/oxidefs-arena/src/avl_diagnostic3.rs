@@ -3,13 +3,13 @@
 //!     cargo test -p oxidefs-arena -- avl_diagnostic3 --nocapture
 #[cfg(test)]
 mod avl_diagnostic3 {
-    use crate::avl::AvlTree;
+    use crate::avl::{u64_compare, AvlTree};
     use std::collections::BTreeMap;
 
     #[ignore = "debug pin-point (temp)"]
     #[test]
     fn find_first_corrupting_stress_step() {
-        let mut t = AvlTree::with_capacity(1024);
+        let mut t = AvlTree::<u64, usize>::with_capacity(u64_compare, 1024);
         let mut oracle: BTreeMap<u64, usize> = BTreeMap::new();
         let mut seed: u64 = 0x1234_5678_9abc_def0;
         let mut lcg = || {

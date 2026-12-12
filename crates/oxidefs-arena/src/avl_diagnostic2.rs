@@ -3,7 +3,7 @@
 //!     cargo test -p oxidefs-arena -- avl_diagnostic2 --nocapture
 #[cfg(test)]
 mod avl_diagnostic2 {
-    use crate::avl::AvlTree;
+    use crate::avl::{u64_compare, AvlTree};
     use std::collections::BTreeMap;
 
     const SEQ: &[u64] = &[
@@ -14,7 +14,7 @@ mod avl_diagnostic2 {
     #[ignore = "debug pin-point (temp)"]
     #[test]
     fn find_first_corrupting_remove() {
-        let mut t = AvlTree::with_capacity(64);
+        let mut t = AvlTree::<u64, usize>::with_capacity(u64_compare, 64);
         let mut oracle: BTreeMap<u64, usize> = BTreeMap::new();
         for &k in SEQ {
             t.insert(k, (k * 7) as usize).unwrap();

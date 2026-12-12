@@ -3,7 +3,7 @@
 //!     cargo test -p oxidefs-arena -- avl_diagnostic --nocapture
 #[cfg(test)]
 mod avl_diagnostic {
-    use crate::avl::AvlTree;
+    use crate::avl::{u64_compare, AvlTree};
 
     const SEQ: &[u64] = &[
         50, 30, 70, 20, 40, 60, 80, 10, 25, 35, 45, 55, 65, 75, 85, 95, 1, 15, 27, 33, 37, 43, 47,
@@ -13,7 +13,7 @@ mod avl_diagnostic {
     #[ignore = "debug pin-point (temp)"]
     #[test]
     fn find_first_corrupting_insert() {
-        let mut t = AvlTree::with_capacity(64);
+        let mut t = AvlTree::<u64, usize>::with_capacity(u64_compare, 64);
         for (i, &k) in SEQ.iter().enumerate() {
             t.insert(k, (k * 7) as usize).unwrap();
             if let Some(why) = t.check_avl() {
