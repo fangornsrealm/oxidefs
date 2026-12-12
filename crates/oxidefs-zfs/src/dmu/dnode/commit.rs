@@ -585,6 +585,11 @@ impl Dnode {
         // inserted interior slot (a `dnode_increase_indirection` ancestor) is
         // not in it — but its child is, and the slot must still be written.
         // A slot with neither is untouched and stays on disk.
+        // A reused serialization scratch (one allocation for the whole
+        // interior walk, not one per slot — the C `dnode_sync` serializes
+        // into the dnode's preallocated `dbuf` buffers, not a fresh heap
+        // buffer per interior block).
+        let mut buf = vec![0u8; indblkptrs * mem::size_of::<BlkPtrRaw>()];
         for level in 1..=top {
             let maxblk = tree.level_maxblkid(level);
             for i in 0..=maxblk {
@@ -592,14 +597,10 @@ impl Dnode {
                     dirty.find((level - 1, i * indblkptrs64 + j)).is_some()
                 });
                 let self_dirty = dirty.find((level, i)).is_some();
-                if std::env::var("DBG_DNODE_SYNC").is_ok() && level >= 1 {
-                    eprintln!("DBG loop: level={} i={} self_dirty={} dirty_child={}", level, i, self_dirty, dirty_child);
-                }
                 if !self_dirty && !dirty_child {
                     continue; // an untouched interior block stays on disk
                 }
                 let children = self.bptree();
-                let mut buf = vec![0u8; indblkptrs * mem::size_of::<BlkPtrRaw>()];
                 for j in 0..indblkptrs {
                     let cbid = i * indblkptrs64 + j as u64;
                     let cbp = children
