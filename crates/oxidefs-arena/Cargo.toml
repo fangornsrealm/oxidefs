@@ -1,0 +1,32 @@
+[package]
+name = "oxidefs-arena"
+description = "Kernel-safe, no-growth data structures with EXACT ZFS semantics: intrusive AVL tree (zfs avl.h), intrusive list (zfs list.h), a preallocated slab pool (zfs kmem_zalloc), FixedString/FixedVec, and (Phase 3) avlspace + arc. Dual-mode: std (default, host leg + tests) and no_std (kernel leg)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "oxidefs_arena"
+path = "src/lib.rs"
+
+[features]
+# `no_std` port: when enabled the crate builds without linking `std`.
+# Default OFF -> `std` is the default (host leg + tests, where GFP_KERNEL is
+# legal and a BTreeMap oracle is available for the proptest invariants).
+# The kernel module enables `oxidefs-arena/no_std` (like oxidefs-core/no_std)
+# so the arena links into the .ko.
+#
+# The arena's HOT PATH is ALLOCATION-FREE in BOTH modes (that is the whole
+# point: the intrusive avl/list/slab ops never allocate after init, so they
+# are safe in any context — process, interrupt, atomic, user page-fault).
+# The only allocation is the owner's one-time data + the slab's bulk top-up,
+# both done in a sleepable context by the owner.
+no_std = []
+
+[dependencies]
+
+[dev-dependencies]
+# The std-mode oracle + proptest harness for the avl/list/slab invariants.
+# (Available because std is the default; the no_std build has no dev-deps.)
+proptest = "1"

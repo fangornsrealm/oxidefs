@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "tools/oxidefs-analyze",
     "crates/oxidefs-core",
+    "crates/oxidefs-arena",
     "crates/oxidefs-ioctl",
     "crates/oxidefs-nvpair",
     "crates/oxidefs-kernel",
@@ -27,6 +28,7 @@ repository = "https://github.com/fangornsrealm/oxidefs"
 [workspace.dependencies]
 # Internal crates
 oxidefs-core = { path = "crates/oxidefs-core" }
+oxidefs-arena = { path = "crates/oxidefs-arena" }
 oxidefs-ioctl = { path = "crates/oxidefs-ioctl" }
 oxidefs-nvpair = { path = "crates/oxidefs-nvpair" }
 oxidefs-kernel = { path = "crates/oxidefs-kernel" }
