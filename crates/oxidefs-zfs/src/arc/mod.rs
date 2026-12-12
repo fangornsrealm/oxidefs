@@ -906,9 +906,14 @@ impl ArcCache {
             install_transforms(&z, bp, zb.objset, self)?;
             let err = z.execute(executor);
             if err.is_ok() {
+                // One heap copy for the caller (the API returns an owned
+                // Vec<u8>); the cached buffer is installed **zero-copy** (a
+                // clone shares the zio's segment backing via its Arc), so the
+                // steady-state miss path allocates only the caller copy, not
+                // a flatten-copy plus a cache-copy.
                 let data = z.data_buf();
-                let final_bp = z.bp();
                 let bytes = data.as_flat();
+                let final_bp = z.bp();
                 self.commit(zb, data, &final_bp);
                 drop(buf); // release the reference before the over-target eviction
                 let _ = self.evict(); // the just-verified buffer is evictable now
