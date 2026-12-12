@@ -75,6 +75,12 @@ pub trait NvInput {
     fn get_bool(&self, name: &str) -> Option<bool>;
     /// Get a `DATA_TYPE_STRING` pair as a `&str`.
     fn get_string(&self, name: &str) -> Option<&str>;
+    // NOTE: `get_string_array` is deliberately NOT in this trait — it
+    // inherently returns owned data (the tags are used as owned `String`s by
+    // the handler), so it can't be allocation-free. The one handler that uses
+    // it (`handle_destroy_snaps`) + the 3 pool handlers keep the owned
+    // `Nvlist` input; the other 15 read-only handlers (using only
+    // `get_bool`/`get_string`) are generic over this trait.
 }
 
 // ─────────────────────────────────────────────────────────────────────

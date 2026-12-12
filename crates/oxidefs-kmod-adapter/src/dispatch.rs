@@ -88,7 +88,7 @@ use oxidefs_kernel::blockio::BlockIo;
 use oxidefs_kernel::sync::Arc;
 use oxidefs_kernel::time::TimeSource;
 use oxidefs_kernel::FdIo;
-use oxidefs_nvpair::Nvlist;
+use oxidefs_nvpair::{BorrowedNvlist, NvInput, Nvlist};
 use oxidefs_zfs::dmu::sendrecv::{recv_begin, SendBegin, StreamReader, StreamWriter};
 use oxidefs_zfs::dsl::{
     prop_desc, prop_inherit, prop_inherit_received, prop_set, DslPropKind, DslPropValue,
@@ -416,10 +416,10 @@ fn handle_pool_configs(ctx: &OxidefsContext, name: &str) -> OxideResult<Nvlist> 
 /// pool name with no dataset component), [`Error::PoolNotFound`],
 /// [`Error::AlreadyExists`], [`Error::DatasetNotFound`] (the parent does
 /// not exist), [`Error::NoSpaceLeft`].
-fn handle_create(
+fn handle_create<T: NvInput>(
     ctx: &OxidefsContext,
     full_name: &str,
-    _input: &Nvlist,
+    _input: &T,
     txg: Txg,
 ) -> OxideResult<Nvlist> {
     if full_name.is_empty() {
@@ -451,10 +451,10 @@ fn handle_create(
 /// [`Error::DatasetNotFound`], [`Error::TemporarilyUnavailable`] (a user
 /// hold, or children without `recursive`), [`Error::NotPermitted`] (the
 /// pool root).
-fn handle_destroy(
+fn handle_destroy<T: NvInput>(
     ctx: &OxidefsContext,
     full_name: &str,
-    input: &Nvlist,
+    input: &T,
     txg: Txg,
 ) -> OxideResult<Nvlist> {
     if full_name.is_empty() {
@@ -491,10 +491,10 @@ fn handle_destroy(
 /// [`Error::InvalidArgument`] (no `@` in the name, or a bad tag),
 /// [`Error::PoolNotFound`], [`Error::DatasetNotFound`],
 /// [`Error::AlreadyExists`], [`Error::NoSpaceLeft`].
-fn handle_snapshot(
+fn handle_snapshot<T: NvInput>(
     ctx: &OxidefsContext,
     full_name: &str,
-    _input: &Nvlist,
+    _input: &T,
     txg: Txg,
 ) -> OxideResult<Nvlist> {
     let (head, tag) = parse_snapshot_name(full_name).ok_or(Error::InvalidArgument)?;
@@ -526,10 +526,10 @@ fn handle_snapshot(
 /// [`Error::PoolNotFound`], [`Error::DatasetNotFound`] (the origin snapshot
 /// or the target's parent), [`Error::AlreadyExists`] (the target exists),
 /// [`Error::NoSpaceLeft`].
-fn handle_clone(
+fn handle_clone<T: NvInput>(
     ctx: &OxidefsContext,
     full_name: &str,
-    input: &Nvlist,
+    input: &T,
     txg: Txg,
 ) -> OxideResult<Nvlist> {
     if full_name.is_empty() {
@@ -615,10 +615,10 @@ fn handle_destroy_snaps(
 /// # Errors
 ///
 /// [`Error::PoolNotFound`] if the pool is not registered.
-fn handle_dataset_list(
+fn handle_dataset_list<T: NvInput>(
     ctx: &OxidefsContext,
     name: &str,
-    _input: &Nvlist,
+    _input: &T,
     _txg: Txg,
 ) -> OxideResult<Nvlist> {
     let handle = get_pool(ctx, name)?;
@@ -646,10 +646,10 @@ fn handle_dataset_list(
 /// # Errors
 ///
 /// [`Error::PoolNotFound`] if the pool is not registered.
-fn handle_snapshot_list(
+fn handle_snapshot_list<T: NvInput>(
     ctx: &OxidefsContext,
     full_name: &str,
-    _input: &Nvlist,
+    _input: &T,
     _txg: Txg,
 ) -> OxideResult<Nvlist> {
     let pool_name = pool_name_from(full_name);
@@ -697,7 +697,7 @@ fn handle_snapshot_list(
 /// [`Error::PoolNotFound`] if the pool is not registered, [`Error::InvalidArgument`]
 /// (an empty name), [`Error::TemporarilyUnavailable`] (non-root datasets
 /// remain and `force` is not set — C `must use -f`), or the engine's error.
-fn handle_pool_destroy(ctx: &OxidefsContext, name: &str, input: &Nvlist) -> OxideResult<Nvlist> {
+fn handle_pool_destroy<T: NvInput>(ctx: &OxidefsContext, name: &str, input: &T) -> OxideResult<Nvlist> {
     if name.is_empty() {
         return Err(Error::InvalidArgument);
     }
@@ -795,11 +795,11 @@ fn handle_pool_import(
 /// [`Error::InvalidArgument`] (an empty name), [`Error::PoolNotFound`],
 /// [`Error::NotPermitted`] (the pool is not open — a re-export), or the
 /// engine's I/O error.
-fn handle_pool_export(
+fn handle_pool_export<T: NvInput>(
     backend: &dyn PoolBackend,
     ctx: &OxidefsContext,
     name: &str,
-    input: &Nvlist,
+    input: &T,
 ) -> OxideResult<Nvlist> {
     if name.is_empty() {
         return Err(Error::InvalidArgument);
@@ -906,11 +906,11 @@ fn handle_pool_scrub(
 /// [`Error::PoolNotFound`], [`Error::AlreadyExists`] (duplicate / in-use
 /// leg), [`Error::NotSupported`] (a non-disk/file leg kind, or the pool
 /// is not open), or the engine's I/O error.
-fn handle_vdev_add(
+fn handle_vdev_add<T: NvInput>(
     backend: &dyn PoolBackend,
     ctx: &OxidefsContext,
     name: &str,
-    input: &Nvlist,
+    input: &T,
 ) -> OxideResult<Nvlist> {
     if name.is_empty() {
         return Err(Error::InvalidArgument);
@@ -948,11 +948,11 @@ fn handle_vdev_add(
 /// not a single disk/file leaf), [`Error::NoSpaceLeft`] (the new leg is
 /// smaller than the source leg), [`Error::AlreadyExists`] (the new leg is
 /// in the pool or in use), or the engine's I/O error.
-fn handle_vdev_attach(
+fn handle_vdev_attach<T: NvInput>(
     backend: &dyn PoolBackend,
     ctx: &OxidefsContext,
     name: &str,
-    input: &Nvlist,
+    input: &T,
 ) -> OxideResult<Nvlist> {
     if name.is_empty() {
         return Err(Error::InvalidArgument);
@@ -986,11 +986,11 @@ fn handle_vdev_attach(
 /// no top has that path), [`Error::PoolNotFound`],
 /// [`Error::NotSupported`] (removing the pool's first / data-holding top —
 /// a pool must keep at least one top), or the engine's I/O error.
-fn handle_vdev_remove(
+fn handle_vdev_remove<T: NvInput>(
     backend: &dyn PoolBackend,
     ctx: &OxidefsContext,
     name: &str,
-    input: &Nvlist,
+    input: &T,
 ) -> OxideResult<Nvlist> {
     if name.is_empty() {
         return Err(Error::InvalidArgument);
@@ -1037,11 +1037,11 @@ fn handle_vdev_remove(
 /// [`Error::NotSupported`] (a volume / unformed dataset, or a backend
 /// without a stream seam), [`Error::Other`] (the incremental anchor is not
 /// an earlier snapshot of the same head), [`Error::Io`] (a stream failure).
-fn handle_send(
+fn handle_send<T: NvInput>(
     backend: &dyn PoolBackend,
     ctx: &OxidefsContext,
     full_name: &str,
-    input: &Nvlist,
+    input: &T,
     txg: Txg,
 ) -> OxideResult<Nvlist> {
     if full_name.is_empty() {
@@ -1185,11 +1185,11 @@ fn handle_send(
 /// an incremental target that is absent or not anchored),
 /// [`Error::NotSupported`] (a backend without a stream seam),
 /// [`Error::Io`] (a stream failure).
-fn handle_receive(
+fn handle_receive<T: NvInput>(
     backend: &dyn PoolBackend,
     ctx: &OxidefsContext,
     full_name: &str,
-    input: &Nvlist,
+    input: &T,
     txg: Txg,
 ) -> OxideResult<Nvlist> {
     if full_name.is_empty() {
@@ -1489,10 +1489,10 @@ fn handle_receive(
 /// [`Error::NotFound`] (an unknown property), [`Error::InvalidArgument`]
 /// (a derived / read-only property, or a value of the wrong kind — the
 /// DSL's own gate).
-fn handle_set_prop(
+fn handle_set_prop<T: NvInput>(
     ctx: &OxidefsContext,
     full_name: &str,
-    input: &Nvlist,
+    input: &T,
     txg: Txg,
 ) -> OxideResult<Nvlist> {
     if full_name.is_empty() {
@@ -1582,10 +1582,10 @@ fn parse_size(raw: &str) -> OxideResult<u64> {
 /// [`Error::InvalidArgument`] (an empty name, no `prop`, or a derived
 /// property), [`Error::PoolNotFound`], [`Error::DatasetNotFound`],
 /// [`Error::NotFound`] (an unknown property).
-fn handle_inherit_prop(
+fn handle_inherit_prop<T: NvInput>(
     ctx: &OxidefsContext,
     full_name: &str,
-    input: &Nvlist,
+    input: &T,
     txg: Txg,
 ) -> OxideResult<Nvlist> {
     if full_name.is_empty() {
@@ -1679,7 +1679,7 @@ fn handle_pool_get_props(ctx: &OxidefsContext, name: &str) -> OxideResult<Nvlist
 /// [`Error::PoolNotFound`], [`Error::NotSupported`] (an unknown
 /// `feature@<name>`), [`Error::InvalidArgument`] (a feature value other
 /// than `enabled`).
-fn handle_pool_set_props(ctx: &OxidefsContext, name: &str, input: &Nvlist) -> OxideResult<Nvlist> {
+fn handle_pool_set_props<T: NvInput>(ctx: &OxidefsContext, name: &str, input: &T) -> OxideResult<Nvlist> {
     // The pool must exist (the op itself is a registry no-op).
     get_pool(ctx, name)?;
 
@@ -1814,10 +1814,34 @@ pub fn dispatch(
     }
 
     // 1. Decode the input nvlist (or an empty one if `zc_nvlist_src_size`
-    //    is 0 — the "no input" state, valid for most commands). An `Err`
-    //    is mapped to its errno and dropped **here** (see the return-value
-    //    contract above — no `Error` crosses the crate boundary).
-    let input = dispatch_payload!(wire.src_nvlist());
+    //    is 0 — the "no input" state, valid for most commands) into an
+    //    **allocation-free** `BorrowedNvlist` (a view over the `zc_nvlist_src`
+    //    buffer — no `Vec`, no `String`, no `GFP_KERNEL`). An `Err` is mapped
+    //    to its errno and dropped **here** (see the return-value contract
+    //    above — no `Error` crosses the crate boundary).
+    //
+    //    # The box-panic fix (2026-12-12, 13:25 bluescreen)
+    //    The owned `src_nvlist` decodes into a `Nvlist` (a `String` per field)
+    //    — a `GFP_KERNEL` alloc in the ioctl (fault/atomic) context, which is
+    //    illegal and panics the kernel. `src_nvlist_view` returns a
+    //    `BorrowedNvlist` (allocation-free) instead. The 15 read-only handlers
+    //    (the common data-plane path) are generic over the `NvInput` trait and
+    //    read the view with the same getters. The 4 handlers that need owned
+    //    data (the 3 pool handlers that pass the input to the `PoolBackend`
+    //    trait object, and `handle_destroy_snaps` which reads a string array
+    //    into owned `String`s) convert the view to an owned `Nvlist` (a
+    //    bounded alloc, only for those rare setup-path commands).
+    let input_view = dispatch_payload!(wire.src_nvlist_view());
+    // Convert the allocation-free view to an owned `Nvlist` (a bounded
+    // alloc — one `String` per pair name + value bytes), for the 4 handlers
+    // that need owned data.
+    let input_owned = |view: &BorrowedNvlist| -> OxideResult<Nvlist> {
+        let mut n = Nvlist::new();
+        for (name, value) in view.iter_owned_pairs() {
+            n.set(name.as_str(), value);
+        }
+        Ok(n)
+    };
     // 2. The pool / dataset name (K1 already verified it is NUL-terminated).
     let name = wire.name().unwrap_or("");
 
@@ -1825,32 +1849,46 @@ pub fn dispatch(
     let reply = match cmd_code {
         ZFS_IOC_POOL_STATS => dispatch_payload!(handle_pool_stats(ctx, name, txg)),
         ZFS_IOC_POOL_CONFIGS => dispatch_payload!(handle_pool_configs(ctx, name)),
-        ZFS_IOC_CREATE => dispatch_payload!(handle_create(ctx, name, &input, txg)),
-        ZFS_IOC_DESTROY => dispatch_payload!(handle_destroy(ctx, name, &input, txg)),
-        ZFS_IOC_SNAPSHOT => dispatch_payload!(handle_snapshot(ctx, name, &input, txg)),
-        ZFS_IOC_TMP_SNAPSHOT => dispatch_payload!(handle_snapshot(ctx, name, &input, txg)),
-        ZFS_IOC_CLONE => dispatch_payload!(handle_clone(ctx, name, &input, txg)),
-        ZFS_IOC_DESTROY_SNAPS => dispatch_payload!(handle_destroy_snaps(ctx, name, &input, txg)),
-        ZFS_IOC_DATASET_LIST_NEXT => dispatch_payload!(handle_dataset_list(ctx, name, &input, txg)),
+        ZFS_IOC_CREATE => dispatch_payload!(handle_create(ctx, name, &input_view, txg)),
+        ZFS_IOC_DESTROY => dispatch_payload!(handle_destroy(ctx, name, &input_view, txg)),
+        ZFS_IOC_SNAPSHOT => dispatch_payload!(handle_snapshot(ctx, name, &input_view, txg)),
+        ZFS_IOC_TMP_SNAPSHOT => dispatch_payload!(handle_snapshot(ctx, name, &input_view, txg)),
+        ZFS_IOC_CLONE => dispatch_payload!(handle_clone(ctx, name, &input_view, txg)),
+        ZFS_IOC_DESTROY_SNAPS => {
+            let owned = dispatch_payload!(input_owned(&input_view));
+            dispatch_payload!(handle_destroy_snaps(ctx, name, &owned, txg))
+        }
+        ZFS_IOC_DATASET_LIST_NEXT => {
+            dispatch_payload!(handle_dataset_list(ctx, name, &input_view, txg))
+        }
         ZFS_IOC_SNAPSHOT_LIST_NEXT => {
-            dispatch_payload!(handle_snapshot_list(ctx, name, &input, txg))
+            dispatch_payload!(handle_snapshot_list(ctx, name, &input_view, txg))
         }
-        ZFS_IOC_POOL_DESTROY => dispatch_payload!(handle_pool_destroy(ctx, name, &input)),
-        ZFS_IOC_POOL_CREATE => dispatch_payload!(handle_pool_create(backend, ctx, name, &input)),
-        ZFS_IOC_POOL_IMPORT => dispatch_payload!(handle_pool_import(backend, ctx, name, &input)),
-        ZFS_IOC_POOL_EXPORT => dispatch_payload!(handle_pool_export(backend, ctx, name, &input)),
-        ZFS_IOC_POOL_TRYIMPORT => dispatch_payload!(handle_pool_tryimport(backend, &input)),
+        ZFS_IOC_POOL_DESTROY => dispatch_payload!(handle_pool_destroy(ctx, name, &input_view)),
+        ZFS_IOC_POOL_CREATE => {
+            let owned = dispatch_payload!(input_owned(&input_view));
+            dispatch_payload!(handle_pool_create(backend, ctx, name, &owned))
+        }
+        ZFS_IOC_POOL_IMPORT => {
+            let owned = dispatch_payload!(input_owned(&input_view));
+            dispatch_payload!(handle_pool_import(backend, ctx, name, &owned))
+        }
+        ZFS_IOC_POOL_EXPORT => dispatch_payload!(handle_pool_export(backend, ctx, name, &input_view)),
+        ZFS_IOC_POOL_TRYIMPORT => {
+            let owned = dispatch_payload!(input_owned(&input_view));
+            dispatch_payload!(handle_pool_tryimport(backend, &owned))
+        }
         ZFS_IOC_POOL_SCRUB => dispatch_payload!(handle_pool_scrub(backend, ctx, name)),
-        ZFS_IOC_VDEV_ADD => dispatch_payload!(handle_vdev_add(backend, ctx, name, &input)),
+        ZFS_IOC_VDEV_ADD => dispatch_payload!(handle_vdev_add(backend, ctx, name, &input_view)),
         ZFS_IOC_VDEV_REMOVE => {
-            dispatch_payload!(handle_vdev_remove(backend, ctx, name, &input))
+            dispatch_payload!(handle_vdev_remove(backend, ctx, name, &input_view))
         }
-        ZFS_IOC_VDEV_ATTACH => dispatch_payload!(handle_vdev_attach(backend, ctx, name, &input)),
-        ZFS_IOC_SET_PROP => dispatch_payload!(handle_set_prop(ctx, name, &input, txg)),
-        ZFS_IOC_INHERIT_PROP => dispatch_payload!(handle_inherit_prop(ctx, name, &input, txg)),
-        ZFS_IOC_SEND => dispatch_payload!(handle_send(backend, ctx, name, &input, txg)),
-        ZFS_IOC_RECV => dispatch_payload!(handle_receive(backend, ctx, name, &input, txg)),
-        ZFS_IOC_POOL_SET_PROPS => dispatch_payload!(handle_pool_set_props(ctx, name, &input)),
+        ZFS_IOC_VDEV_ATTACH => dispatch_payload!(handle_vdev_attach(backend, ctx, name, &input_view)),
+        ZFS_IOC_SET_PROP => dispatch_payload!(handle_set_prop(ctx, name, &input_view, txg)),
+        ZFS_IOC_INHERIT_PROP => dispatch_payload!(handle_inherit_prop(ctx, name, &input_view, txg)),
+        ZFS_IOC_SEND => dispatch_payload!(handle_send(backend, ctx, name, &input_view, txg)),
+        ZFS_IOC_RECV => dispatch_payload!(handle_receive(backend, ctx, name, &input_view, txg)),
+        ZFS_IOC_POOL_SET_PROPS => dispatch_payload!(handle_pool_set_props(ctx, name, &input_view)),
         ZFS_IOC_POOL_GET_PROPS => dispatch_payload!(handle_pool_get_props(ctx, name)),
 
         // 4. The rest of the 43-command MVP set is not yet implemented in

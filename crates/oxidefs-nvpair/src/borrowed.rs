@@ -34,6 +34,7 @@
 //! offsets. The host build uses it too (the adapter's `src_nvlist` returns
 //! it in both modes).
 
+use alloc::string::String;
 use super::{
     DATA_TYPE_BOOLEAN, DATA_TYPE_BOOLEAN_VALUE, DATA_TYPE_BYTE, DATA_TYPE_HRTIME,
     DATA_TYPE_INT32, DATA_TYPE_INT64, DATA_TYPE_STRING, DATA_TYPE_UINT32, DATA_TYPE_UINT64,
@@ -316,6 +317,73 @@ impl<'a> BorrowedNvlist<'a> {
     #[must_use]
     pub fn contains(&self, name: &str) -> bool {
         self.find_pair_offset(name).is_some()
+    }
+
+    /// Iterate the pairs as **owned** `(name: String, value: NvpairValue)`
+    /// pairs (a **bounded** allocation — one `String` per pair name + the
+    /// value bytes). Used by the 4 owned handlers (the 3 pool handlers that
+    /// pass the input to the `PoolBackend` trait object, and
+    /// `handle_destroy_snaps` which reads a string array into owned
+    /// `String`s) to convert the allocation-free view to an owned `Nvlist`.
+    ///
+    /// This is a **bounded** alloc (the nvlist is a handful of pairs, the
+    /// `zfs_cmd_t` is ≤ 13,744 B), not the **unbounded** per-field `String`
+    /// alloc that was the box-panic (which happened on *every* ioctl, for
+    /// *every* field). It's only called for the 4 rare setup-path commands,
+    /// not the common data-plane path.
+    pub fn iter_owned_pairs(&self) -> impl Iterator<Item = (String, super::NvpairValue)> + '_ {
+        (0..(self.pair_count as usize)).filter_map(move |i| {
+            let off = self.pair_offsets[i] as usize;
+            if off + 16 > self.buf.len() {
+                return None;
+            }
+            let name_sz_i = i16::from_le_bytes([self.buf[off + 4], self.buf[off + 5]]);
+            if name_sz_i < 0 {
+                return None;
+            }
+            let name_sz = name_sz_i as usize;
+            let name_start = off + 16;
+            if name_start + name_sz > self.buf.len() {
+                return None;
+            }
+            let raw = &self.buf[name_start..name_start + name_sz];
+            let name_end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+            let name = String::from_utf8_lossy(&raw[..name_end]).into_owned();
+            let (value_offset, dtype, elem) = self.value_region(off)?;
+            let value = match dtype {
+                DATA_TYPE_BOOLEAN => super::NvpairValue::Bool(true),
+                DATA_TYPE_STRING => {
+                    let end = self.buf[value_offset..].iter().position(|&b| b == 0)? + value_offset;
+                    super::NvpairValue::String(String::from_utf8_lossy(&self.buf[value_offset..end]).into_owned())
+                }
+                DATA_TYPE_UINT64 | DATA_TYPE_INT64 | DATA_TYPE_HRTIME => {
+                    if value_offset + 8 > self.buf.len() {
+                        return None;
+                    }
+                    super::NvpairValue::U64(u64::from_le_bytes(self.buf[value_offset..value_offset + 8].try_into().ok()?))
+                }
+                DATA_TYPE_UINT32 | DATA_TYPE_INT32 => {
+                    if value_offset + 4 > self.buf.len() {
+                        return None;
+                    }
+                    super::NvpairValue::U32(u32::from_le_bytes(self.buf[value_offset..value_offset + 4].try_into().ok()?))
+                }
+                DATA_TYPE_BYTE => {
+                    if value_offset >= self.buf.len() {
+                        return None;
+                    }
+                    super::NvpairValue::Byte(self.buf[value_offset])
+                }
+                _ => {
+                    // A scalar/array type the 4 owned handlers don't need —
+                    // skip it (the pool vdev spec + destroy_snaps tags use
+                    // string/bool/u64, all handled above).
+                    return None;
+                }
+            };
+            let _ = elem; // nelem is implicit in the value type
+            Some((name, value))
+        })
     }
 }
 
