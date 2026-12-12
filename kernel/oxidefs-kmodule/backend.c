@@ -419,6 +419,7 @@ struct ox_pool {
 	 * is one-past-the-end of the backing. Append-only: a served chunk is
 	 * not recycled (see OX_POOL_RESERVE_CLASS). Protected by `lock`. */
 	void *ovf_next;			/* next byte to hand out from the reserve */
+	void *ovf_start;			/* the start of the reserve region (for the degenerate exhaustion path) */
 	void *ovf_end;			/* one-past-the-end of the backing (= region end) */
 	size_t ovf_used;			/* bytes served from the reserve so far (exhaustion budget) */
 	/* The regions (so `oxidefs_pool_grow` can append, and the unload
@@ -736,6 +737,7 @@ long oxidefs_pool_init(unsigned int mb)
 		pool_size = total - reserve;
 		ox_pool.reserve_next = base;
 		ox_pool.reserve_end = (void *)((unsigned long)base + pool_size);
+		ox_pool.ovf_start = (void *)((unsigned long)base + pool_size);
 		ox_pool.ovf_next = (void *)((unsigned long)base + pool_size);
 		ox_pool.ovf_end = (void *)((unsigned long)base + total);
 		ox_pool.ovf_used = 0;
@@ -846,7 +848,6 @@ static void *ox_reserve_pop(size_t size)
 {
 	void *block;
 	size_t sz;
-	unsigned long base_of_first;
 
 	/* The block must hold the request + the 16-byte allocator header.
 	 * Round up to 16 (the header size) so the payload offset stays
@@ -884,13 +885,15 @@ static void *ox_reserve_pop(size_t size)
 	 * module degrades. This is the "proper behavior" floor. */
 	spin_unlock(&ox_pool.lock);
 	ox_pool.refused_exhausted++;
-	base_of_first = (unsigned long)ox_pool.regions[0].base
-			+ ox_pool.total_backing - OX_POOL_RESERVE_BYTES;
-	/* Return the first reserve block (the head of the reserve region). It
-	 * is inside the backing, so it is a valid kernel pointer. The caller
-	 * (the Rust `Err` path) will see the exhaustion via the halt flag. */
+	/* The first reserve block is the head of the reserve region. Use the
+	 * ACTUAL reserve start (ovf_start, set at init to the real split point)
+	 * — NOT `total - OX_POOL_RESERVE_BYTES`, which UNDERFLOWS when the
+	 * backing is smaller than OX_POOL_RESERVE_BYTES (the degenerate split:
+	 * a 64 MiB pool has a 16 MiB reserve, not a 256 MiB one). The host-leg
+	 * ASan test caught this: the underflow put `first` outside the backing
+	 * and the class-stamp write SEGV'd. */
 	{
-		void *first = (void *)base_of_first;
+		void *first = ox_pool.ovf_start;
 
 		*(int *)((void *)first + 8) = OX_POOL_RESERVE_CLASS;
 		return (void *)((unsigned long)first + 16u);
