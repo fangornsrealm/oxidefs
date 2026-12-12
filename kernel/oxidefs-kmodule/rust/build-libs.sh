@@ -592,6 +592,16 @@ if stale "$OUT/liboxidefs_zstd.rlib" "$ROOT/crates/oxidefs-zstd/src"; then
     -o "$OUT/liboxidefs_zstd.rlib" "$ROOT/crates/oxidefs-zstd/src/lib.rs"
 fi
 
+# ── oxidefs-arena (the no-growth data structures: SlabPool/AvlTree/List/
+#    FixedVec + the BufArena; `no_std`, NO deps beyond core+alloc — a leaf) ──
+if stale "$OUT/liboxidefs_arena.rlib" "$ROOT/crates/oxidefs-arena/src"; then
+  step "oxidefs-arena"
+  $RUSTC --edition=2021 --crate-name oxidefs_arena $KFL \
+    --extern core="$CORE" --extern alloc="$OUT/liballoc.rlib" \
+    --cfg 'feature="no_std"' \
+    -o "$OUT/liboxidefs_arena.rlib" "$ROOT/crates/oxidefs-arena/src/lib.rs"
+fi
+
 # ── oxidefs-zfs (the 9-layer engine; `no_std`, `zstd` codec off —
 #    the zstd *feature* (compression of new blocks) is opt-in and not
 #    needed to read existing blocks; decompression is via the always-
@@ -599,6 +609,7 @@ fi
 if stale "$OUT/liboxidefs_zfs.rlib" "$ROOT/crates/oxidefs-zfs/src" \
      "$OUT/liboxidefs_core.rlib" "$OUT/liboxidefs_kernel.rlib" \
      "$OUT/liboxidefs_safe.rlib" "$OUT/liboxidefs_nvpair.rlib" \
+     "$OUT/liboxidefs_arena.rlib" \
      "$OUT/liboxidefs_zstd.rlib" \
      "$OUT/liblog.rlib" "$OUT/libsha2.rlib" "$OUT/liblz4_flex.rlib" \
      "$OUT/libaes.rlib" "$OUT/libaes_gcm.rlib" "$OUT/libhmac.rlib" "$OUT/libhkdf.rlib"; then
@@ -616,6 +627,7 @@ if stale "$OUT/liboxidefs_zfs.rlib" "$ROOT/crates/oxidefs-zfs/src" \
     --extern oxidefs_kernel="$OUT/liboxidefs_kernel.rlib" \
     --extern oxidefs_safe="$OUT/liboxidefs_safe.rlib" \
     --extern oxidefs_nvpair="$OUT/liboxidefs_nvpair.rlib" \
+    --extern oxidefs_arena="$OUT/liboxidefs_arena.rlib" \
     --extern oxidefs_zstd="$OUT/liboxidefs_zstd.rlib" \
     -L "$OUT" -L "$OUT/host/target/release/deps" \
     --cfg 'feature="no_std"' \

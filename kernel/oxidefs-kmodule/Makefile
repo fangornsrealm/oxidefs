@@ -176,6 +176,7 @@ OX_ENGINE_RUSTFLAGS = \
     --extern oxidefs_nvpair=$(OXLDIR)/liboxidefs_nvpair.rlib \
     --extern oxidefs_kernel=$(OXLDIR)/liboxidefs_kernel.rlib \
     --extern oxidefs_safe=$(OXLDIR)/liboxidefs_safe.rlib \
+    --extern oxidefs_arena=$(OXLDIR)/liboxidefs_arena.rlib \
     --extern oxidefs_zstd=$(OXLDIR)/liboxidefs_zstd.rlib \
     --extern oxidefs_zfs=$(OXLDIR)/liboxidefs_zfs.rlib \
     --extern oxidefs_kmod_adapter=$(OXLDIR)/liboxidefs_kmod_adapter.rlib \

@@ -71,9 +71,6 @@ impl Dnode {
                 if !inner.bptree.contains(0, blkid) {
                     inner.bptree.insert(0, blkid, BlkPtr::ZERO);
                 }
-                if std::env::var("DBG_ALLOC").is_ok() && blkid % 500 == 0 {
-                    eprintln!("DBG alloc_block(0,{}): count={} top={}", blkid, inner.bptree.count(), inner.bptree.top_level());
-                }
                 Ok(())
             }
             _ => {

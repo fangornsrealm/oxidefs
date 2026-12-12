@@ -84,6 +84,7 @@ oxidefs-y := oxidefs_main.o params.o backend.o ktime_shim.o \
     $(OXR)/liboxidefs_kmod_adapter.a \
     $(OXR)/liballoc.a \
     $(OXR)/liboxidefs_zfs.a \
+    $(OXR)/liboxidefs_arena.a \
     $(OXR)/liboxidefs_core.a \
     $(OXR)/liblog.a \
     $(OXR)/libpolyval.a \
