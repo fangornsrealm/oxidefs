@@ -488,6 +488,33 @@ impl Nvlist {
         Self::default()
     }
 
+    /// Construct an empty nvlist whose `pairs` `Vec` is pre-reserved for
+    /// `capacity` pairs.
+    ///
+    /// # Why this matters (2026-12-12 box-panic)
+    ///
+    /// `set()` (below) does `self.pairs.push(...)` on a fresh, empty
+    /// `Vec<Nvpair>`, so the **first** (and 2nd, 4th, …) `set_*` of a builder
+    /// chain is a **`RawVec::finish_grow` re-entrant allocation**. In the
+    /// in-kernel module that is a `GFP_KERNEL` alloc reached during a user
+    /// page-fault / atomic context — **illegal** → `Fatal exception in
+    /// interrupt` (user `RIP:0033`). Pre-reserving the `pairs` capacity means
+    /// a builder that adds `≤ capacity` new pairs **never grows** the `Vec`.
+    /// Use this in the engine's nvlist builders (`node_config`,
+    /// `config_head`, the reply builders, `VdevZapLayout`, the `children`
+    /// `Vec<Nvlist>`) so the `set_*` chains are growth-free.
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            pairs: Vec::with_capacity(capacity),
+        }
+    }
+
+    /// Reserve room for `additional` more pairs (call before a `set_*` chain
+    /// that adds `additional` new keys). Idempotent if already enough.
+    pub fn reserve_pairs(&mut self, additional: usize) {
+        self.pairs.reserve(additional);
+    }
+
     pub fn len(&self) -> usize {
         self.pairs.len()
     }

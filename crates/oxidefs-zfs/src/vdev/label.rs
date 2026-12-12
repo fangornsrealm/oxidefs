@@ -1011,7 +1011,12 @@ fn node_config(
     vdev_zaps: Option<&VdevZapLayout>,
 ) -> Nvlist {
     let vd = &vdevs[idx];
-    let mut nv = Nvlist::new();
+    // Pre-reserve the `pairs` Vec (20 slots covers every `set_*` in this
+    // builder) so the `set_*` chain below is a **single allocation with no
+    // growth** (the 2026-12-12 box-panic: a `pairs.push` growth in the
+    // in-kernel ioctl path is a re-entrant `GFP_KERNEL` alloc in a fault
+    // context — illegal).
+    let mut nv = Nvlist::with_capacity(20);
     nv.set_string("type", vd.kind.name());
     nv.set_u64("id", id);
     nv.set_u64("guid", vd.guid);
@@ -1137,21 +1142,22 @@ fn node_config(
     }
 
     if !is_leaf(vd) {
-        let children: Vec<Nvlist> = vd
-            .children
-            .iter()
-            .enumerate()
-            .map(|(c, cid)| {
-                node_config(
-                    vdevs,
-                    cid.get() as usize - 1,
-                    c as u64,
-                    create_txg,
-                    metaslab_array,
-                    vdev_zaps,
-                )
-            })
-            .collect();
+        // Pre-size the children `Vec` to the exact count (one element per
+        // child) so the build below is a **single allocation with no
+        // growth** (the 2026-12-12 box-panic: a `Vec<Nvlist>` growth in the
+        // in-kernel ioctl path is a re-entrant `GFP_KERNEL` alloc in a fault
+        // context — illegal).
+        let mut children: Vec<Nvlist> = Vec::with_capacity(vd.children.len());
+        for (c, cid) in vd.children.iter().enumerate() {
+            children.push(node_config(
+                vdevs,
+                cid.get() as usize - 1,
+                c as u64,
+                create_txg,
+                metaslab_array,
+                vdev_zaps,
+            ));
+        }
         nv.set_nvlist_array("children", children);
     }
 
