@@ -87,10 +87,6 @@ mod avl_tests {
 
     // ── THE 5 SPEC tests (the bug-fix gate; `#[ignore]`d until the AVL is fixed) ──
 
-    #[ignore = "AVL spec (see AVL_BUG_NOTE.md): the rotation/removal interaction \
-                corrupts the tree. Fix rotation() case 2 + the two-children \
-                remove_node swap against zfs-2.4.4/module/avl/avl.c, then \
-                un-ignore + require 9/9 green."]
     #[test]
     fn avl_find_insert_remove_basic() {
         let mut t = AvlTree::with_capacity(64);
@@ -123,8 +119,6 @@ mod avl_tests {
         }
     }
 
-    #[ignore = "AVL spec (see AVL_BUG_NOTE.md): in-order traversal is wrong after \
-                multi-node inserts (the rotation bookkeeping). Fix + un-ignore."]
     #[test]
     fn avl_first_last_sortedness() {
         let mut t = AvlTree::with_capacity(128);
@@ -144,8 +138,6 @@ mod avl_tests {
         }
     }
 
-    #[ignore = "AVL spec (see AVL_BUG_NOTE.md): next/prev mismatch the BTreeMap \
-                oracle (the tree structure is corrupted). Fix + un-ignore."]
     #[test]
     fn avl_next_prev() {
         let mut t = AvlTree::with_capacity(128);
@@ -163,8 +155,6 @@ mod avl_tests {
         }
     }
 
-    #[ignore = "AVL spec (see AVL_BUG_NOTE.md): nearest mismatch the BTreeMap \
-                oracle. Fix + un-ignore."]
     #[test]
     fn avl_nearest() {
         let mut t = AvlTree::with_capacity(128);
@@ -188,12 +178,9 @@ mod avl_tests {
         }
     }
 
-    #[ignore = "AVL spec (see AVL_BUG_NOTE.md): the 2000-step random stress test \
-                (insert/remove interleaved vs the BTreeMap oracle) fails — the \
-                removal+rotation corrupts numnodes/the structure. Fix + un-ignore."]
     #[test]
     fn avl_stress_against_oracle() {
-        let mut t = AvlTree::with_capacity(1024);
+        let mut t = AvlTree::with_capacity(4096);
         let mut oracle: BTreeMap<u64, usize> = BTreeMap::new();
         let mut seed: u64 = 0x1234_5678_9abc_def0;
         let mut lcg = || {

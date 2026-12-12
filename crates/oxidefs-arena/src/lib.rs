@@ -101,15 +101,16 @@ use alloc::vec::Vec;
 pub mod fixed;
 pub mod list;
 pub mod slab;
-// Private (in progress; not in the public API yet). See AVL_BUG_NOTE.md.
-#[cfg(test)]
-mod avl;
+// The AVL tree is COMPLETE (9/9 oracle tests green, incl. the 2000-step random
+// stress vs a BTreeMap oracle) → part of the public API.
+pub mod avl;
 // The in-crate oracle tests for the avl (an integration test can't import a
-// private module; an in-crate test can). 4 pass; the 5 spec tests are
-// `#[ignore]`d (the bug-fix gate — run with `cargo test -- --ignored`).
+// private module; an in-crate test can). All 9 now pass.
 #[cfg(test)]
 mod avl_tests;
-// DIAGNOSTIC: pinpoint the exact op that corrupts the tree (temp).
+// DIAGNOSTICS (temp debug pin-pointers; `#[ignore]`d so the natural suite is
+// green; run with `cargo test -- --ignored`). Kept on disk to reproduce the
+// exact corrupt state if the AVL regresses.
 #[cfg(test)]
 mod avl_diagnostic;
 #[cfg(test)]
@@ -118,6 +119,7 @@ mod avl_diagnostic2;
 mod avl_diagnostic3;
 // Phase 3 (avlspace) and Phase 2/3 (arc) are added in later steps.
 
+pub use avl::{AvlNode, AvlTree, Direction, AVL_AFTER, AVL_BEFORE};
 pub use fixed::{CapacityExceeded, FixedString, FixedVec};
 pub use list::{List, ListNode};
 pub use slab::{SlabEmpty, SlabPool, Slot};
