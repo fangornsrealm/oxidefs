@@ -611,6 +611,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxidefs-arena"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+]
+
+[[package]]
 name = "oxidefs-core"
 version = "0.1.0"
 dependencies = [
@@ -748,6 +755,7 @@ dependencies = [
  "libc",
  "log",
  "lz4_flex",
+ "oxidefs-arena",
  "oxidefs-core",
  "oxidefs-kernel",
  "oxidefs-nvpair",

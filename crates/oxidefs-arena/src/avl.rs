@@ -183,6 +183,14 @@ impl<K: Copy + Clone + Default + core::fmt::Debug, V: Copy + Clone + Default> Av
 
     // ── ZFS avl.h op set ──────────────────────────────────────────────
 
+    /// The **mutable** value for key `k` (or `None`) — for the owner to mutate
+    /// in place (ZFS `avl_find` + a write). **Allocation-free** (a tree walk +
+    /// a slab `get_mut`).
+    pub fn get_mut(&mut self, k: K) -> Option<&mut V> {
+        let slot = self.find_slot(k)?;
+        self.pool.get_mut(Slot::from(slot)).map(|n| &mut n.value)
+    }
+
     /// `avl_find` (ZFS `avl.h:176`): the value for key `k` (or `None`).
     /// **Allocation-free** (a tree walk).
     pub fn find(&self, k: K) -> Option<V> {

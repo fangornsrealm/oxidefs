@@ -33,6 +33,7 @@ no_std = [
 zstd = []
 
 [dependencies]
+oxidefs-arena = { workspace = true }
 oxidefs-core = { workspace = true }
 oxidefs-kernel = { workspace = true }
 oxidefs-safe = { workspace = true }

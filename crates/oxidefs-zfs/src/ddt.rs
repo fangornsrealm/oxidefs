@@ -140,6 +140,15 @@ impl DdtKey {
     }
 }
 
+/// A `Compare<DdtKey>` (oxidefs-arena / ZFS `avl_compare_t`) for the dedup
+/// table: compare the key as a sequence of `uint64` words (the four
+/// little-endian checksum words, then the property word) — the same ordering
+/// as the `Ord` impl, expressed as −1/0/+1.
+pub fn ddt_key_compare(a: &DdtKey, b: &DdtKey) -> i32 {
+    let (aw, bw) = (a.cksum.as_words(), b.cksum.as_words());
+    (aw[0], aw[1], aw[2], aw[3], a.prop).cmp(&(bw[0], bw[1], bw[2], bw[3], b.prop)) as i32
+}
+
 impl Ord for DdtKey {
     /// `ddt_key_compare` — compare the key as a sequence of `uint64` words: the
     /// four little-endian checksum words, then the property word.
@@ -172,7 +181,7 @@ impl Hash for DdtKey {
 /// A live DDT entry (OpenZFS `ddt_univ_phys_t`, "flat" variant): where the
 /// stored block lives, how many blocks reference it, and when it was first
 /// stored.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DdtEntry {
     /// The stored block's device vectors (up to three; the rest are empty).
     pub dvas: [Dva; 3],
@@ -256,9 +265,13 @@ pub struct DdtStats {
 /// (matching the OpenZFS `ddt_lock` invariant: one lock guards all changes);
 /// the type is `Send + Sync` so the whole table can live behind a kernel
 /// [`Mutex`](oxidefs_kernel::sync::Mutex).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Ddt {
-    entries: BTreeMap<DdtKey, DdtEntry>,
+    // The dedup table: a **no-growth, allocation-free-on-the-hot-path** AVL
+    // (oxidefs-arena `AvlTree<DdtKey, DdtEntry>`) — the Phase-2 migration off
+    // `std::collections::BTreeMap` (whose `get`/`insert` re-entrantly call
+    // `std::alloc` = `GFP_KERNEL`, unsafe in the ioctl fault/atomic context).
+    entries: oxidefs_arena::AvlTree<DdtKey, DdtEntry>,
     // Cumulative (lifetime) counters — the `ddt_stat_t` `dds_num_dups` /
     // `dds_num_misses` / `dds_space_saved`.
     num_dups: u64,
@@ -270,13 +283,26 @@ impl Ddt {
     /// An empty table.
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self::with_capacity(1024)
+    }
+
+    /// An empty table with a fixed capacity of `n` entries (the no-growth
+    /// preallocation — the owner's init, in a sleepable context; after this the
+    /// hot path is allocation-free).
+    #[must_use]
+    pub fn with_capacity(n: usize) -> Self {
+        Ddt {
+            entries: oxidefs_arena::AvlTree::with_capacity(ddt_key_compare, n),
+            num_dups: 0,
+            num_misses: 0,
+            space_saved: 0,
+        }
     }
 
     /// The number of distinct blocks currently in the table.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.entries.numnodes() as usize
     }
 
     /// `true` if the table holds no blocks.
@@ -297,10 +323,10 @@ impl Ddt {
     /// `ddt_lookup`, this does **not** create a missing entry (that is
     /// [`Ddt::insert`]).
     #[must_use]
-    pub fn lookup(&self, bp: &BlkPtr, verify: bool) -> Option<&DdtEntry> {
+    pub fn lookup(&self, bp: &BlkPtr, verify: bool) -> Option<DdtEntry> {
         let key = DdtKey::from_blkptr(bp);
         self.entries
-            .get(&key)
+            .find(key)
             .filter(|e| !verify || Self::entry_matches(bp, e))
     }
 
@@ -319,7 +345,7 @@ impl Ddt {
     #[must_use]
     pub fn insert(&mut self, bp: &BlkPtr) -> DdtInsert {
         let key = DdtKey::from_blkptr(bp);
-        match self.entries.get_mut(&key) {
+        match self.entries.get_mut(key) {
             Some(entry) => {
                 // Dedup: reuse the existing block (one more reference).
                 entry.refs += 1;
@@ -353,11 +379,11 @@ impl Ddt {
     /// (matching) entry.
     pub fn remove(&mut self, bp: &BlkPtr, verify: bool) -> bool {
         let key = DdtKey::from_blkptr(bp);
-        match self.entries.get_mut(&key) {
+        match self.entries.get_mut(key) {
             Some(entry) if !verify || Self::entry_matches(bp, entry) => {
                 entry.refs = entry.refs.saturating_sub(1);
                 if entry.refs == 0 {
-                    self.entries.remove(&key);
+                    self.entries.remove(key);
                 }
                 true
             }
@@ -371,7 +397,7 @@ impl Ddt {
         F: FnMut(&DdtKey, &DdtEntry),
     {
         for (k, e) in self.entries.iter() {
-            f(k, e);
+            f(&k, &e);
         }
     }
 
@@ -385,7 +411,7 @@ impl Ddt {
             space_used += k.psize();
         }
         DdtStats {
-            num_blocks: self.entries.len() as u64,
+            num_blocks: self.entries.numnodes(),
             num_refs,
             num_dups: self.num_dups,
             num_misses: self.num_misses,
@@ -408,6 +434,13 @@ impl Ddt {
             }
         }
         true
+    }
+}
+
+impl Default for Ddt {
+    /// A default empty table (capacity 1024) — equivalent to [`Ddt::new`].
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -581,7 +614,7 @@ mod tests {
         nodvas.lsize = 512;
         nodvas.psize = 512;
         assert!(
-            Ddt::entry_matches(&nodvas, d.lookup(&b, false).unwrap()),
+            Ddt::entry_matches(&nodvas, &d.lookup(&b, false).unwrap()),
             "no DVAs ⇒ valid"
         );
     }
