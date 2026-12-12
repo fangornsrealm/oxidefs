@@ -410,10 +410,16 @@ lc_interop_ox2z() {
 # "File too large") — the plan's 30 TB legs are documented deviations.
 lc_mkleg() { # <path> <size_bytes>
     local p="$1" sz="$2"
+    # $SUDO: the kernel leg's `.img` legs are created/touched by the root
+    # `opool`/`ofs` CLI (sudo), so a later non-root `truncate`/`dd` on the
+    # same path (a re-run, or the attach/extend leg) fails with
+    # "Permission denied". Run the file op with the same $SUDO the rest of
+    # the kernel leg uses, so ownership matches. (The 15:23 run failed here:
+    # `truncate: cannot open .../leg_0.img for writing: Permission denied`.)
     if command -v truncate >/dev/null 2>&1; then
-        truncate -s "$sz" "$p" || fail "mkleg $p: truncate -s $sz"
+        "${SUDO[@]}" truncate -s "$sz" "$p" || fail "mkleg $p: truncate -s $sz"
     else
-        dd if=/dev/zero of="$p" bs=1M count=$((sz / 1048576)) status=none \
+        "${SUDO[@]}" dd if=/dev/zero of="$p" bs=1M count=$((sz / 1048576)) status=none \
             || fail "mkleg $p: dd $((sz / 1048576)) MiB"
     fi
 }

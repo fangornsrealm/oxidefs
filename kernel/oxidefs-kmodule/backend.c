@@ -55,7 +55,8 @@
 #include <linux/slab.h>
 #include <linux/printk.h>
 #include <linux/sched.h>	/* cond_resched / schedule_timeout: OOM-handler yield */
-#include <linux/interrupt.h>	/* irqs_disabled: context-aware GFP + fault-context guard */
+#include <linux/interrupt.h>	/* irqs_disabled: context-aware GFP */
+#include <linux/preempt.h>	/* in_atomic(): the reliable fault-context guard signal (15.06) */
 #include <linux/delay.h>	/* msecs_to_jiffies for the yield sleep */
 #include <linux/fs.h>
 #include <linux/file.h>
@@ -277,9 +278,22 @@ DEFINE_PER_CPU(int, ox_alloc_depth);
  * fault — so the asymmetry is in the safe direction. */
 static bool ox_alloc_forbidden_context(void)
 {
-	/* Primary signal: an atomic / fault / interrupt context, where a
-	 * sleepable (or even `GFP_ATOMIC` `kvmalloc`) allocation is the
-	 * double-fault trigger. */
+	/* Primary signal: a non-sleepable context — a spinlock held, a
+	 * hard/soft interrupt, or the **page-fault handler**. `in_atomic()`
+	 * (= `preempt_count() != 0`) is the reliable detector: it is non-zero
+	 * in *any* of those contexts, including the PREEMPT(volatile)
+	 * page-fault fast path, where `irqs_disabled()` is FALSE (the 15:26
+	 * crash: a `kernel_write` in `Spa::create`'s vdev I/O demand-faulted
+	 * the page cache — `do_anonymous_page` — and the fault handler's own
+	 * page/memcg allocation re-entered `oxidefs_kmalloc`; `irqs_disabled()`
+	 * was false there, so the old guard let it through → double fault).
+	 * A sleepable `kvmalloc`/`GFP_KERNEL` allocation in any of these
+	 * contexts is illegal (it schedules / faults while a fault is in
+	 * progress), so refuse. */
+	if (in_atomic())
+		return true;
+	/* Belt-and-suspenders: the legacy signal (true in hard/soft interrupt,
+	 * spinlock-held; kept because it is cheap and a superset check). */
 	if (irqs_disabled())
 		return true;
 	/* Secondary signal: we are already inside a guarded allocation on
@@ -590,6 +604,12 @@ long oxidefs_pool_init(unsigned int mb)
 	ox_pool.in_use = 0;
 	ox_pool.carved = 0;
 	ox_pool.ready = true;
+	/* 15.06 load diagnostic: record the guard is active (the `in_atomic()`
+	 * signal) + the pool size, so the next live test's dmesg confirms the
+	 * guard is in the running module (vs. a stale build). This is `insmod`,
+	 * process context, printk legal here. */
+	pr_info("oxidefs: 15.05/15.06 pool %zu MiB ready; re-entry guard ACTIVE (in_atomic + depth)\n",
+		total / (1024u * 1024u));
 	return 0;
 }
 
@@ -679,18 +699,24 @@ void *oxidefs_kmalloc(size_t size, size_t align)
 	if (align < sizeof(struct ox_kmalloc_hdr))
 		align = sizeof(struct ox_kmalloc_hdr);
 
-	/* 15.05 GUARD (the box-safety net). If this call is re-entered from a
-	 * fault / interrupt / nested-alloc context, refuse *now* — return NULL
-	 * (→ Rust Err → ioctl `EFAULT`) instead of touching memory management
-	 * inside the nested fault (the 13:25 / 14:50:38 double fault).
+	/* 15.05 GUARD (the box-safety net) + 15.06 `in_atomic()` signal.
+	 * If this call is re-entered from a fault / interrupt / nested-alloc
+	 * context, refuse *now* — return NULL (→ the kernel `srs` OOM path, or
+	 * the Rust Err → ioctl `EFAULT`) instead of touching memory management
+	 * inside the nested fault (the 13:25 / 14:50:38 / 15:26 / 15:34 double
+	 * faults). The `refused_fault_ctx` counter is incremented so the next
+	 * live test's dmesg / `/sys` tells us definitively whether the guard
+	 * caught the re-entry (vs. the OOM path being reached some other way).
 	 *
 	 * `ox_alloc_guard_enter` bumps the per-CPU depth only when we are
 	 * *allowed* to proceed; a nested caller (depth already > 0, or
-	 * `irqs_disabled()` true in the fault handler) is refused and leaves the
+	 * `in_atomic()` true in the fault handler) is refused and leaves the
 	 * counter untouched. The matching `ox_alloc_guard_release` runs on every
 	 * path that passes the guard. */
-	if (ox_alloc_guard_enter())
+	if (ox_alloc_guard_enter()) {
+		ox_pool.refused_fault_ctx++;
 		return NULL;
+	}
 
 	total = size + align + sizeof(struct ox_kmalloc_hdr);
 
