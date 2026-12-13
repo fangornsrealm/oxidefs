@@ -67,6 +67,7 @@
 #include <linux/spinlock.h>	/* spinlock: the pool's carve-from-reserve path (15.05) */
 #include <linux/kthread.h>	/* kthread: the 15.07b liveness heartbeat (wedge signal) */
 #include <linux/jiffies.h>	/* jiffies: the heartbeat's per-second tick */
+#include <linux/atomic.h>	/* READ_ONCE/WRITE_ONCE/cmpxchg: the lock-free reserve pop (15.09) */
 
 /* ─────────────────────────────────────────────────────────────────────
  * Soft-float runtime shims (integer signatures; see file header, job 1).
@@ -857,46 +858,61 @@ static void *ox_reserve_pop(size_t size)
 	if ((sz & 0xfu))
 		sz += 0x10u - (sz & 0xfu);
 
-	spin_lock(&ox_pool.lock);
-	/* Normal case: carve from the reserve region. */
-	if ((unsigned long)ox_pool.ovf_next + sz <= (unsigned long)ox_pool.ovf_end) {
-		block = ox_pool.ovf_next;
-		ox_pool.ovf_next = (void *)((unsigned long)block + sz);
-		ox_pool.ovf_used += sz;
-		spin_unlock(&ox_pool.lock);
+	/* 15.09 — LOCK-FREE reserve pop (the 05:26 crash fix).
+	 *
+	 * The previous version took `ox_pool.lock` (a spin_lock) here. That is
+	 * ILLEGAL in the fault context this function is called from (the
+	 * `count_memcg_events` re-entry runs inside a page-fault handler, where
+	 * a spin_lock is a double fault — the 05:26 crash at
+	 * `backend_main+0x1d0`). The reserve is **append-only** (a served chunk
+	 * is never recycled — see OX_POOL_RESERVE_CLASS), so `ovf_next` is a
+	 * **monotonically-advancing** pointer. A lock-free bump allocator via
+	 * `cmpxchg` (atomic CAS) is correct, thread-safe, and legal in fault
+	 * context (no sleeping, no spin). This is the same technique the kernel
+	 * uses for per-CPU counters and the slab's `smp` bump allocators.
+	 *
+	 * The CAS loop retries on contention (another CPU advanced ovf_next).
+	 * In practice contention is rare (the reserve is only hit on re-entry
+	 * or pool exhaustion, both infrequent), so the loop is a few iterations
+	 * at most. No lock, no sleep, no double fault. */
+	{
+		unsigned long next;
+		unsigned long end = (unsigned long)ox_pool.ovf_end;
+		int exhausted = 0;
+
+		for (;;) {
+			next = (unsigned long)READ_ONCE(ox_pool.ovf_next);
+			if (next + sz > end) {
+				/* Exhausted (sustained OOM). */
+				exhausted = 1;
+				break;
+			}
+			if (cmpxchg((unsigned long *)&ox_pool.ovf_next, next, next + sz) == next)
+				break;
+			/* Contended — retry. */
+		}
+
+		if (exhausted) {
+			/* Degenerate case: the reserve is exhausted (a sustained OOM).
+			 * Return the *first* reserve block as a last-resort alias.
+			 * This is NOT a clean state (the module is OOM'd), but it is
+			 * a VALID pointer (no NULL → no double fault), and the
+			 * `refused_exhausted` counter signals the wedge. The box
+			 * survives; the module degrades. */
+			void *first = ox_pool.ovf_start;
+
+			WRITE_ONCE(ox_pool.refused_exhausted, ox_pool.refused_exhausted + 1);
+			*(int *)((void *)first + 8) = OX_POOL_RESERVE_CLASS;
+			return (void *)((unsigned long)first + 16u);
+		}
+
+		block = (void *)next;
+		WRITE_ONCE(ox_pool.ovf_used, ox_pool.ovf_used + sz);
+		WRITE_ONCE(ox_pool.alloc_count, ox_pool.alloc_count + 1);
+		WRITE_ONCE(ox_pool.in_use, ox_pool.in_use + sz);
 		/* Stamp the sentinel class so kfree knows this is a reserve block. */
 		*(int *)((void *)block + 8) = OX_POOL_RESERVE_CLASS;
-		ox_pool.alloc_count++;
-		ox_pool.in_use += sz;
-		/* First reserve-serve is significant (the pool was exhausted or a
-		 * re-entry was caught) — log it (rate-limited, context-safe: this
-		 * is only reached when the guard fired OR the pool is exhausted,
-		 * both of which mean we are NOT in the page-fault fast path — the
-		 * guard path is the re-entry *itself*, which runs in the fault
-		 * context, so we must NOT printk here either. Use a counter-only
-		 * signal; the load diagnostic + /sys stats surface it). */
 		return (void *)((unsigned long)block + 16u);
-	}
-	/* Degenerate case: the reserve is exhausted (a sustained OOM). Return the
-	 * *first* reserve block as a last-resort alias. This is NOT a clean state
-	 * (the module is OOM'd), but it is a VALID pointer (no NULL → no double
-	 * fault), and the `refused_exhausted` counter + the sticky halt flag
-	 * (set by the Rust `Err` path) signal the wedge. The box survives; the
-	 * module degrades. This is the "proper behavior" floor. */
-	spin_unlock(&ox_pool.lock);
-	ox_pool.refused_exhausted++;
-	/* The first reserve block is the head of the reserve region. Use the
-	 * ACTUAL reserve start (ovf_start, set at init to the real split point)
-	 * — NOT `total - OX_POOL_RESERVE_BYTES`, which UNDERFLOWS when the
-	 * backing is smaller than OX_POOL_RESERVE_BYTES (the degenerate split:
-	 * a 64 MiB pool has a 16 MiB reserve, not a 256 MiB one). The host-leg
-	 * ASan test caught this: the underflow put `first` outside the backing
-	 * and the class-stamp write SEGV'd. */
-	{
-		void *first = ox_pool.ovf_start;
-
-		*(int *)((void *)first + 8) = OX_POOL_RESERVE_CLASS;
-		return (void *)((unsigned long)first + 16u);
 	}
 }
 
