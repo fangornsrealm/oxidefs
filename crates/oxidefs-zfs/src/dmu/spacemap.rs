@@ -1017,7 +1017,22 @@ fn convert_range(
     // Offsets are unique per entry, so ordering is total — unstable avoids
     // the 4K stack scratch of the stable path (kernel 16 KiB task stack).
     out.sort_unstable_by_key(|e| e.offset);
-    coalesce(out)
+    // 15.15 — inline the coalesce to reduce the call chain depth (the
+    // kworker's 16 KiB stack is too shallow for the deep call chain).
+    let mut coalesced: Vec<SpaceMapEntry> = Vec::new();
+    for e in out {
+        if e.run == 0 {
+            continue;
+        }
+        if let Some(last) = coalesced.last_mut() {
+            if last.typ == e.typ && last.offset + last.run == e.offset {
+                last.run += e.run;
+                continue;
+            }
+        }
+        coalesced.push(e);
+    }
+    coalesced
 }
 
 #[cfg(test)]
