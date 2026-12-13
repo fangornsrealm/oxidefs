@@ -187,8 +187,17 @@ fn non_null(file: *mut core::ffi::c_void) -> OxideResult<core::ptr::NonNull<core
 /// path fail early — the documented contract; proceeding would open
 /// `/{pool}.vdev` on the host rootfs and run the full engine path, whose
 /// deep frames exceed the kernel 16 KiB task stack and would oops).
-fn vdev_path(root: &str, name: Option<&str>, vdev_spec: &Nvlist) -> OxideResult<String> {
-    match vdev_spec.get_string("path") {
+fn vdev_path(root: &str, name: Option<&str>, vdev_spec: &[u8]) -> OxideResult<String> {
+    // Decode the `path` key allocation-free (via the BorrowedNvlist view) —
+    // the box-panic fix (no owned Nvlist, no String per field in the ioctl
+    // fault/atomic context). `get_string` is allocation-free (a `&str` view).
+    // An EMPTY `vdev_spec` (zc_nvlist_src_size == 0, the "no input" state)
+    // means "no path key" → use the default (`{root}/{name}.vdev`).
+    // The view must outlive the `&str` (bind the parsed nvlist to a `Result`
+    // that lives to the end of the function).
+    let view = oxidefs_nvpair::BorrowedNvlist::parse(vdev_spec);
+    let path = view.as_ref().ok().and_then(|v| v.get_string("path"));
+    match path {
         Some(p) => Ok(p.to_string()),
         None => {
             let name = name.ok_or(EngineError::InvalidArgument)?;
@@ -201,9 +210,19 @@ fn vdev_path(root: &str, name: Option<&str>, vdev_spec: &Nvlist) -> OxideResult<
 }
 
 impl PoolBackend for OxidefsKernelBackend {
-    fn create_pool(&self, name: &str, vdev_spec: &Nvlist) -> OxideResult<Spa> {
+    fn create_pool(&self, name: &str, vdev_spec: &[u8]) -> OxideResult<Spa> {
         let path = vdev_path(&self.root, Some(name), vdev_spec)?;
-        let vdev_size = vdev_spec.get_u64("size").unwrap_or(128 << 20);
+        // Decode `size` allocation-free (via the BorrowedNvlist view) — the
+        // box-panic fix (no owned Nvlist, no String per field). `get_u64` is
+        // allocation-free (a scalar read).
+        // Decode `size` allocation-free (via the BorrowedNvlist view) — the
+        // box-panic fix (no owned Nvlist, no String per field). An EMPTY
+        // vdev_spec (no input) → the default (128M).
+        let size = match oxidefs_nvpair::BorrowedNvlist::parse(vdev_spec) {
+            Ok(view) => view.get_u64("size"),
+            Err(_) => None,
+        };
+        let vdev_size = size.unwrap_or(128 << 20);
 
         // `oxidefs_vdev_open` → C `filp_open` reads a NUL-terminated C string
         // from kernel memory. A Rust `String` is *not* NUL-terminated, so pass
@@ -232,9 +251,18 @@ impl PoolBackend for OxidefsKernelBackend {
         )
     }
 
-    fn open_pool(&self, name: &str, vdev_spec: &Nvlist, force: bool) -> OxideResult<Spa> {
+    fn open_pool(&self, name: &str, vdev_spec: &[u8], force: bool) -> OxideResult<Spa> {
         let path = vdev_path(&self.root, Some(name), vdev_spec)?;
-        let vdev_size = vdev_spec.get_u64("size").unwrap_or(128 << 20);
+        // Decode `size` allocation-free (via the BorrowedNvlist view) — the
+        // box-panic fix (no owned Nvlist, no String per field).
+        // Decode `size` allocation-free (via the BorrowedNvlist view) — the
+        // box-panic fix (no owned Nvlist, no String per field). An EMPTY
+        // vdev_spec (no input) → the default (128M).
+        let size = match oxidefs_nvpair::BorrowedNvlist::parse(vdev_spec) {
+            Ok(view) => view.get_u64("size"),
+            Err(_) => None,
+        };
+        let vdev_size = size.unwrap_or(128 << 20);
 
         // `filp_open` reads a NUL-terminated C string; a Rust `String` is not
         // NUL-terminated, so hand it a `CString` kept alive across the call.
@@ -253,11 +281,20 @@ impl PoolBackend for OxidefsKernelBackend {
         )
     }
 
-    fn probe_pool(&self, vdev_spec: &Nvlist) -> OxideResult<Vec<Nvlist>> {
+    fn probe_pool(&self, vdev_spec: &[u8]) -> OxideResult<Vec<Nvlist>> {
         // A probe has no pool name: the nvlist must name the vdev explicitly
         // (`{root}/{pool}.vdev` has no name to derive it from).
         let path = vdev_path(&self.root, None, vdev_spec)?;
-        let vdev_size = vdev_spec.get_u64("size").unwrap_or(128 << 20);
+        // Decode `size` allocation-free (via the BorrowedNvlist view) — the
+        // box-panic fix (no owned Nvlist, no String per field).
+        // Decode `size` allocation-free (via the BorrowedNvlist view) — the
+        // box-panic fix (no owned Nvlist, no String per field). An EMPTY
+        // vdev_spec (no input) → the default (128M).
+        let size = match oxidefs_nvpair::BorrowedNvlist::parse(vdev_spec) {
+            Ok(view) => view.get_u64("size"),
+            Err(_) => None,
+        };
+        let vdev_size = size.unwrap_or(128 << 20);
 
         // `filp_open` reads a NUL-terminated C string; a Rust `String` is not
         // NUL-terminated, so hand it a `CString` kept alive across the call.

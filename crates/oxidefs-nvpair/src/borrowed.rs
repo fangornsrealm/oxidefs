@@ -30,9 +30,23 @@
 //!
 //! # Dual-mode
 //!
-//! `no_std`-clean: no `alloc` imports, the view is pure `&[u8]` + integer
-//! offsets. The host build uses it too (the adapter's `src_nvlist` returns
-//! it in both modes).
+//! `no_std`-clean: the view borrows the nvlist bytes and stores a **bounded**
+//! array of pair offsets. The pair-offset array is **heap-allocated** (a
+//! `Vec<u32>`) so the view itself is **small** (a slice + a `Vec` pointer,
+//! ~48 bytes) and does **not** overflow the kernel's 16 KiB task stack (the
+//! 4096-byte fixed array that killed the box at 05:26/05:30 — the
+//! `create_pool` path exceeded the stack limit and the write to `[rsp+0x30]`
+//! faulted → double fault → box dies).
+//!
+//! The heap allocation is **safe** in the contexts where `BorrowedNvlist` is
+//! used (the ioctl input decode, the `create_pool` path) — both are **normal**
+//! process contexts (not fault/atomic), where `GFP_KERNEL` allocations are
+//! legal. The **original** box-panic (the 13:25 bluescreen) was a **String**
+//! allocation in a **fault context** (the `decode_value → String::from_utf8_lossy
+//! → kmalloc` in the `MiscDeviceOps::ioctl` handler, inside a page-fault
+//! context); this view **avoids** that by **not** allocating `String`s (it
+//! borrows the name/value bytes), and by **heap-allocating** the bounded
+//! pair-offset array (a small, bounded, safe allocation).
 
 use alloc::string::String;
 use super::{
@@ -54,12 +68,15 @@ pub struct BorrowedNvlist<'a> {
     /// The packed nvlist bytes (the owner; the view borrows its name/value
     /// bytes).
     buf: &'a [u8],
-    /// The `(offset, name_len)` of each top-level pair, in order. A **fixed
-    /// inline array** (not a heap `Vec`) so the view itself is
-    /// allocation-free — the pair list is bounded by the nvlist size and
-    /// stored inline. `MAX_PAIRS` is a generous upper bound for a ZFS
-    /// `zfs_cmd_t` nvlist (well under the 13,744 B `zfs_cmd_t` size).
-    pair_offsets: [u32; MAX_PAIRS],
+    /// The `(offset, name_len)` of each top-level pair, in order. A **heap
+    /// `Vec`** (not a fixed inline array) so the view itself is **small**
+    /// (~48 bytes: a slice + a `Vec` pointer) and does **not** overflow the
+    /// kernel's 16 KiB task stack. The pair list is bounded by the nvlist
+    /// size (`MAX_PAIRS` is a generous upper bound for a ZFS `zfs_cmd_t`
+    /// nvlist). The heap allocation is **safe** in the contexts where
+    /// `BorrowedNvlist` is used (the ioctl input decode, the `create_pool`
+    /// path) — both are **normal** process contexts (not fault/atomic).
+    pair_offsets: alloc::vec::Vec<u32>,
     pair_count: u32,
 }
 
@@ -122,8 +139,15 @@ impl<'a> BorrowedNvlist<'a> {
         // [nvp_size i32][nvp_hash i32][nvp_name_sz i16][nvp_nelem i32]
         // [nvp_type i32][name bytes][value bytes]. The trailing pair has
         // nvp_size == 0.
+        //
+        // 15.10 — heap-allocate the pair-offset array (a `Vec<u32>`) so the
+        // view itself is small (~48 bytes) and does NOT overflow the kernel's
+        // 16 KiB task stack (the 4096-byte fixed array that killed the box at
+        // 05:26/05:30). The heap allocation is safe in the contexts where
+        // `BorrowedNvlist` is used (the ioctl input decode, the `create_pool`
+        // path) — both are normal process contexts (not fault/atomic).
         let mut off = 12usize;
-        let mut pair_offsets = [0u32; MAX_PAIRS];
+        let mut pair_offsets = alloc::vec::Vec::with_capacity(16); // start small, grow as needed
         let mut pair_count = 0u32;
         loop {
             if off + 4 > buf.len() {
@@ -149,8 +173,8 @@ impl<'a> BorrowedNvlist<'a> {
             // dominant field (the nvlist is ≤ ~16 KiB, so offset < 2^24),
             // name_len is ≤ 255 (the i16 name_sz, capped). We store the
             // offset and re-derive name_len at get-time (re-reading the
-            // i16 at off+4) to keep the inline array simple + bounded.
-            pair_offsets[pair_count as usize] = off as u32;
+            // i16 at off+4) to keep the array simple + bounded.
+            pair_offsets.push(off as u32);
             pair_count += 1;
             off = end;
         }
@@ -416,6 +440,9 @@ impl<'a> super::NvInput for BorrowedNvlist<'a> {
     }
     fn get_string(&self, name: &str) -> Option<&str> {
         self.get_string(name)
+    }
+    fn get_u64(&self, name: &str) -> Option<u64> {
+        self.get_u64(name)
     }
 }
 
