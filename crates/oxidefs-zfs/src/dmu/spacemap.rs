@@ -691,7 +691,58 @@ impl SpaceMap {
         }
         let start = self.find_free(units).ok_or(Error::NoSpaceLeft)?;
         let end = start + units;
-        self.entries = convert_range(&self.entries, start, end, MapType::Alloc);
+        // 15.16 — inline convert_range to reduce the call chain depth (the
+        // kworker's 16 KiB stack is too shallow for the deep call chain).
+        let entries = &self.entries;
+        let mut out: Vec<SpaceMapEntry> = Vec::new();
+        for e in entries {
+            if e.run == 0 {
+                continue;
+            }
+            let es = e.offset;
+            let ee = e.offset + e.run;
+            if ee <= start || es >= end {
+                out.push(*e);
+                continue;
+            }
+            if es < start {
+                out.push(SpaceMapEntry {
+                    typ: e.typ,
+                    vdev: e.vdev,
+                    offset: es,
+                    run: start - es,
+                });
+            }
+            if ee > end {
+                out.push(SpaceMapEntry {
+                    typ: e.typ,
+                    vdev: e.vdev,
+                    offset: end,
+                    run: ee - end,
+                });
+            }
+        }
+        out.push(SpaceMapEntry {
+            typ: MapType::Alloc,
+            vdev: 0,
+            offset: start,
+            run: end - start,
+        });
+        out.sort_unstable_by_key(|e| e.offset);
+        let mut coalesced: Vec<SpaceMapEntry> = Vec::new();
+        for e in out {
+            if e.run == 0 {
+                continue;
+            }
+            if let Some(last) = coalesced.last_mut() {
+                if last.typ == e.typ && last.offset + last.run == e.offset {
+                    last.run += e.run;
+                    continue;
+                }
+            }
+            coalesced.push(e);
+        }
+        self.entries = coalesced;
         Ok(start)
     }
 
@@ -717,7 +768,57 @@ impl SpaceMap {
         if end > self.size {
             return Err(Error::Corrupt);
         }
-        self.entries = convert_range(&self.entries, offset, end, typ);
+        // 15.16 — inline convert_range to reduce the call chain depth.
+        let entries = &self.entries;
+        let mut out: Vec<SpaceMapEntry> = Vec::new();
+        for e in entries {
+            if e.run == 0 {
+                continue;
+            }
+            let es = e.offset;
+            let ee = e.offset + e.run;
+            if ee <= offset || es >= end {
+                out.push(*e);
+                continue;
+            }
+            if es < offset {
+                out.push(SpaceMapEntry {
+                    typ: e.typ,
+                    vdev: e.vdev,
+                    offset: es,
+                    run: offset - es,
+                });
+            }
+            if ee > end {
+                out.push(SpaceMapEntry {
+                    typ: e.typ,
+                    vdev: e.vdev,
+                    offset: end,
+                    run: ee - end,
+                });
+            }
+        }
+        out.push(SpaceMapEntry {
+            typ,
+            vdev: 0,
+            offset,
+            run: end - offset,
+        });
+        out.sort_unstable_by_key(|e| e.offset);
+        let mut coalesced: Vec<SpaceMapEntry> = Vec::new();
+        for e in out {
+            if e.run == 0 {
+                continue;
+            }
+            if let Some(last) = coalesced.last_mut() {
+                if last.typ == e.typ && last.offset + last.run == e.offset {
+                    last.run += e.run;
+                    continue;
+                }
+            }
+            coalesced.push(e);
+        }
+        self.entries = coalesced;
         Ok(())
     }
 
