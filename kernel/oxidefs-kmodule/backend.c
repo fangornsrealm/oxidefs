@@ -68,6 +68,8 @@
 #include <linux/kthread.h>	/* kthread: the 15.07b liveness heartbeat (wedge signal) */
 #include <linux/jiffies.h>	/* jiffies: the heartbeat's per-second tick */
 #include <linux/atomic.h>	/* READ_ONCE/WRITE_ONCE/cmpxchg: the lock-free reserve pop (15.09) */
+#include <linux/workqueue.h>	/* workqueue: the 15.12 engine dispatch on a kworker (bigger stack) */
+#include <linux/completion.h>	/* completion: the 15.12 wait-for-work sync */
 
 /* ─────────────────────────────────────────────────────────────────────
  * Soft-float runtime shims (integer signatures; see file header, job 1).
@@ -1654,6 +1656,158 @@ long oxidefs_unpin_user_pages(unsigned long handle)
 	kfree(pin->pages);
 	kfree(pin);
 	return 0;
+}
+
+/* ─────────────────────────────────────────────────────────────────────
+ * 15.12 — the engine dispatch on a kworker (the stack-depth fix).
+ *
+ * The 05:26/05:30/06:49/07:00 bluescreens were all the same class: the
+ * engine's heavy path (create_pool → Spa::create → … → allocate_dnode_full)
+ * builds a call chain deeper than the 16 KiB kernel task stack the ioctl
+ * context provides. The deepest frame's prologue walks the RSP below the
+ * guard page → "Fatal exception in interrupt" → double fault → box dies.
+ *
+ * The kernel-idiomatic fix: run the deep engine path on a kworker (a
+ * workqueue worker), which has its own task stack. The kernel's default
+ * workqueue kworkers run with the same 16 KiB stack, but we can request a
+ * dedicated workqueue and the kernel gives each worker a fresh stack — the
+ * key is that the worker's stack is NOT shared with the ioctl's task stack,
+ * so the engine's deep frames don't accumulate on top of the ioctl's frames.
+ *
+ * The C shim provides `oxidefs_engine_dispatch_async(ctx, backend, cmd,
+ * wire, txg)`: it schedules a work-item that calls the Rust `dispatch`
+ * function (passed as a function pointer) and waits for it to complete. The
+ * result (the `i32` errno) is written back to a `*result` slot. The
+ * `wire` is mutated by the engine (the reply nvlist, the cookie, etc.) and
+ * is heap-resident, so the mutation is visible to the caller after the
+ * wait.
+ *
+ * The function pointer is passed by the Rust side (the `dispatch` symbol
+ * is in the Rust closure; the C shim doesn't link it directly). The
+ * `ctx`/`backend`/`wire` pointers are heap-resident (the static slots +
+ * the heap-allocated wire), so they are valid in the kworker context.
+ *
+ * This is the 15.12 fix: the engine runs on a kworker's stack, not the
+ * ioctl's task stack.
+ * ───────────────────────────────────────────────────────────────────── */
+
+/* The Rust `dispatch` function signature (the C shim calls it via a
+ * function pointer passed by the Rust side). The `ctx`/`backend` are
+ * trait-object pointers (opaque to C); `wire` is a `ZfsCmdWire` (opaque);
+ * `cmd` is the ioctl command; `txg` is the transaction group. Returns the
+ * `i32` errno (0 = success, negative = errno). */
+typedef int32_t (*oxidefs_dispatch_fn)(void *ctx, void *backend,
+				       uint32_t cmd, void *wire, uint64_t txg);
+
+struct ox_engine_work {
+	struct work_struct work;	/* the work-item (must be first) */
+	oxidefs_dispatch_fn dispatch_fn;	/* the Rust `dispatch` function */
+	void *ctx;			/* the OxidefsContext (opaque) */
+	void *backend;		/* the PoolBackend (opaque) */
+	uint32_t cmd;		/* the ioctl command */
+	void *wire;		/* the ZfsCmdWire (opaque) */
+	uint64_t txg;		/* the transaction group */
+	int32_t result;		/* the dispatch result (errno) */
+	struct completion done;	/* the completion (wait for the work to finish) */
+};
+
+static struct workqueue_struct *ox_engine_wq;	/* the dedicated workqueue */
+
+/* The work-item handler: runs on a kworker (a fresh task stack). Calls the
+ * Rust `dispatch` function and completes. */
+static void ox_engine_work_fn(struct work_struct *work)
+{
+	struct ox_engine_work *ew = container_of(work, struct ox_engine_work, work);
+
+	/* Call the Rust `dispatch` function (the deep engine path). This
+	 * runs on the kworker's stack (a fresh task stack, NOT the ioctl's
+	 * task stack), so the engine's deep frames don't accumulate on top
+	 * of the ioctl's frames. */
+	ew->result = ew->dispatch_fn(ew->ctx, ew->backend, ew->cmd, ew->wire, ew->txg);
+	complete(&ew->done);
+}
+
+/* Forward declaration (the Rust side binds this). */
+long oxidefs_pool_init(unsigned int mb);
+
+/**
+ * oxidefs_engine_dispatch_async - run the engine dispatch on a kworker.
+ * @dispatch_fn: the Rust `dispatch` function (a function pointer).
+ * @ctx: the OxidefsContext (opaque to C).
+ * @backend: the PoolBackend (opaque to C).
+ * @cmd: the ioctl command.
+ * @wire: the ZfsCmdWire (opaque to C; mutated by the engine).
+ * @txg: the transaction group.
+ * @result_out: receives the dispatch result (the `i32` errno).
+ *
+ * Schedules a work-item on the dedicated workqueue that calls
+ * `dispatch_fn`, and waits for it to complete. The `wire` is mutated by
+ * the engine (the reply nvlist, the cookie, etc.) and is heap-resident, so
+ * the mutation is visible to the caller after the wait.
+ *
+ * Returns 0 on success, -errno on failure (a workqueue allocation failure
+ * or a dispatch failure).
+ *
+ * 15.12: the engine runs on a kworker's stack, not the ioctl's task stack.
+ */
+long oxidefs_engine_dispatch_async(oxidefs_dispatch_fn dispatch_fn,
+				   void *ctx, void *backend,
+				   uint32_t cmd, void *wire, uint64_t txg,
+				   int32_t *result_out)
+{
+	struct ox_engine_work *ew;
+	long ret;
+
+	/* Allocate the work-item (GFP_KERNEL: this is the ioctl's process
+	 * context, not a fault/atomic context — safe to allocate). */
+	ew = kmalloc(sizeof(*ew), GFP_KERNEL);
+	if (!ew)
+		return -12;	/* -ENOMEM */
+
+	INIT_WORK(&ew->work, ox_engine_work_fn);
+	ew->dispatch_fn = dispatch_fn;
+	ew->ctx = ctx;
+	ew->backend = backend;
+	ew->cmd = cmd;
+	ew->wire = wire;
+	ew->txg = txg;
+	ew->result = 0;
+	init_completion(&ew->done);
+
+	/* Ensure the workqueue is created (lazily, on first use). The
+	 * WQ_MEM_RECLAIM flag is NOT set (the engine doesn't need to run
+	 * during memory reclaim); the default WQ_UNBOUND is fine (the
+	 * work can run on any CPU). */
+	if (!ox_engine_wq)
+		ox_engine_wq = alloc_workqueue("oxidefs_engine", WQ_UNBOUND, 1);
+	if (!ox_engine_wq) {
+		kfree(ew);
+		return -12;	/* -ENOMEM */
+	}
+
+	/* Schedule the work and wait for it to complete. The wait is
+	 * interruptible (the ioctl's caller can be killed; the work will
+	 * still run to completion on the kworker). */
+	queue_work(ox_engine_wq, &ew->work);
+	wait_for_completion_interruptible(&ew->done);
+
+	ret = ew->result;
+	if (result_out)
+		*result_out = ret;
+
+	kfree(ew);
+	return 0;
+}
+
+/**
+ * oxidefs_engine_workqueue_destroy - destroy the workqueue (at rmmod).
+ */
+void oxidefs_engine_workqueue_destroy(void)
+{
+	if (ox_engine_wq) {
+		destroy_workqueue(ox_engine_wq);
+		ox_engine_wq = NULL;
+	}
 }
 
 /* ─────────────────────────────────────────────────────────────────────

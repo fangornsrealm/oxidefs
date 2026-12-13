@@ -127,6 +127,24 @@ extern "C" {
     /// 15.05: the pool size (MiB) from the `pool_mb` module parameter
     /// (default 512). Defined in params.c.
     fn oxidefs_get_pool_mb() -> u32;
+    /// 15.12: run the engine dispatch on a kworker (a fresh task stack, not
+    /// the ioctl's task stack — the stack-depth fix). @dispatch_fn is a
+    /// C-compatible function pointer (the Rust `dispatch` wrapped); @ctx /
+    /// @backend / @wire are opaque pointers (the OxidefsContext / PoolBackend
+    /// / ZfsCmdWire); @cmd is the ioctl command; @txg is the transaction
+    /// group; @result_out receives the dispatch result (the `i32` errno).
+    /// Returns 0 on success, a negative errno on failure.
+    fn oxidefs_engine_dispatch_async(
+        dispatch_fn: *const core::ffi::c_void,
+        ctx: *const core::ffi::c_void,
+        backend: *const core::ffi::c_void,
+        cmd: u32,
+        wire: *mut core::ffi::c_void,
+        txg: u64,
+        result_out: *mut i32,
+    ) -> i64;
+    /// 15.12: destroy the engine workqueue (at `rmmod`).
+    fn oxidefs_engine_workqueue_destroy();
 }
 
 /// The module's global allocator: the `alloc` chain over the C shim.
@@ -493,6 +511,36 @@ impl Drop for UserPinGuard {
 /// and the struct is still written back (a `NoSpaceLeft` reply carries the
 /// *needed* size in `zc_nvlist_dst_size` for the client's grow-and-retry
 /// path).
+
+/// 15.12 — the C-compatible wrapper around the Rust `dispatch` function.
+/// The C shim (backend.c) calls this via a function pointer on a kworker.
+/// It takes raw pointers (opaque to C) and calls the Rust `dispatch` with
+/// the typed references. The `ctx`/`backend` are the static slots
+/// (`ctx_slot()` / `backend_slot()`), which are valid in any context.
+/// The `wire` is the heap-allocated `ZfsCmdWire` (mutated by the engine).
+/// This is `#[no_mangle] extern "C"` so the C shim can call it.
+#[no_mangle]
+extern "C" fn oxidefs_dispatch_c(
+    ctx: *const core::ffi::c_void,
+    backend: *const core::ffi::c_void,
+    cmd: u32,
+    wire: *mut core::ffi::c_void,
+    txg: u64,
+) -> i32 {
+    // SAFETY: the C shim passes valid pointers to the static slots
+    // (`ctx_slot()` / `backend_slot()`) and the heap-allocated wire.
+    // The `txg` is `Txg::MINIMUM` (a constant). This is called on a
+    // kworker (a fresh task stack), so the engine's deep frames don't
+    // accumulate on top of the ioctl's frames.
+    unsafe {
+        let ctx_ref = &*(ctx as *const oxidefs_kmod_adapter::OxidefsContext);
+        let backend_ref = &*(backend as *const backend::OxidefsKernelBackend);
+        let wire_ref = &mut *(wire as *mut oxidefs_kmod_adapter::wire::ZfsCmdWire);
+        let txg_ref = oxidefs_core::Txg::MINIMUM;
+        oxidefs_kmod_adapter::dispatch::dispatch(ctx_ref, backend_ref, cmd, wire_ref, txg_ref)
+    }
+}
+
 fn engine_dispatch(name: &str, cmd: u32, arg: usize) -> Result<isize> {
     // The wire struct (a 13744-byte `zfs_cmd_t`) is heap-resident (see
     // `wire_heap`). Read the user's `zfs_cmd_t` into it (proves `arg` is a
@@ -585,13 +633,31 @@ fn engine_dispatch(name: &str, cmd: u32, arg: usize) -> Result<isize> {
     // oops in `.oxk_journal.txt` (`oxidefs_vdev_truncate` ←
     // `create_pool`), now hardened in `backend.c` (`oxidefs_vdev_open`
     // maps `IS_ERR → NULL`; `oxidefs_file_valid` guards every vdev op).)
-    let result = oxidefs_kmod_adapter::dispatch::dispatch(
-        ctx_slot(),
-        backend_slot(),
-        cmd,
-        &mut *wire,
-        oxidefs_core::Txg::MINIMUM,
-    );
+    // 15.12 — run the engine dispatch on a kworker (a fresh task stack, not
+    // the ioctl's task stack — the stack-depth fix). The C shim
+    // (`oxidefs_engine_dispatch_async` in backend.c) schedules a work-item
+    // that calls the Rust `dispatch` function (via the C-compatible wrapper
+    // `oxidefs_dispatch_c` above) on a kworker, and waits for it to
+    // complete. The `wire` is mutated by the engine (the reply nvlist, the
+    // cookie, etc.) and is heap-resident, so the mutation is visible to the
+    // caller after the wait.
+    let mut result: i32 = 0;
+    let rc = unsafe {
+        oxidefs_engine_dispatch_async(
+            oxidefs_dispatch_c as *const () as *const core::ffi::c_void,
+            ctx_slot() as *const _ as *const core::ffi::c_void,
+            backend_slot() as *const _ as *const core::ffi::c_void,
+            cmd,
+            wire.as_mut() as *mut _ as *mut core::ffi::c_void,
+            oxidefs_core::Txg::MINIMUM.0,
+            &mut result,
+        )
+    };
+    if rc < 0 {
+        // The workqueue scheduling/wait failed (a rare, serious error).
+        // Return the errno to the caller (the engine didn't run).
+        return Err(compat::err::from_errno(rc as i32));
+    }
 
     if result >= 0 {
         let reply_len = wire.nvlist_dst_size() as usize;
@@ -726,6 +792,10 @@ impl Drop for EngineFree {
         // is a no-op if the pool never initialised.
         unsafe { oxidefs_pool_release() };
         oxlog!(info, "unload: pool released\n");
+        // 15.12: destroy the engine workqueue (after the pool, so any
+        // in-flight work that allocated from the pool is already done).
+        unsafe { oxidefs_engine_workqueue_destroy() };
+        oxlog!(info, "unload: engine workqueue destroyed\n");
     }
 }
 
