@@ -206,7 +206,17 @@ pub trait PoolBackend: Send + Sync {
     /// [`Error::InvalidArgument`] (a bad name or vdev spec),
     /// [`Error::NoSpaceLeft`] (the vdev is too small for the MOS),
     /// [`Error::Io`] (a backend I/O failure).
-    fn create_pool(&self, name: &str, vdev_spec: &Nvlist) -> OxideResult<Spa>;
+    ///
+    /// # The box-panic fix (2026-12-12)
+    ///
+    /// `vdev_spec` is the **packed nvlist bytes** (the `zc_nvlist_src`
+    /// buffer), not an owned `Nvlist`. The impl decodes it with the
+    /// allocation-free [`BorrowedNvlist`] view (`get_string`/`get_u64` are
+    /// allocation-free) — no `String` per field, no `GFP_KERNEL` in the
+    /// ioctl fault/atomic context. The old `&Nvlist` signature forced the
+    /// owned decode (a `String` per field) **before** this call, which was
+    /// the box-panic.
+    fn create_pool(&self, name: &str, vdev_spec: &[u8]) -> OxideResult<Spa>;
 
     /// Open an existing pool (C `zpool import` → `spa_import`).
     ///
@@ -224,7 +234,13 @@ pub trait PoolBackend: Send + Sync {
     /// [`Error::Corrupt`] (a bad superblock or dataset block),
     /// [`Error::TemporarilyUnavailable`] (ACTIVE labels and no `force`),
     /// [`Error::Io`] (a backend read failure).
-    fn open_pool(&self, name: &str, vdev_spec: &Nvlist, force: bool) -> OxideResult<Spa>;
+    ///
+    /// # The box-panic fix (2026-12-12)
+    ///
+    /// `vdev_spec` is the **packed nvlist bytes** (decoded allocation-free
+    /// via [`BorrowedNvlist`]), not an owned `Nvlist` — see
+    /// [`Self::create_pool`].
+    fn open_pool(&self, name: &str, vdev_spec: &[u8], force: bool) -> OxideResult<Spa>;
 
     /// Probe for importable pools on the vdev(s) named by `vdev_spec`
     /// (C `zpool tryimport` → `spa_tryimport`): read-only label scan, no
@@ -235,7 +251,15 @@ pub trait PoolBackend: Send + Sync {
     ///
     /// [`Error::InvalidArgument`] (no vdev named), [`Error::Io`] (a label
     /// read failure).
-    fn probe_pool(&self, vdev_spec: &Nvlist) -> OxideResult<Vec<Nvlist>>;
+    ///
+    /// # The box-panic fix (2026-12-12)
+    ///
+    /// `vdev_spec` is the **packed nvlist bytes** (decoded allocation-free
+    /// via [`BorrowedNvlist`]), not an owned `Nvlist` — see
+    /// [`Self::create_pool`]. The **reply** (`Vec<Nvlist>`) is a bounded
+    /// alloc (the tryimport candidates are few) — the **input** decode is
+    /// allocation-free (the box-panic).
+    fn probe_pool(&self, vdev_spec: &[u8]) -> OxideResult<Vec<Nvlist>>;
 
     /// Open a vdev leg for `zpool add` / `zpool attach` (C
     /// `vdev_file_open`, the `zpool_add` / `zpool_attach` path): the leg
@@ -725,7 +749,7 @@ fn handle_pool_create(
     backend: &dyn PoolBackend,
     ctx: &OxidefsContext,
     name: &str,
-    input: &Nvlist,
+    vdev_spec: &[u8],
 ) -> OxideResult<Nvlist> {
     if name.is_empty() {
         return Err(Error::InvalidArgument);
@@ -733,7 +757,7 @@ fn handle_pool_create(
     if ctx.get_pool(name).is_some() {
         return Err(Error::AlreadyExists);
     }
-    let spa = backend.create_pool(name, input)?;
+    let spa = backend.create_pool(name, vdev_spec)?;
     let txg_number = spa.txg.lock().current_txg();
     ctx.register_pool(name, spa)?;
 
@@ -761,7 +785,7 @@ fn handle_pool_import(
     backend: &dyn PoolBackend,
     ctx: &OxidefsContext,
     name: &str,
-    input: &Nvlist,
+    vdev_spec: &[u8],
 ) -> OxideResult<Nvlist> {
     if name.is_empty() {
         return Err(Error::InvalidArgument);
@@ -769,8 +793,16 @@ fn handle_pool_import(
     if ctx.get_pool(name).is_some() {
         return Err(Error::AlreadyExists);
     }
-    let force = input.get_bool("force").unwrap_or(false);
-    let spa = backend.open_pool(name, input, force)?;
+    // Read `force` allocation-free (via the BorrowedNvlist view) + pass the
+    // raw bytes to the PoolBackend (which decodes allocation-free too) — the
+    // box-panic fix (no owned Nvlist, no String per field). An EMPTY
+    // vdev_spec (no input) → `force` defaults to false.
+    let force = match BorrowedNvlist::parse(vdev_spec) {
+        Ok(view) => view.get_bool("force"),
+        Err(_) => None,
+    }
+    .unwrap_or(false);
+    let spa = backend.open_pool(name, vdev_spec, force)?;
     let txg_number = spa.txg.lock().current_txg();
     ctx.register_pool(name, spa)?;
 
@@ -827,8 +859,12 @@ fn handle_pool_export<T: NvInput>(
 ///
 /// [`Error::InvalidArgument`] (no vdev named in the input), or the
 /// backend's label-read error.
-fn handle_pool_tryimport(backend: &dyn PoolBackend, input: &Nvlist) -> OxideResult<Nvlist> {
-    let pools = backend.probe_pool(input)?;
+fn handle_pool_tryimport(backend: &dyn PoolBackend, vdev_spec: &[u8]) -> OxideResult<Nvlist> {
+    // Pass the raw bytes to the PoolBackend (which decodes allocation-free
+    // via BorrowedNvlist) — the box-panic fix (no owned Nvlist, no String per
+    // field). The reply (`Vec<Nvlist>`) is a bounded alloc (the tryimport
+    // candidates are few) — the input decode is allocation-free.
+    let pools = backend.probe_pool(vdev_spec)?;
     let mut reply = Nvlist::new();
     reply.set_nvlist_array("pools", pools);
     Ok(reply)
@@ -1832,13 +1868,23 @@ pub fn dispatch(
     //    into owned `String`s) convert the view to an owned `Nvlist` (a
     //    bounded alloc, only for those rare setup-path commands).
     let input_view = dispatch_payload!(wire.src_nvlist_view());
-    // Convert the allocation-free view to an owned `Nvlist` (a bounded
-    // alloc — one `String` per pair name + value bytes), for the 4 handlers
-    // that need owned data.
-    let input_owned = |view: &BorrowedNvlist| -> OxideResult<Nvlist> {
+    // The raw packed nvlist bytes (the `zc_nvlist_src` buffer) — passed to
+    // the 3 pool handlers (which decode allocation-free via `BorrowedNvlist`
+    // in the `PoolBackend` impls) + used to convert to an owned `Nvlist` for
+    // `handle_destroy_snaps` (the one handler that reads a string array into
+    // owned `String`s — a bounded alloc).
+    let input_bytes = wire.nvlist_src_bytes();
+    // Convert the raw bytes to an owned `Nvlist` (a bounded alloc — one
+    // `String` per pair name + value bytes), for `handle_destroy_snaps` (the
+    // only handler that needs owned data). An EMPTY bytes (no input) → an
+    // empty `Nvlist` (the "no input" state — `destroy_snaps` treats an empty
+    // `tags` as "all").
+    let input_owned = |bytes: &[u8]| -> OxideResult<Nvlist> {
         let mut n = Nvlist::new();
-        for (name, value) in view.iter_owned_pairs() {
-            n.set(name.as_str(), value);
+        if let Ok(view) = BorrowedNvlist::parse(bytes) {
+            for (name, value) in view.iter_owned_pairs() {
+                n.set(&name, value);
+            }
         }
         Ok(n)
     };
@@ -1855,7 +1901,7 @@ pub fn dispatch(
         ZFS_IOC_TMP_SNAPSHOT => dispatch_payload!(handle_snapshot(ctx, name, &input_view, txg)),
         ZFS_IOC_CLONE => dispatch_payload!(handle_clone(ctx, name, &input_view, txg)),
         ZFS_IOC_DESTROY_SNAPS => {
-            let owned = dispatch_payload!(input_owned(&input_view));
+            let owned = dispatch_payload!(input_owned(input_bytes));
             dispatch_payload!(handle_destroy_snaps(ctx, name, &owned, txg))
         }
         ZFS_IOC_DATASET_LIST_NEXT => {
@@ -1866,17 +1912,14 @@ pub fn dispatch(
         }
         ZFS_IOC_POOL_DESTROY => dispatch_payload!(handle_pool_destroy(ctx, name, &input_view)),
         ZFS_IOC_POOL_CREATE => {
-            let owned = dispatch_payload!(input_owned(&input_view));
-            dispatch_payload!(handle_pool_create(backend, ctx, name, &owned))
+            dispatch_payload!(handle_pool_create(backend, ctx, name, input_bytes))
         }
         ZFS_IOC_POOL_IMPORT => {
-            let owned = dispatch_payload!(input_owned(&input_view));
-            dispatch_payload!(handle_pool_import(backend, ctx, name, &owned))
+            dispatch_payload!(handle_pool_import(backend, ctx, name, input_bytes))
         }
         ZFS_IOC_POOL_EXPORT => dispatch_payload!(handle_pool_export(backend, ctx, name, &input_view)),
         ZFS_IOC_POOL_TRYIMPORT => {
-            let owned = dispatch_payload!(input_owned(&input_view));
-            dispatch_payload!(handle_pool_tryimport(backend, &owned))
+            dispatch_payload!(handle_pool_tryimport(backend, input_bytes))
         }
         ZFS_IOC_POOL_SCRUB => dispatch_payload!(handle_pool_scrub(backend, ctx, name)),
         ZFS_IOC_VDEV_ADD => dispatch_payload!(handle_vdev_add(backend, ctx, name, &input_view)),
@@ -1965,8 +2008,16 @@ mod tests {
         /// spec wins, else the default `{root}/{name}.vdev` (when
         /// `default_name` is given; `probe_pool` has no pool name, so the
         /// spec must carry a `path` there).
-        fn vdev_path(&self, vdev_spec: &Nvlist, default_name: Option<&str>) -> OxideResult<String> {
-            match vdev_spec.get_string("path") {
+        fn vdev_path(&self, vdev_spec: &[u8], default_name: Option<&str>) -> OxideResult<String> {
+            // Decode the `path` key allocation-free (via the BorrowedNvlist
+            // view) — the box-panic fix (no owned Nvlist, no String per
+            // field). `get_string` is allocation-free (a `&str` view). An
+            // EMPTY vdev_spec (no input) → the default. The view must outlive
+            // the `&str` (bind the parsed nvlist to a `Result` that lives to
+            // the end of the function).
+            let view = BorrowedNvlist::parse(vdev_spec);
+            let path = view.as_ref().ok().and_then(|v| v.get_string("path"));
+            match path {
                 Some(p) => Ok(p.to_string()),
                 None => {
                     let name = default_name.ok_or(Error::InvalidArgument)?;
@@ -1979,20 +2030,32 @@ mod tests {
         /// exist — create/import/probe all read or open an existing vdev).
         fn open_leaf(
             &self,
-            vdev_spec: &Nvlist,
+            vdev_spec: &[u8],
             default_name: Option<&str>,
         ) -> OxideResult<(String, Arc<dyn BlockIo>, u64)> {
             let path = self.vdev_path(vdev_spec, default_name)?;
-            let size = vdev_spec.get_u64("size").unwrap_or(128 << 20);
+            // Decode `size` allocation-free (via the BorrowedNvlist view) —
+            // the box-panic fix (no owned Nvlist, no String per field).
+            let size = match BorrowedNvlist::parse(vdev_spec) {
+                Ok(view) => view.get_u64("size"),
+                Err(_) => None, // empty / malformed nvlist → default size
+            };
+            let size = size.unwrap_or(128 << 20);
             let io = FileBlockIo::open(std::path::Path::new(&path), 4096).map_err(|_| Error::Io)?;
             Ok((path, Arc::from_concrete(Arc::new(io)), size))
         }
     }
 
     impl PoolBackend for TestPoolBackend {
-        fn create_pool(&self, name: &str, vdev_spec: &Nvlist) -> OxideResult<Spa> {
+        fn create_pool(&self, name: &str, vdev_spec: &[u8]) -> OxideResult<Spa> {
             let path = self.vdev_path(vdev_spec, Some(name))?;
-            let size = vdev_spec.get_u64("size").unwrap_or(128 << 20);
+            // Decode `size` allocation-free (via the BorrowedNvlist view) —
+            // the box-panic fix (no owned Nvlist, no String per field).
+            let size = match BorrowedNvlist::parse(vdev_spec) {
+                Ok(view) => view.get_u64("size"),
+                Err(_) => None, // empty / malformed nvlist → default size
+            };
+            let size = size.unwrap_or(128 << 20);
             std::fs::File::create(&path)
                 .map_err(|_| Error::Io)?
                 .set_len(size)
@@ -2011,7 +2074,7 @@ mod tests {
             )
         }
 
-        fn open_pool(&self, name: &str, vdev_spec: &Nvlist, force: bool) -> OxideResult<Spa> {
+        fn open_pool(&self, name: &str, vdev_spec: &[u8], force: bool) -> OxideResult<Spa> {
             let leaf = self.open_leaf(vdev_spec, Some(name))?;
             Spa::import_opts(
                 vec![leaf],
@@ -2022,7 +2085,7 @@ mod tests {
             )
         }
 
-        fn probe_pool(&self, vdev_spec: &Nvlist) -> OxideResult<Vec<Nvlist>> {
+        fn probe_pool(&self, vdev_spec: &[u8]) -> OxideResult<Vec<Nvlist>> {
             let leaf = self.open_leaf(vdev_spec, None)?;
             Spa::tryimport(vec![leaf])
         }
@@ -2072,7 +2135,10 @@ mod tests {
     fn create_test_pool(ctx: &OxidefsContext, backend: &TestPoolBackend, name: &str) {
         let mut spec = Nvlist::new();
         spec.set_u64("size", 128 << 20);
-        let pool = backend.create_pool(name, &spec).expect("create pool");
+        // Pack the spec into the wire bytes (host-side, allocs legal) — the
+        // PoolBackend now takes `&[u8]` (the box-panic fix), not `&Nvlist`.
+        let packed = spec.pack();
+        let pool = backend.create_pool(name, &packed).expect("create pool");
         ctx.register_pool(name, pool).expect("register pool");
     }
 

@@ -1713,17 +1713,68 @@ struct ox_engine_work {
 
 static struct workqueue_struct *ox_engine_wq;	/* the dedicated workqueue */
 
+/* ── Diagnostic instrumentation (15.13) ───────────────────────────── */
+
+/* Read the current RSP (stack pointer). On x86_64, RSP is in %rsp. */
+static inline unsigned long ox_kworker_rsp(void)
+{
+	unsigned long rsp;
+	asm volatile("movq %%rsp, %0" : "=r"(rsp));
+	return rsp;
+}
+
+/* The task's stack top (the limit). */
+static inline unsigned long ox_task_stack_top(void)
+{
+	return (unsigned long)task_stack_page(current) + THREAD_SIZE;
+}
+
+/* Check the sentinel: return 0 if intact, -1 if corrupted. */
+static inline int ox_check_sentinel(u8 *sentinel, size_t len)
+{
+	for (size_t i = 0; i < len; i++) {
+		if (sentinel[i] != 0xA5)
+			return -1;
+	}
+	return 0;
+}
+
 /* The work-item handler: runs on a kworker (a fresh task stack). Calls the
  * Rust `dispatch` function and completes. */
 static void ox_engine_work_fn(struct work_struct *work)
 {
 	struct ox_engine_work *ew = container_of(work, struct ox_engine_work, work);
 
-	/* Call the Rust `dispatch` function (the deep engine path). This
-	 * runs on the kworker's stack (a fresh task stack, NOT the ioctl's
-	 * task stack), so the engine's deep frames don't accumulate on top
-	 * of the ioctl's frames. */
+	/* ── Diagnostic: capture RSP at entry ── */
+	unsigned long rsp_entry = ox_kworker_rsp();
+	unsigned long stack_top = ox_task_stack_top();
+	unsigned long delta_entry = rsp_entry - stack_top;
+
+	/* ── Diagnostic: sentinel (64 bytes of 0xA5) ── */
+	u8 sentinel[64];
+	memset(sentinel, 0xA5, sizeof(sentinel));
+
+	pr_info("oxidefs: DIAG kworker entry: rsp=0x%lx top=0x%lx delta=%lu (%lu/%lu KiB used)\n",
+		rsp_entry, stack_top, delta_entry, delta_entry / 1024, THREAD_SIZE / 1024);
+
+	/* Call the Rust `dispatch` function (the deep engine path). */
 	ew->result = ew->dispatch_fn(ew->ctx, ew->backend, ew->cmd, ew->wire, ew->txg);
+
+	/* ── Diagnostic: capture RSP at exit ── */
+	unsigned long rsp_exit = ox_kworker_rsp();
+	unsigned long delta_exit = rsp_exit - stack_top;
+
+	/* ── Diagnostic: check sentinel ── */
+	int sentinel_rc = ox_check_sentinel(sentinel, sizeof(sentinel));
+
+	pr_info("oxidefs: DIAG kworker exit: rsp=0x%lx delta=%lu (%lu/%lu KiB used) result=%d sentinel=%s\n",
+		rsp_exit, delta_exit, delta_exit / 1024, THREAD_SIZE / 1024,
+		ew->result, sentinel_rc == 0 ? "INTACT" : "CORRUPTED");
+
+	if (sentinel_rc != 0) {
+		pr_err("oxidefs: FATAL: sentinel corrupted — stack overflow detected\n");
+	}
+
 	complete(&ew->done);
 }
 

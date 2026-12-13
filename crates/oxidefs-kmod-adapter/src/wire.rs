@@ -330,6 +330,26 @@ impl ZfsCmdWire {
         BorrowedNvlist::parse(buf).map_err(|_e: BorrowedNvlistError| Error::InvalidArgument)
     }
 
+    /// The raw packed source nvlist bytes (`zc_nvlist_src` /
+    /// `zc_nvlist_src_size`) as a `&[u8]` (no copy, no alloc) — for the
+    /// `PoolBackend` trait methods (`create_pool`/`open_pool`/`probe_pool`)
+    /// that decode the vdev spec allocation-free via `BorrowedNvlist` (the
+    /// box-panic fix). Returns an empty slice if `zc_nvlist_src_size == 0`.
+    ///
+    /// # Safety
+    ///
+    /// The buffer is the user's `zc_nvlist_src`, valid for the duration of
+    /// the ioctl (the caller must not use the slice after the ioctl returns).
+    #[must_use]
+    pub fn nvlist_src_bytes(&self) -> &[u8] {
+        let size = self.nvlist_src_size() as usize;
+        if size == 0 {
+            return &[];
+        }
+        let capped = size.min(MAX_NVLIST_SRC_SIZE);
+        unsafe { core::slice::from_raw_parts(self.nvlist_src() as *const u8, capped) }
+    }
+
     /// Encode `nv` as a packed nvlist into the destination buffer
     /// (`zc_nvlist_dst` / `zc_nvlist_dst_size`) and mark
     /// `zc_nvlist_dst_filled`. `zc_nvlist_dst_size` is updated to the actual

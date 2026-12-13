@@ -75,12 +75,14 @@ pub trait NvInput {
     fn get_bool(&self, name: &str) -> Option<bool>;
     /// Get a `DATA_TYPE_STRING` pair as a `&str`.
     fn get_string(&self, name: &str) -> Option<&str>;
+    /// Get a `DATA_TYPE_UINT64` pair (allocation-free — a scalar read).
+    fn get_u64(&self, name: &str) -> Option<u64>;
     // NOTE: `get_string_array` is deliberately NOT in this trait — it
     // inherently returns owned data (the tags are used as owned `String`s by
     // the handler), so it can't be allocation-free. The one handler that uses
-    // it (`handle_destroy_snaps`) + the 3 pool handlers keep the owned
-    // `Nvlist` input; the other 15 read-only handlers (using only
-    // `get_bool`/`get_string`) are generic over this trait.
+    // it (`handle_destroy_snaps`) keeps the owned `Nvlist` input (a bounded
+    // alloc); the pool handlers + the 15 read-only handlers (using only
+    // `get_bool`/`get_string`/`get_u64`) are allocation-free.
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -909,6 +911,9 @@ impl NvInput for Nvlist {
     }
     fn get_string(&self, name: &str) -> Option<&str> {
         self.get_string(name)
+    }
+    fn get_u64(&self, name: &str) -> Option<u64> {
+        self.get_u64(name)
     }
 }
 
