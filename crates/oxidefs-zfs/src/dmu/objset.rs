@@ -2061,7 +2061,10 @@ impl Objset {
             }
             None => read_raw(offset, DNODE_MIN_SIZE, txg, executor)?,
         };
-        let phys = DnodePhys::from_bytes(&bytes);
+        // Heap-boxed (M3 kernel-stack budget): a by-value `DnodePhys`
+        // (512 B) would sit in this frame for the whole `load_blocks` /
+        // `from_phys` span below; the `Box` keeps it off the kworker stack.
+        let phys = Box::new(DnodePhys::from_bytes(&bytes));
         if !phys.is_legacy() {
             // A dnode larger than the legacy 512-byte record
             // (`dn_extra_slots != 0`, the `large_dnode` / `dnodesize` feature)

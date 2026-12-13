@@ -302,21 +302,36 @@ impl Spa {
     /// `mos_config`/`config_packed`/`label_leaves`/`rollback` locals are
     /// scoped to this function's body).
     #[inline(never)]
+    /// Phase 2 of the pool create (15.18): the two-sub-phase dispatcher —
+    /// kept minimal so its frame is tiny (kernel stack budget, M3).
+    #[inline(never)]
     fn create_dsl_and_labels(
         setup: CreateSetup,
         entropy: Arc<dyn EntropySource>,
     ) -> OxideResult<Box<Spa>> {
-        let CreateSetup {
-            name,
-            pool_guid,
-            vdevs,
-            devices,
-            psizes,
-            txg,
-            txg_number,
-            uberblock: mut ub,
-            now,
-        } = setup;
+        let phase = Self::create_mos(&setup, entropy)?;
+        Self::create_labels(setup, phase)
+    }
+
+    /// Phase 2a of the pool create (15.18): write the MOS + C-root to the
+    /// data region — the deep path (`DslPool::create_with_config` →
+    /// `assemble_mos_root` → `sync` → `persist_superblock`).
+    ///
+    /// `#[inline(never)]` — kernel stack budget (M3).
+    #[inline(never)]
+    fn create_mos(
+        setup: &CreateSetup,
+        entropy: Arc<dyn EntropySource>,
+    ) -> OxideResult<Box<MosPhase>> {
+        let name = setup.name.as_str();
+        let pool_guid = setup.pool_guid;
+        let vdevs = &setup.vdevs;
+        let devices = &setup.devices;
+        let psizes = &setup.psizes;
+        let txg_number = setup.txg_number;
+        let now = setup.now;
+        let mut ub = setup.uberblock.clone();
+
 
         // ── The pool's data layers (C `spa_create` → `dsl_pool_create`) ─
         // The MOS (objset 1), the name map, and the root dataset are
@@ -411,12 +426,6 @@ impl Spa {
         // not leave half-labelled devices (the pool would be neither
         // importable nor fresh). The guard owns that rollback for every
         // remaining `?` in this function, and is disowned on success.
-        let label_leaves: Vec<(Arc<dyn BlockIo>, u64)> = devices
-            .iter()
-            .zip(psizes.iter())
-            .filter_map(|(dev, psize)| dev.as_ref().map(|d| (Arc::clone(d), *psize)))
-            .collect();
-        let mut rollback = CreateRollback::new(&label_leaves, &name);
         let mut dsl = DslPool::create_with_config(
             &name,
             &config_packed,
@@ -502,13 +511,65 @@ impl Spa {
         ub.ub_rootbp
             .copy_from_slice(&blkptr_raw_to_bytes(&mos_root.to_raw()));
 
+        Ok(Box::new(MosPhase {
+            dsl,
+            ms_array,
+            template: Uberblock::new(),
+            vdev_zaps: vdev_zaps.clone(),
+            data_region_size,
+            arc_target,
+            uberblock: ub,
+        }))
+    }
+
+    /// Phase 2b of the pool create (15.18): write the per-leaf labels
+    /// (`vdev_label_init` + `vdev_config_sync`), disown the rollback
+    /// guard, and assemble the final `Box<Spa>`.
+    ///
+    /// `#[inline(never)]` — kernel stack budget (M3).
+    #[inline(never)]
+    fn create_labels(
+        setup: CreateSetup,
+        phase: Box<MosPhase>,
+    ) -> OxideResult<Box<Spa>> {
+        let CreateSetup {
+            name,
+            pool_guid,
+            vdevs,
+            devices,
+            psizes,
+            txg,
+            txg_number,
+            uberblock: _ub_original,
+            now: _now,
+        } = setup;
+        let MosPhase {
+            dsl,
+            ms_array,
+            template,
+            vdev_zaps,
+            data_region_size,
+            arc_target,
+            uberblock: ub,
+        } = *phase;
+        // The rollback guard (the first `DslPool::create_with_config` write
+        // committed to the leaves) is constructed here — its borrow sources
+        // (the `label_leaves` list + `name`) are local to this phase, so it
+        // owns the "wipe half-labelled leaves on failure" obligation for
+        // every remaining `?` in this function and is disowned on success.
+        let label_leaves: Vec<(Arc<dyn BlockIo>, u64)> = devices
+            .iter()
+            .zip(psizes.iter())
+            .filter_map(|(dev, psize)| dev.as_ref().map(|d| (Arc::clone(d), *psize)))
+            .collect();
+        let mut rollback = CreateRollback::new(&label_leaves, &name);
+
         // ── Per leaf: label init, then the config sync protocol ────────
         // `vdev_label_init` writes the spa uberblock template with its
         // txg forced to 0; a fresh pool has a zeroed uberblock.
         // The head `guid` of each leg's label is **that leg's own guid**
         // (C `spa_config_generate`: `guid = vd->vdev_guid` for the vdev
         // being labelled), so the config is generated per leaf.
-        let template = Uberblock::new();
         for i in 0..vdevs.len() {
             if let Some(dev) = &devices[i] {
                 let config = vdev_config_generate(
@@ -587,6 +648,23 @@ struct CreateSetup {
     txg_number: u64,
     uberblock: Uberblock,
     now: u64,
+}
+
+/// Phase 2a output of [`Spa::create_mos`] (15.18): the deep-path state —
+/// the open `DslPool`, the `ms_array` object id, the label
+/// [`Uberblock`] template, and the computed geometry
+/// (`VdevZapLayout` + data-region / ARC target). The rollback guard is not
+/// carried here: `CreateRollback` borrows its `label_leaves` / `name`
+/// sources, so it is (re)constructed in [`Spa::create_labels`] where those
+/// are local.
+struct MosPhase {
+    dsl: DslPool,
+    ms_array: Option<u64>,
+    template: Uberblock,
+    vdev_zaps: VdevZapLayout,
+    data_region_size: u64,
+    arc_target: u64,
+    uberblock: Uberblock,
 }
 
 /// A non-zero 64-bit random draw (C `spa_generate_guid`: 8 random bytes,

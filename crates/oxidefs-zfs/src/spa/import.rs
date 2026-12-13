@@ -5,6 +5,31 @@ use super::*;
 
 use alloc::boxed::Box;
 
+
+/// Phase-1 output of [`Spa::import_setup`]: the computed import state,
+/// all heap-backed (small on the stack — a handful of pointers + the
+/// 216 B `Uberblock`). Carried between the two import phases.
+struct ImportSetup {
+    name: String,
+    pool_guid: u64,
+    label_name: String,
+    vdevs: Vec<Vdev>,
+    devices: Vec<Option<Arc<dyn BlockIo>>>,
+    psizes: Vec<u64>,
+    txg: Arc<Mutex<TxgManager>>,
+    txg_number: u64,
+    uberblock: Uberblock,
+    create_txg: u64,
+    data_region_size: u64,
+    space_asize: u64,
+    arc_target: u64,
+    raidz_scale: Option<crate::vdev::raidz::RaidzScale>,
+    c_ashift_hint: Option<u64>,
+    c_asize_hint: Option<u64>,
+    c_top_zap: Option<u64>,
+    candidates: Vec<Nvlist>,
+}
+
 impl Spa {
     /// Import (open) an existing pool over `leaves` — the engine bridge's
     /// fast path ([`crate::SpaPool::open`]'s re-import).
@@ -110,14 +135,25 @@ impl Spa {
     ///   `force` is false (EBUSY, C's "use -F");
     /// - [`Error::Corrupt`] — a bad label / guid sum;
     /// - the mapped ZIO error on a label read.
+    /// Phase 1 of [`Self::import_opts`]: read the labels, validate, build
+    /// the vdev table, load the uberblock, and compute the data-region
+    /// geometry. Returns the computed state on the heap.
+    ///
+    /// `#[inline(never)]` — kernel stack budget (M3).
     #[inline(never)]
-    pub fn import_opts(
-        leaves: Vec<(String, Arc<dyn BlockIo>, u64)>,
+    fn import_setup(
+        leaves: &[(String, Arc<dyn BlockIo>, u64)],
         expect_guid: Option<u64>,
         rename: Option<&str>,
         force: bool,
-        entropy: Arc<dyn EntropySource>,
-    ) -> OxideResult<Box<Spa>> {
+    ) -> OxideResult<ImportSetup> {
+        let leaves: &[(String, Arc<dyn BlockIo>, u64)] = leaves;
+        if leaves.is_empty() {
+            return Err(Error::InvalidArgument);
+        }
+
+        // ── Best config per device (`vdev_label_read_config`)
+
         if leaves.is_empty() {
             return Err(Error::InvalidArgument);
         }
@@ -141,7 +177,7 @@ impl Spa {
         // the "data corrupt or checksum mismatch" on every oxide multi-top
         // re-import (the pool could not re-open after `zpool add`).
         let mut configs: Vec<Nvlist> = Vec::new();
-        for (_path, dev, psize) in &leaves {
+        for (_path, dev, psize) in leaves {
             match vdev_label_read_best_config(dev.as_ref(), *psize) {
                 Ok(Some(cfg)) => configs.push(cfg),
                 Ok(None) => {}
@@ -457,30 +493,13 @@ impl Spa {
         // on every later import (the A→B dataset-create-loss defect).
         let txg = Arc::new(Mutex::new(TxgManager::new_with_txg(&label_name, ub.ub_txg)));
         let txg_number = txg.lock().open().lock().number;
-
-        // ── The pool's data layers (C `spa_load` → `dsl_pool_init`) ──
-        // Rebuild the MOS + name map + datasets from the data region.
-        // The data layers keep the **original** label name: the MOS name
-        // map / dir tree on disk is rooted at it (a rename import changes
-        // only the namespace name — C `spa_import`'s `newname`), and the
-        // OLD layout's root match is by that name.
         let top_idx = vdevs[0].children[0].get() as usize - 1;
         let is_raidz = vdevs[top_idx].kind == VdevKind::Raidz;
         let data_region_size = if is_raidz {
-            // A RAID-Z's pool address space is its **data capacity** (C
-            // `vdev_raidz_asize_to_psize` over the top's `asize`): the
-            // allocatable bytes, parity excluded — mirroring [`Self::create`]
-            // so an imported pool's allocator matches the one at create time.
             crate::vdev::raidz::raidz_asize_to_psize(&vdevs[top_idx], vdevs[top_idx].asize())
         } else {
             data_region_size_of(&psizes).unwrap_or(0)
         };
-        // The allocator's offset space is the top's **full asize** (C's
-        // space maps cover `vd->vdev_asize` — parity included for a RAID-Z
-        // top), capped by the label's `asize` (the pool's own accounting);
-        // the reported data capacity above stays decoupled from it. For a
-        // non-RAID-Z top the two are the same value (C
-        // `vdev_default_asize`: asize == psize).
         let mut space_asize = if is_raidz {
             vdevs[top_idx].asize()
         } else {
@@ -490,21 +509,68 @@ impl Spa {
             space_asize = a.min(space_asize);
         }
         if space_asize < DATA_START {
-            return Err(Error::PoolNotFound); // no allocatable data region on these leaves
+            return Err(Error::PoolNotFound);
         }
-        // The per-block reservation scale (C `vdev_psize_to_asize` at the
-        // metaslab layer), mirrored from create time so the imported
-        // allocator's free / alloc accounting matches the one that made the
-        // on-disk space maps. Non-RAID-Z tops reserve psize 1:1.
         let raidz_scale = is_raidz.then(|| crate::vdev::raidz::RaidzScale {
             ashift: vdevs[top_idx].ashift() as u64,
             nparity: vdevs[top_idx].nparity as u64,
             ncols: vdevs[top_idx].children.len() as u64,
         });
         let arc_target = default_arc_target(data_region_size);
+        Ok(ImportSetup {
+            name,
+            pool_guid,
+            label_name,
+            vdevs,
+            devices,
+            psizes,
+            txg,
+            txg_number,
+            uberblock: ub,
+            create_txg,
+            data_region_size,
+            space_asize,
+            arc_target,
+            raidz_scale,
+            c_ashift_hint,
+            c_asize_hint,
+            c_top_zap,
+            candidates,
+        })
+    }
+
+    /// Phase 2 of [`Self::import_opts`]: open the DSL pool (the deep path),
+    /// assemble the MOS, and build the final `Box<Spa>`.
+    ///
+    /// `#[inline(never)]` — kernel stack budget (M3).
+    #[inline(never)]
+    fn import_dsl_and_labels(
+        setup: ImportSetup,
+        entropy: Arc<dyn EntropySource>,
+    ) -> OxideResult<Box<Spa>> {
+        let ImportSetup {
+            name,
+            pool_guid,
+            label_name,
+            vdevs,
+            devices,
+            psizes,
+            txg,
+            txg_number,
+            uberblock: ub,
+            create_txg,
+            data_region_size,
+            space_asize,
+            arc_target,
+            raidz_scale,
+            c_ashift_hint: _,
+            c_asize_hint: _,
+            c_top_zap,
+            candidates,
+        } = setup;
+
+        let top_idx = vdevs[0].children[0].get() as usize - 1;
         let legs: Vec<Arc<dyn BlockIo>> = devices.iter().flatten().cloned().collect();
-        // The C MOS root (the label's `ub_rootbp`): both the A→B import
-        // fallback (K9 Work Item C) and K4's `restore_mos_offsets` key off it.
         let c_root = crate::io::blkptr::BlkPtr::from_raw(blkptr_raw_from_bytes(&ub.ub_rootbp));
         let mut dsl = match DslPool::open(
             &label_name,
@@ -642,5 +708,21 @@ impl Spa {
             fanout_legs,
             scan: None,
         }))
+        }
+
+    /// Import (open) an existing pool over `leaves` with the
+    /// `zpool import` option surface — two-phase dispatch to keep each
+    /// frame small (kernel stack budget, M3).
+    #[inline(never)]
+    pub fn import_opts(
+        leaves: Vec<(String, Arc<dyn BlockIo>, u64)>,
+        expect_guid: Option<u64>,
+        rename: Option<&str>,
+        force: bool,
+        entropy: Arc<dyn EntropySource>,
+    ) -> OxideResult<Box<Spa>> {
+        let setup = Self::import_setup(leaves.as_slice(), expect_guid, rename, force)?;
+        Self::import_dsl_and_labels(setup, entropy)
     }
+
 }
