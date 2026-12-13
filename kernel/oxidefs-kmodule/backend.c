@@ -446,6 +446,48 @@ struct ox_pool {
 
 static struct ox_pool ox_pool;
 
+/* 15.17 — the module-unload flag (the OOM handler's exit condition).
+ *
+ * Set to 1 once the module's unload path begins (`oxidefs_engine_unload_begin`,
+ * called first in `EngineFree::drop`). The Rust `__rust_alloc_error_handler`
+ * (the OOM handler, `!`-typed) loops on `oxidefs_yield_wait` until the box is
+ * reset — the 15.12/12-03 design keeps the box alive by *yielding* instead of
+ * busy-spinning. But an *indefinite* loop wedges `rmmod`: the parked task
+ * holds the `ARef<Device>` (the module refcount) and the work item, so
+ * `destroy_workqueue` blocks forever. `oxidefs_unloading()` lets the handler
+ * *see* the unload and break out (a controlled diverge — UD2 — which is the
+ * correct "unrecoverable" signal, and by that point the workqueue is already
+ * destroyed and the pool already freed, so the box is in a clean state). */
+static volatile bool ox_unloading = false;
+
+/**
+ * oxidefs_engine_unload_begin - mark the module as unloading (at rmmod).
+ *
+ * Called first in `EngineFree::drop` (before the workqueue is destroyed and
+ * the pool is freed). Sets `ox_unloading = 1` (a single atomic store, no
+ * allocation, safe in any context). From this moment the OOM handler's loop
+ * (Rust) can break out and diverge, so `rmmod` is no longer wedged behind a
+ * parked task. A no-op if the module never loaded (the flag is already 0).
+ */
+void oxidefs_engine_unload_begin(void)
+{
+	ox_unloading = true;
+}
+
+/**
+ * oxidefs_unloading - is the module in its unload path? (for the OOM handler)
+ *
+ * Returns 1 once `oxidefs_engine_unload_begin` has run, else 0. The Rust OOM
+ * handler polls this in its wait loop; on 1 it breaks out and diverges
+ * (UD2), which unblocks the unload. Reading a `volatile bool` is a single
+ * load — no allocation, no sleep, safe in any context (including the fault
+ * context the handler may run in).
+ */
+int oxidefs_unloading(void)
+{
+	return ox_unloading ? 1 : 0;
+}
+
 /* 15.07b THE LIVENESS HEARTBEAT (the wedge signal).
  *
  * A kthread started at pool init (insmod) that pokes a per-second counter and
@@ -839,13 +881,16 @@ void oxidefs_pool_release(void)
  * stamps it with the sentinel `OX_POOL_RESERVE_CLASS` so `oxidefs_kfree`
  * recognises it and does not push it onto a size-class free list.
  *
- * **Never returns NULL.** The reserve is finite (`OX_POOL_RESERVE_BYTES`), so
- * a *sustained* OOM will eventually exhaust it — at which point we return the
- * *first* reserve block again (a degraded, last-resort alias, logged once).
- * This is the bounded "module refuses work" outcome: the caller always gets
- * a *valid* pointer (no double fault), and the exhaustion is visible via the
- * `refused_exhausted` counter + the load diagnostic, so the Rust `Err` path
- * (the ioctl handler) can refuse the *operation* cleanly.
+ * **Returns NULL only on sustained OOM** (the reserve is finite
+ * (`OX_POOL_RESERVE_BYTES`), so a *sustained* OOM exhausts it). Returning NULL
+ * is the *correct* signal: the Rust `alloc` chain turns it into an `Err`
+ * (the OOM handler sets the `aborted` flag; the dispatch refuses with `EIO`
+ * at the ioctl boundary), and the box survives. The exhaustion is visible via
+ * the `refused_exhausted` counter + the `pr_emerg`/`dump_stack` at the site.
+ *
+ * 15.17: the previous "never-NULL" degenerate path returned the *first*
+ * reserve block as a last-resort alias — two allocations could be handed the
+ * *same* memory (a use-after-free). NULL is the correct, recoverable signal.
  *
  * Thread-safe: takes the pool `lock` (the reserve is append-only, so no
  * double-serve; the only shared state is `ovf_next`/`ovf_used`).
@@ -898,17 +943,29 @@ static void *ox_reserve_pop(size_t size)
 		}
 
 		if (exhausted) {
-			/* Degenerate case: the reserve is exhausted (a sustained OOM).
-			 * Return the *first* reserve block as a last-resort alias.
-			 * This is NOT a clean state (the module is OOM'd), but it is
-			 * a VALID pointer (no NULL → no double fault), and the
-			 * `refused_exhausted` counter signals the wedge. The box
-			 * survives; the module degrades. */
-			void *first = ox_pool.ovf_start;
-
+			/* 15.17 — the reserve is exhausted (a sustained OOM).
+			 *
+			 * Return NULL (NOT an alias). The previous "never-NULL"
+			 * degenerate path returned the *first* reserve block as
+			 * a last-resort alias — meaning two allocations could be
+			 * handed the *same* memory, a use-after-free / data
+			 * corruption waiting to happen (the parked task's frame
+			 * and the new allocator's payload aliasing the same
+			 * pages, then `oxidefs_pool_release` vfree-ing them).
+			 *
+			 * NULL is the *correct* signal: the Rust `alloc` chain
+			 * turns NULL into an `Err` (the `#[global_allocator]`
+			 * `alloc` returns NULL → `handle_alloc_error` → the OOM
+			 * handler), the OOM handler sets the `aborted` flag and
+			 * the dispatch refuses with `EIO` at the ioctl boundary,
+			 * and the box survives (the 12-03 / 13:25 design: a
+			 * *recoverable* wedge, not a double fault). The
+			 * `refused_exhausted` counter + this `pr_emerg` make the
+			 * exhaustion visible in dmesg for post-mortem. */
 			WRITE_ONCE(ox_pool.refused_exhausted, ox_pool.refused_exhausted + 1);
-			*(int *)((void *)first + 8) = OX_POOL_RESERVE_CLASS;
-			return (void *)((unsigned long)first + 16u);
+			pr_emerg("oxidefs: FATAL — overflow reserve exhausted (sustained OOM); returning NULL\n");
+			dump_stack();
+			return NULL;
 		}
 
 		block = (void *)next;
@@ -1837,10 +1894,32 @@ long oxidefs_engine_dispatch_async(oxidefs_dispatch_fn dispatch_fn,
 	}
 
 	/* Schedule the work and wait for it to complete. The wait is
-	 * interruptible (the ioctl's caller can be killed; the work will
-	 * still run to completion on the kworker). */
+	 * interruptible AND bounded (15.17): the previous `wait_for_completion_
+	 * interruptible` had no timeout — if the kworker OOM'd and parked in the
+	 * (then-infinite) OOM handler, this wait never completed and `rmmod`
+	 * wedged behind it. `wait_for_completion_timeout` with a 30 s cap
+	 * converts a *permanent* hang into a *bounded* one: on timeout the
+	 * caller gets `-EIO`, and the box survives. The 30 s cap is generous for
+	 * any legitimate engine dispatch (a `create_pool` is well under a second)
+	 * and short enough that a real wedge is visible within a user-session
+	 * lifetime.
+	 *
+	 * On timeout we do NOT `kfree(ew)`: the kworker is still mid-execution
+	 * (parked in the OOM handler, inside the `dispatch_fn` call) and will
+	 * reference `ew` (its args, `ew->done`) when it eventually unwinds and
+	 * calls `complete(&ew->done)`. Freeing `ew` here would be a UAF. The
+	 * `ew` `kmalloc` leaks (one per timeout — bounded, and the box is already
+	 * OOM'd), but the box survives, which is the goal. The work item is
+	 * released by the workqueue once the kworker calls `complete`. */
 	queue_work(ox_engine_wq, &ew->work);
-	wait_for_completion_interruptible(&ew->done);
+	{
+		unsigned long ret_wait = wait_for_completion_timeout(&ew->done, msecs_to_jiffies(30 * 1000));
+		if (ret_wait == 0) {
+			pr_err("oxidefs: FATAL — engine dispatch timed out after 30 s (kworker parked / dead); returning -EIO (ew leaked, box survives)\n");
+			dump_stack();
+			return -5;	/* -EIO */
+		}
+	}
 
 	ret = ew->result;
 	if (result_out)
@@ -1852,10 +1931,19 @@ long oxidefs_engine_dispatch_async(oxidefs_dispatch_fn dispatch_fn,
 
 /**
  * oxidefs_engine_workqueue_destroy - destroy the workqueue (at rmmod).
+ *
+ * 15.17: `flush_workqueue` *before* `destroy_workqueue`. `destroy_workqueue`
+ * already waits for in-flight work, but an explicit flush makes the intent
+ * clear and gives a single place to add a timeout/cancel if a work item is
+ * stuck. The 30 s timeout in `oxidefs_engine_dispatch_async` (the *caller's*
+ * wait) already bounds the worst case, so by the time we get here the
+ * in-flight work (if any) has either completed or been abandoned by the
+ * caller — the flush is fast.
  */
 void oxidefs_engine_workqueue_destroy(void)
 {
 	if (ox_engine_wq) {
+		flush_workqueue(ox_engine_wq);
 		destroy_workqueue(ox_engine_wq);
 		ox_engine_wq = NULL;
 	}

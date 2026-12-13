@@ -625,6 +625,7 @@ impl DslPool {
     /// # Errors
     ///
     /// The first task's check / sync error.
+    #[inline(never)]
     pub fn sync(&mut self, txg: Txg) -> OxideResult<()> {
         for job in core::mem::take(&mut self.early_jobs) {
             let check = job.check;

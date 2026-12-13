@@ -65,6 +65,8 @@
 // the same pattern `context.rs` uses.
 // ─────────────────────────────────────────────────────────────────────
 #[cfg(feature = "no_std")]
+use alloc::boxed::Box;
+#[cfg(feature = "no_std")]
 use alloc::string::{String, ToString};
 #[cfg(feature = "no_std")]
 use alloc::vec::Vec;
@@ -216,7 +218,7 @@ pub trait PoolBackend: Send + Sync {
     /// ioctl fault/atomic context. The old `&Nvlist` signature forced the
     /// owned decode (a `String` per field) **before** this call, which was
     /// the box-panic.
-    fn create_pool(&self, name: &str, vdev_spec: &[u8]) -> OxideResult<Spa>;
+    fn create_pool(&self, name: &str, vdev_spec: &[u8]) -> OxideResult<Box<Spa>>;
 
     /// Open an existing pool (C `zpool import` → `spa_import`).
     ///
@@ -240,7 +242,7 @@ pub trait PoolBackend: Send + Sync {
     /// `vdev_spec` is the **packed nvlist bytes** (decoded allocation-free
     /// via [`BorrowedNvlist`]), not an owned `Nvlist` — see
     /// [`Self::create_pool`].
-    fn open_pool(&self, name: &str, vdev_spec: &[u8], force: bool) -> OxideResult<Spa>;
+    fn open_pool(&self, name: &str, vdev_spec: &[u8], force: bool) -> OxideResult<Box<Spa>>;
 
     /// Probe for importable pools on the vdev(s) named by `vdev_spec`
     /// (C `zpool tryimport` → `spa_tryimport`): read-only label scan, no
@@ -2047,7 +2049,7 @@ mod tests {
     }
 
     impl PoolBackend for TestPoolBackend {
-        fn create_pool(&self, name: &str, vdev_spec: &[u8]) -> OxideResult<Spa> {
+        fn create_pool(&self, name: &str, vdev_spec: &[u8]) -> OxideResult<Box<Spa>> {
             let path = self.vdev_path(vdev_spec, Some(name))?;
             // Decode `size` allocation-free (via the BorrowedNvlist view) —
             // the box-panic fix (no owned Nvlist, no String per field).
@@ -2074,7 +2076,7 @@ mod tests {
             )
         }
 
-        fn open_pool(&self, name: &str, vdev_spec: &[u8], force: bool) -> OxideResult<Spa> {
+        fn open_pool(&self, name: &str, vdev_spec: &[u8], force: bool) -> OxideResult<Box<Spa>> {
             let leaf = self.open_leaf(vdev_spec, Some(name))?;
             Spa::import_opts(
                 vec![leaf],

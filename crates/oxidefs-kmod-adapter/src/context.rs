@@ -38,6 +38,8 @@
 use oxidefs_kernel::sync::{Arc, Mutex};
 
 #[cfg(feature = "no_std")]
+use alloc::boxed::Box;
+#[cfg(feature = "no_std")]
 use alloc::collections::BTreeMap;
 #[cfg(feature = "no_std")]
 use alloc::string::{String, ToString};
@@ -81,12 +83,17 @@ pub struct PoolHandle {
     pub name: String,
     /// The live engine pool (`Spa`: vdevs + labels + the `DslPool` dataset
     /// layer at [`Spa::dsl`]), serialized by this `Mutex`.
-    pub spa: Mutex<Spa>,
+    ///
+    /// Heap-boxed (kernel stack budget, 2026-12-13): a 1,784 B `Spa` by
+    /// value in a frame reserves a 1,784 B sret/local slot; `Box<Spa>`
+    /// moves that to the heap (the pre-pinned pool) and leaves a pointer
+    /// in the frame.
+    pub spa: Mutex<Box<Spa>>,
 }
 
 impl PoolHandle {
     /// Wrap a live pool under its per-pool lock.
-    pub fn new(name: String, spa: Spa) -> Self {
+    pub fn new(name: String, spa: Box<Spa>) -> Self {
         Self {
             name,
             spa: Mutex::new(spa),
@@ -226,7 +233,7 @@ impl OxidefsContext {
     ///
     /// [`Error::AlreadyExists`] if the pool is already registered (C
     /// `zfs_ioc_pool_create` → `already exists`).
-    pub fn register_pool(&self, name: &str, spa: Spa) -> OxideResult<Arc<PoolHandle>> {
+    pub fn register_pool(&self, name: &str, spa: Box<Spa>) -> OxideResult<Arc<PoolHandle>> {
         let mut pools = self.pools.lock();
         if pools.contains_key(name) {
             return Err(Error::AlreadyExists);
@@ -420,7 +427,7 @@ mod tests {
     /// Returns the pool plus the `TempDir` that keeps the vdev file alive —
     /// callers must keep the returned `TempDir` in scope for the pool's
     /// lifetime.
-    fn make_pool(name: &str) -> (Spa, tempfile::TempDir) {
+    fn make_pool(name: &str) -> (Box<Spa>, tempfile::TempDir) {
         use oxidefs_kernel::sync::Arc;
         use oxidefs_kernel::time::TimeSource;
         use oxidefs_kernel::FileBlockIo;

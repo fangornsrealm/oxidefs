@@ -2024,6 +2024,7 @@ impl Objset {
     /// block** (an A→B imported C pool — the record is packed 32-per-16-KiB
     /// block, possibly LZ4-compressed, so it must be read through the ARC:
     /// device transfer + decompress + checksum verify, then sliced out).
+    #[inline(never)]
     fn load_dnode(
         &mut self,
         objid: u64,

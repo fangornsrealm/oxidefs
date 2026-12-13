@@ -498,3 +498,22 @@ use layout::*;
 #[cfg(test)]
 #[cfg(not(feature = "no_std"))]
 mod tests;
+
+#[cfg(test)]
+mod dslpool_size_probe {
+    use core::mem::size_of;
+    #[test]
+    fn print_fields() {
+        eprintln!("DslPool total: {} B", size_of::<super::DslPool>());
+        eprintln!("  Box<DmuSuperblock>: {} B", size_of::<Box<crate::dmu::space::DmuSuperblock>>());
+        eprintln!("  String:              {} B", size_of::<String>());
+        eprintln!("  BTreeSet<u64>:       {} B", size_of::<std::collections::BTreeSet<u64>>());
+        eprintln!("  BTreeMap<u64,Box<DslDataset>>: {} B", size_of::<std::collections::BTreeMap<u64,Box<crate::dsl::dataset::DslDataset>>>());
+        eprintln!("  DslExecutor:         {} B", size_of::<super::DslExecutor>());
+        eprintln!("  ArcCache:            {} B", size_of::<crate::arc::ArcCache>());
+        eprintln!("  Vec<SyncJob>:        {} B", size_of::<Vec<super::SyncJob>>());
+        eprintln!("  BTreeMap<u64,u64>:   {} B", size_of::<std::collections::BTreeMap<u64,u64>>());
+        eprintln!("  Vec<MosBlock>:       {} B", size_of::<Vec<super::layout::MosBlock>>());
+        eprintln!("  DslLayout:           {} B", size_of::<super::DslLayout>());
+    }
+}

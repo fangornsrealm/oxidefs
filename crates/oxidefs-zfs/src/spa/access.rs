@@ -60,6 +60,8 @@ impl Spa {
     pub fn dsl_mut(&mut self) -> &mut DslPool {
         &mut self.dsl
     }
+    // `Box<DslPool>` auto-deref keeps both returning `&DslPool` /
+    // `&mut DslPool` unchanged.
 
     /// The pool's free space (C `dsl_pool_free_space`).
     #[must_use]

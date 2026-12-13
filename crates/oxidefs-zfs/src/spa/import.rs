@@ -3,6 +3,8 @@
 
 use super::*;
 
+use alloc::boxed::Box;
+
 impl Spa {
     /// Import (open) an existing pool over `leaves` — the engine bridge's
     /// fast path ([`crate::SpaPool::open`]'s re-import).
@@ -26,7 +28,7 @@ impl Spa {
     pub fn import(
         leaves: Vec<(String, Arc<dyn BlockIo>, u64)>,
         entropy: Arc<dyn EntropySource>,
-    ) -> OxideResult<Spa> {
+    ) -> OxideResult<Box<Spa>> {
         Self::import_opts(leaves, None, None, true, entropy)
     }
 
@@ -108,13 +110,14 @@ impl Spa {
     ///   `force` is false (EBUSY, C's "use -F");
     /// - [`Error::Corrupt`] — a bad label / guid sum;
     /// - the mapped ZIO error on a label read.
+    #[inline(never)]
     pub fn import_opts(
         leaves: Vec<(String, Arc<dyn BlockIo>, u64)>,
         expect_guid: Option<u64>,
         rename: Option<&str>,
         force: bool,
         entropy: Arc<dyn EntropySource>,
-    ) -> OxideResult<Spa> {
+    ) -> OxideResult<Box<Spa>> {
         if leaves.is_empty() {
             return Err(Error::InvalidArgument);
         }
@@ -621,7 +624,7 @@ impl Spa {
         // at import, the current table **is** the fan-out set.
         let fanout_legs: Vec<Arc<dyn BlockIo>> = devices.iter().flatten().cloned().collect();
 
-        Ok(Spa {
+        Ok(Box::new(Spa {
             name,
             state: SpaState::Open,
             guid: pool_guid,
@@ -635,9 +638,9 @@ impl Spa {
             vdev_zaps,
             data_region_size,
             arc_target,
-            dsl,
+            dsl: Box::new(dsl),
             fanout_legs,
             scan: None,
-        })
+        }))
     }
 }

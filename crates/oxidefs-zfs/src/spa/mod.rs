@@ -68,6 +68,7 @@ mod executor;
 use core::cmp::Ordering;
 use core::num::NonZeroU64;
 
+use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -189,7 +190,12 @@ pub struct Spa {
     /// name map, the datasets, the sync-task engine — and the pool's I/O
     /// backend (the [`PoolExecutor`] over the leaf devices, which keeps the
     /// leaves alive alongside [`Self::devices`]).
-    pub dsl: DslPool,
+    ///
+    /// Heap-boxed (kernel stack budget, 2026-12-13): `DslPool` is 856 B;
+    /// inlined in `Spa` it inflates the `Spa` sret slot that every frame
+    /// of the create/import chain carries. `Box` puts it on the heap —
+    /// `.dsl.<method>` call sites keep working through `Box` auto-deref.
+    pub dsl: Box<DslPool>,
 
     /// The leaf devices the DSL executor was built to write to — frozen at
     /// create / import time (the executor's leg list does **not** grow with a

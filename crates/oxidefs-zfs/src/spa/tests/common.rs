@@ -127,7 +127,7 @@ pub(super) fn raidz_leaves(n: usize) -> Vec<(String, VdevKind, Arc<dyn BlockIo>,
 
 /// A fresh 2-leg mirror with concrete handles to both legs (for the
 /// byte-level corruption and verification).
-pub(super) fn fresh_mirror() -> (Spa, Arc<MemDevice>, Arc<MemDevice>) {
+pub(super) fn fresh_mirror() -> (Box<Spa>, Arc<MemDevice>, Arc<MemDevice>) {
     let l0 = Arc::new(MemDevice::new(PSIZE));
     let l1 = Arc::new(MemDevice::new(PSIZE));
     let spa = Spa::create(

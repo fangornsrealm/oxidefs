@@ -502,6 +502,11 @@ pub struct SpaceMap {
 
 /// Coalesce `entries`: merge adjacent runs of the same type. Keeps order (by
 /// offset); drops empty runs.
+/// 15.17 — `#[inline(never)]`: keep this as a separate frame so its locals
+/// (the `out` Vec + the loop temporaries) are on *its* stack, not the
+/// caller's. This reduces the caller's frame size (the kernel 16 KiB task
+/// stack is the budget).
+#[inline(never)]
 fn coalesce(entries: Vec<SpaceMapEntry>) -> Vec<SpaceMapEntry> {
     let mut out: Vec<SpaceMapEntry> = Vec::new();
     for e in entries {
@@ -691,58 +696,12 @@ impl SpaceMap {
         }
         let start = self.find_free(units).ok_or(Error::NoSpaceLeft)?;
         let end = start + units;
-        // 15.16 — inline convert_range to reduce the call chain depth (the
-        // kworker's 16 KiB stack is too shallow for the deep call chain).
-        let entries = &self.entries;
-        let mut out: Vec<SpaceMapEntry> = Vec::new();
-        for e in entries {
-            if e.run == 0 {
-                continue;
-            }
-            let es = e.offset;
-            let ee = e.offset + e.run;
-            if ee <= start || es >= end {
-                out.push(*e);
-                continue;
-            }
-            if es < start {
-                out.push(SpaceMapEntry {
-                    typ: e.typ,
-                    vdev: e.vdev,
-                    offset: es,
-                    run: start - es,
-                });
-            }
-            if ee > end {
-                out.push(SpaceMapEntry {
-                    typ: e.typ,
-                    vdev: e.vdev,
-                    offset: end,
-                    run: ee - end,
-                });
-            }
-        }
-        out.push(SpaceMapEntry {
-            typ: MapType::Alloc,
-            vdev: 0,
-            offset: start,
-            run: end - start,
-        });
-        out.sort_unstable_by_key(|e| e.offset);
-        let mut coalesced: Vec<SpaceMapEntry> = Vec::new();
-        for e in out {
-            if e.run == 0 {
-                continue;
-            }
-            if let Some(last) = coalesced.last_mut() {
-                if last.typ == e.typ && last.offset + last.run == e.offset {
-                    last.run += e.run;
-                    continue;
-                }
-            }
-            coalesced.push(e);
-        }
-        self.entries = coalesced;
+        // 15.17 — call `convert_range` as a separate function (was manually
+        // inlined in 15.16, which made the `alloc` frame bigger). The
+        // `#[inline(never)]` on `convert_range` keeps it as a separate frame,
+        // so its locals are on *its* stack, not `alloc`'s. This reduces the
+        // `alloc` frame and the frames that call it.
+        self.entries = convert_range(&self.entries, start, end, MapType::Alloc);
         Ok(start)
     }
 
@@ -768,57 +727,10 @@ impl SpaceMap {
         if end > self.size {
             return Err(Error::Corrupt);
         }
-        // 15.16 — inline convert_range to reduce the call chain depth.
-        let entries = &self.entries;
-        let mut out: Vec<SpaceMapEntry> = Vec::new();
-        for e in entries {
-            if e.run == 0 {
-                continue;
-            }
-            let es = e.offset;
-            let ee = e.offset + e.run;
-            if ee <= offset || es >= end {
-                out.push(*e);
-                continue;
-            }
-            if es < offset {
-                out.push(SpaceMapEntry {
-                    typ: e.typ,
-                    vdev: e.vdev,
-                    offset: es,
-                    run: offset - es,
-                });
-            }
-            if ee > end {
-                out.push(SpaceMapEntry {
-                    typ: e.typ,
-                    vdev: e.vdev,
-                    offset: end,
-                    run: ee - end,
-                });
-            }
-        }
-        out.push(SpaceMapEntry {
-            typ,
-            vdev: 0,
-            offset,
-            run: end - offset,
-        });
-        out.sort_unstable_by_key(|e| e.offset);
-        let mut coalesced: Vec<SpaceMapEntry> = Vec::new();
-        for e in out {
-            if e.run == 0 {
-                continue;
-            }
-            if let Some(last) = coalesced.last_mut() {
-                if last.typ == e.typ && last.offset + last.run == e.offset {
-                    last.run += e.run;
-                    continue;
-                }
-            }
-            coalesced.push(e);
-        }
-        self.entries = coalesced;
+        // 15.17 — call `convert_range` as a separate function (was manually
+        // inlined in 15.16, which made the `apply` frame bigger). The
+        // `#[inline(never)]` on `convert_range` keeps it as a separate frame.
+        self.entries = convert_range(&self.entries, offset, end, typ);
         Ok(())
     }
 
@@ -1071,6 +983,10 @@ impl SpaceMap {
 
 /// Rebuild the entry list by splitting the runs that border `[start, end)` and
 /// marking that region as `typ`, then coalescing.
+/// 15.17 — `#[inline(never)]`: keep this as a separate frame so its locals
+/// (the `out` Vec + the sort + the loop temporaries) are on *its* stack, not
+/// the caller's. This reduces the caller's frame size.
+#[inline(never)]
 fn convert_range(
     entries: &[SpaceMapEntry],
     start: u64,
@@ -1118,22 +1034,13 @@ fn convert_range(
     // Offsets are unique per entry, so ordering is total — unstable avoids
     // the 4K stack scratch of the stable path (kernel 16 KiB task stack).
     out.sort_unstable_by_key(|e| e.offset);
-    // 15.15 — inline the coalesce to reduce the call chain depth (the
-    // kworker's 16 KiB stack is too shallow for the deep call chain).
-    let mut coalesced: Vec<SpaceMapEntry> = Vec::new();
-    for e in out {
-        if e.run == 0 {
-            continue;
-        }
-        if let Some(last) = coalesced.last_mut() {
-            if last.typ == e.typ && last.offset + last.run == e.offset {
-                last.run += e.run;
-                continue;
-            }
-        }
-        coalesced.push(e);
-    }
-    coalesced
+    // 15.17 — call `coalesce` as a separate function (was manually inlined
+    // in 15.15, which made the `convert_range` frame bigger). Marking
+    // `coalesce` `#[inline(never)]` forces the compiler to keep it as a
+    // separate frame, so its locals (the `out` Vec + the loop temporaries)
+    // are on *its* stack, not `convert_range`'s. This reduces the
+    // `convert_range` frame and the frames that call it.
+    coalesce(out)
 }
 
 #[cfg(test)]

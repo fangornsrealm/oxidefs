@@ -163,6 +163,7 @@ impl DslPool {
     /// ([`TopSpaceImport`]) + the data top's ZAP): when the OxideFS
     /// superblock is absent / corrupt, the durable state is rebuilt from
     /// the C MOS root.
+    #[inline(never)]
     pub(super) fn open_impl(
         name: &str,
         arc: ArcCache,

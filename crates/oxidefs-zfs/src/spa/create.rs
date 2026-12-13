@@ -3,6 +3,8 @@
 
 use super::*;
 
+use alloc::boxed::Box;
+
 impl Spa {
     /// Create a new RAID-Z pool over `leaves` with `nparity` parity columns
     /// (C `zpool create raidz <parity>… <data>…`).
@@ -23,7 +25,7 @@ impl Spa {
         nparity: u8,
         time: &dyn TimeSource,
         entropy: Arc<dyn EntropySource>,
-    ) -> OxideResult<Spa> {
+    ) -> OxideResult<Box<Spa>> {
         let max = crate::vdev::raidz_math::VDEV_RAIDZ_MAXPARITY as u8;
         if nparity < 1 || nparity > max || leaves.len() < nparity as usize + 1 {
             return Err(Error::InvalidArgument);
@@ -51,19 +53,54 @@ impl Spa {
         leaves: Vec<(String, VdevKind, Arc<dyn BlockIo>, u64)>,
         time: &dyn TimeSource,
         entropy: Arc<dyn EntropySource>,
-    ) -> OxideResult<Spa> {
+    ) -> OxideResult<Box<Spa>> {
         Self::create_impl(name, leaves, 0, time, entropy)
     }
 
     /// The shared create body. `parity == 0` is the mirror/single surface;
     /// `parity > 0` builds a RAID-Z pool (see [`Self::create_raidz`]).
+    ///
+    /// 15.17 — split into two functions to reduce the kernel stack frame.
+    /// The previous single function was 4,456 B of stack (measured at
+    /// `c048715b`); the `create_pool` chain totaled 16,344 B on a 16,384 B
+    /// kworker stack → overflow. The first half (setup: validate, vdev table,
+    /// guid sums, open, txg, uberblock, checks) is now `create_setup`, and
+    /// the second half (DSL + labels) is `create_dsl_and_labels`. Each half
+    /// has fewer live locals at any point, so the compiler can keep the
+    /// frame smaller. The split is at a natural boundary: after the in-use
+    /// check, before the data-region / MOS-config computation.
+    #[inline(never)]
     pub(super) fn create_impl(
         name: &str,
         leaves: Vec<(String, VdevKind, Arc<dyn BlockIo>, u64)>,
         parity: u8,
         time: &dyn TimeSource,
         entropy: Arc<dyn EntropySource>,
-    ) -> OxideResult<Spa> {
+    ) -> OxideResult<Box<Spa>> {
+        // ── Phase 1: setup (validate, vdev table, open, txg, uberblock) ──
+        let setup = Self::create_setup(name, leaves, parity, time, &entropy)?;
+        // ── Phase 2: DSL + labels (the deep engine path) ──────────────
+        Self::create_dsl_and_labels(setup, entropy)
+    }
+
+    /// Phase 1 of `create_impl` (15.17): validate the leaves, build the vdev
+    /// table (root → mirror/raidz → leaves), compute guid sums, open the
+    /// vdevs, open txg 1, build the uberblock, and run the duplicate-leg and
+    /// in-use checks. Returns the computed state for Phase 2.
+    ///
+    /// This function's frame is small: it has no `DslPool`, no `mos_config`,
+    /// no `config_packed`, no `label_leaves`, no `rollback` — those live in
+    /// Phase 2. The vdev table (`vdevs`/`devices`/`psizes`) and the
+    /// uberblock (`ub`) are heap-backed (the `Vec`/`Uberblock` values are
+    /// small: a pointer + length + capacity, and a fixed-size struct).
+    #[inline(never)]
+    fn create_setup(
+        name: &str,
+        leaves: Vec<(String, VdevKind, Arc<dyn BlockIo>, u64)>,
+        parity: u8,
+        time: &dyn TimeSource,
+        entropy: &Arc<dyn EntropySource>,
+    ) -> OxideResult<CreateSetup> {
         if name.is_empty() || leaves.is_empty() {
             return Err(Error::InvalidArgument);
         }
@@ -237,6 +274,50 @@ impl Spa {
             }
         }
 
+        // ── Phase 1 complete: return the computed state for Phase 2 ────
+        // (15.17 — the DSL + labels phase moved to `create_dsl_and_labels`,
+        // which has its own (smaller) stack frame. The `CreateSetup` struct
+        // carries the heap-backed state (the `Vec`s and `Arc`s are
+        // pointers, not the data — the data is already on the heap).)
+        let now = time.wallclock_ns() / NANOS_PER_SEC;
+        Ok(CreateSetup {
+            name: name.to_string(),
+            pool_guid,
+            vdevs,
+            devices,
+            psizes,
+            txg,
+            txg_number,
+            uberblock: ub,
+            now,
+        })
+    }
+
+    /// Phase 2 of `create_impl` (15.17): compute the data region, generate
+    /// the MOS config, call `DslPool::create_with_config` (the deep engine
+    /// path), assemble + sync the MOS root, write the per-leaf labels, and
+    /// construct the final `Spa`. This function's frame is smaller than the
+    /// old single `create_impl` because it does not carry Phase 1's locals
+    /// (the vdev table is *received* as a parameter, not built here, and the
+    /// `mos_config`/`config_packed`/`label_leaves`/`rollback` locals are
+    /// scoped to this function's body).
+    #[inline(never)]
+    fn create_dsl_and_labels(
+        setup: CreateSetup,
+        entropy: Arc<dyn EntropySource>,
+    ) -> OxideResult<Box<Spa>> {
+        let CreateSetup {
+            name,
+            pool_guid,
+            vdevs,
+            devices,
+            psizes,
+            txg,
+            txg_number,
+            uberblock: mut ub,
+            now,
+        } = setup;
+
         // ── The pool's data layers (C `spa_create` → `dsl_pool_create`) ─
         // The MOS (objset 1), the name map, and the root dataset are
         // written to the data region *before* the pool's identity is
@@ -297,7 +378,9 @@ impl Spa {
         let ms_count =
             (space_asize >> crate::vdev::metaslab_shift_for(space_asize)).max(1) as usize;
         let vdev_zaps = VdevZapLayout::for_vdevs(&vdevs, ms_count);
-        let now = time.wallclock_ns() / NANOS_PER_SEC;
+        // `now` is carried in `CreateSetup` (computed in Phase 1, so the
+        // history record and the `create` config use the same wall-clock
+        // seconds — C `gethrestime_sec()`).
         // The C-importable MOS object graph (K2a Step 2): the pool dir, the
         // special dirs ($MOS/$ORIGIN/$FREE), the root + $ORIGIN datasets, the
         // free bpobj, the D1/D2 objects, and the packed config nvlist — the full
@@ -314,7 +397,7 @@ impl Spa {
         // labels below and stays separate.
         let mos_config = vdev_mos_config_generate(
             &vdevs,
-            name,
+            &name,
             pool_guid,
             txg_number,
             POOL_STATE_ACTIVE,
@@ -333,9 +416,9 @@ impl Spa {
             .zip(psizes.iter())
             .filter_map(|(dev, psize)| dev.as_ref().map(|d| (Arc::clone(d), *psize)))
             .collect();
-        let mut rollback = CreateRollback::new(&label_leaves, name);
+        let mut rollback = CreateRollback::new(&label_leaves, &name);
         let mut dsl = DslPool::create_with_config(
-            name,
+            &name,
             &config_packed,
             space_asize,
             vdevs[0].ashift() as u64,
@@ -378,7 +461,7 @@ impl Spa {
         if let Some(ms_array) = ms_array {
             let updated_mos_config = vdev_mos_config_generate(
                 &vdevs,
-                name,
+                &name,
                 pool_guid,
                 txg_number,
                 POOL_STATE_ACTIVE,
@@ -430,7 +513,7 @@ impl Spa {
             if let Some(dev) = &devices[i] {
                 let config = vdev_config_generate(
                     &vdevs,
-                    name,
+                    &name,
                     pool_guid,
                     txg_number,
                     POOL_STATE_ACTIVE,
@@ -445,7 +528,7 @@ impl Spa {
             if let Some(dev) = &devices[i] {
                 let config = vdev_config_generate(
                     &vdevs,
-                    name,
+                    &name,
                     pool_guid,
                     txg_number,
                     POOL_STATE_ACTIVE,
@@ -466,7 +549,7 @@ impl Spa {
         // at create, the current table **is** the fan-out set.
         let fanout_legs: Vec<Arc<dyn BlockIo>> = devices.iter().flatten().cloned().collect();
 
-        Ok(Spa {
+        Ok(Box::new(Spa {
             name: name.to_string(),
             state: SpaState::Open,
             guid: pool_guid,
@@ -480,11 +563,30 @@ impl Spa {
             vdev_zaps,
             data_region_size,
             arc_target,
-            dsl,
+            dsl: Box::new(dsl),
             fanout_legs,
             scan: None,
-        })
+        }))
     }
+}
+
+/// Phase 1 state for `Spa::create_impl` (15.17): the computed vdev table,
+/// uberblock, txg, and wall-clock seconds. Carried between `create_setup`
+/// (Phase 1) and `create_dsl_and_labels` (Phase 2). All fields are heap-backed
+/// (the `Vec`s are pointers + the data on the heap; the `Arc`s are pointers;
+/// the `Uberblock` is a fixed-size struct), so the struct itself is small
+/// (a handful of pointers + a few `u64`s) and can be passed by value without
+/// blowing the kernel stack.
+struct CreateSetup {
+    name: String,
+    pool_guid: u64,
+    vdevs: Vec<Vdev>,
+    devices: Vec<Option<Arc<dyn BlockIo>>>,
+    psizes: Vec<u64>,
+    txg: Arc<Mutex<TxgManager>>,
+    txg_number: u64,
+    uberblock: Uberblock,
+    now: u64,
 }
 
 /// A non-zero 64-bit random draw (C `spa_generate_guid`: 8 random bytes,

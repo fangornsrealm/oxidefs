@@ -135,6 +135,7 @@ impl DslPool {
     /// - [`Error::InvalidArgument`] — a malformed pool name;
     /// - [`Error::NoSpaceLeft`] — the vdev is too small for the MOS;
     /// - the mapped ZIO error on a write failure.
+    #[inline(never)]
     pub fn create_with_config(
         name: &str,
         config: &[u8],
@@ -1247,6 +1248,7 @@ impl DslPool {
     ///
     /// - [`Error::NoSpaceLeft`] — the vdev is too small for the root;
     /// - the mapped ZIO error on a read / write failure.
+    #[inline(never)]
     pub fn assemble_mos_root(&mut self, txg: Txg) -> OxideResult<BlkPtr> {
         // Seed the dir used-space bonuses with the pool's allocated space
         // (C `dp_mos_used_delta`) **before** the records are packed — the

@@ -28,6 +28,7 @@
 //! backend and the C reference's `path` handling). `probe_pool` has no
 //! pool name, so its nvlist must carry an explicit `path`.
 
+use alloc::boxed::Box;
 use alloc::ffi::CString;
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -210,7 +211,7 @@ fn vdev_path(root: &str, name: Option<&str>, vdev_spec: &[u8]) -> OxideResult<St
 }
 
 impl PoolBackend for OxidefsKernelBackend {
-    fn create_pool(&self, name: &str, vdev_spec: &[u8]) -> OxideResult<Spa> {
+    fn create_pool(&self, name: &str, vdev_spec: &[u8]) -> OxideResult<Box<Spa>> {
         let path = vdev_path(&self.root, Some(name), vdev_spec)?;
         // Decode `size` allocation-free (via the BorrowedNvlist view) — the
         // box-panic fix (no owned Nvlist, no String per field). `get_u64` is
@@ -251,7 +252,7 @@ impl PoolBackend for OxidefsKernelBackend {
         )
     }
 
-    fn open_pool(&self, name: &str, vdev_spec: &[u8], force: bool) -> OxideResult<Spa> {
+    fn open_pool(&self, name: &str, vdev_spec: &[u8], force: bool) -> OxideResult<Box<Spa>> {
         let path = vdev_path(&self.root, Some(name), vdev_spec)?;
         // Decode `size` allocation-free (via the BorrowedNvlist view) — the
         // box-panic fix (no owned Nvlist, no String per field).

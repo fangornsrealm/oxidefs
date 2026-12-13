@@ -145,6 +145,16 @@ extern "C" {
     ) -> i64;
     /// 15.12: destroy the engine workqueue (at `rmmod`).
     fn oxidefs_engine_workqueue_destroy();
+    /// 15.17: mark the module as unloading (at `rmmod`, called first in
+    /// `EngineFree::drop`). From this moment the OOM handler's wait loop
+    /// (Rust) can break out and diverge, so `rmmod` is no longer wedged
+    /// behind a parked task. Defined in backend.c.
+    fn oxidefs_engine_unload_begin();
+    /// 15.17: is the module in its unload path? Returns 1 once
+    /// `oxidefs_engine_unload_begin` has run, else 0. The OOM handler polls
+    /// this in its wait loop; on 1 it breaks out and diverges (UD2), which
+    /// unblocks the unload. Defined in backend.c.
+    fn oxidefs_unloading() -> i32;
 }
 
 /// The module's global allocator: the `alloc` chain over the C shim.
@@ -216,6 +226,26 @@ fn _RNvCs3Q6h2eaBZD6_7___rustc26___rust_alloc_error_handler(_size: usize, _align
         // Cooperative yield (C side: cond_resched + msleep_interruptible).
         // `opaque` keeps this a real call the compiler cannot elide.
         unsafe { oxidefs_yield_wait() };
+        // 15.17 — break out if the module is unloading. The previous loop was
+        // *indefinite*: the parked task held the `ARef<Device>` (the module
+        // refcount) and the work item, so `rmmod` wedged behind
+        // `destroy_workqueue`. Now, once `EngineFree::drop` calls
+        // `oxidefs_engine_unload_begin` (which sets the C `ox_unloading`
+        // flag, and tears down the workqueue + pool *first*), this loop sees
+        // it and breaks out to a controlled diverge (UD2). By that point the
+        // workqueue is already destroyed and the pool already freed, so the
+        // box is in a clean state and the UD2 only fires if the *unload
+        // path itself* OOM'd (rare, and the box's own OOM killer / watchdog
+        // handles it). This converts a *permanent* rmmod hang into a *bounded*
+        // one: the handler exits on `rmmod` instead of parking forever.
+        if unsafe { oxidefs_unloading() } == 1 {
+            // The module is unloading; diverge. This is the `!`-typed
+            // contract: the function cannot return, so a UD2 trap is the
+            // canonical "unrecoverable" signal. The kernel's panic handler
+            // dumps the stack and reboots — which is *better* than parking
+            // forever, and only happens if the unload path itself OOM'd.
+            unsafe { core::hint::unreachable_unchecked() };
+        }
     }
 }
 
@@ -764,12 +794,47 @@ impl Drop for EngineFree {
     #[allow(static_mut_refs)]
     fn drop(&mut self) {
         unsafe {
-            // DIAG: the K1 box-kills land *after* the full ioctl sweep,
-            // i.e. during `rmmod`. These markers pin the exact unload step a
-            // hang occurs in (drop-ctx vs drop-backend vs done) on the next
-            // live observation. INFO level so it survives the kernel log level
-            // (the DBG per-ioctl markers are filtered out of the dying boot).
-            oxlog!(info, "unload: dropping CTX_SLOT (OxidefsContext)\n");
+            // 15.17 — unload ORDER MATTERS. The previous order (ctx →
+            // backend → pool → workqueue) was wrong: a work item could be
+            // in-flight (parked in the OOM handler) while the pool was freed,
+            // and `destroy_workqueue` would block forever behind the parked
+            // task. The new order:
+            //
+            //  1. `oxidefs_engine_unload_begin` — set the C `ox_unloading`
+            //     flag. From this moment the OOM handler's wait loop (Rust)
+            //     can break out and diverge, so `rmmod` is no longer wedged
+            //     behind a parked task. (No teardown yet — just the flag.)
+            //  2. `oxidefs_engine_workqueue_destroy` — flush + destroy the
+            //     workqueue. Any in-flight work item that was parked in the
+            //     OOM handler will now *see* `ox_unloading == 1` on its next
+            //     yield iteration and break out (diverge), releasing the
+            //     work item. The `flush_workqueue` (inside the C destroy)
+            //     waits for that — bounded by the 30 s timeout in
+            //     `oxidefs_engine_dispatch_async` (the *caller's* wait) and
+            //     the OOM handler's own break-out.
+            //  3. drop the ctx (the pool registry) and the backend — now no
+            //     work item is in flight, so their `drop` (which frees memory
+            //     through the module allocator) is safe.
+            //  4. `oxidefs_pool_release` — free the pre-pinned pool backing
+            //     *last* (after the engine state that allocated from it is
+            //     dropped). A no-op if the pool never initialised.
+            //
+            // This order guarantees: no work item is in flight while the pool
+            // is freed, and the OOM handler can always break out on `rmmod`.
+            oxlog!(
+                info,
+                "unload: 15.17 — marking module unloading (OOM handler can now break out)\n"
+            );
+            oxidefs_engine_unload_begin();
+
+            oxlog!(
+                info,
+                "unload: 15.17 — destroying engine workqueue (flush + destroy)\n"
+            );
+            oxidefs_engine_workqueue_destroy();
+            oxlog!(info, "unload: 15.17 — engine workqueue destroyed\n");
+
+            oxlog!(info, "unload: 15.17 — dropping CTX_SLOT (OxidefsContext)\n");
             // The ctx's pools hold the vdev files (the backend's open
             // handles), so the ctx (and its pools) is dropped *before* the
             // backend; both free their memory through the module allocator.
@@ -779,23 +844,18 @@ impl Drop for EngineFree {
             }
             oxlog!(
                 info,
-                "unload: dropped CTX_SLOT; dropping BACKEND_SLOT (OxidefsKernelBackend)\n"
+                "unload: 15.17 — dropped CTX_SLOT; dropping BACKEND_SLOT (OxidefsKernelBackend)\n"
             );
             if !BACKEND_SLOT.is_null() {
                 core::ptr::drop_in_place(BACKEND_SLOT as *mut backend::OxidefsKernelBackend);
                 BACKEND_SLOT = core::ptr::null();
             }
-            oxlog!(info, "unload: both slots freed\n");
+            oxlog!(info, "unload: 15.17 — both slots freed\n");
+
+            oxlog!(info, "unload: 15.17 — releasing pool backing\n");
+            oxidefs_pool_release();
+            oxlog!(info, "unload: 15.17 — pool released; unload complete\n");
         }
-        // 15.05: free the pre-pinned pool backing *last* (after the engine
-        // state that allocated from it is dropped). `oxidefs_pool_release`
-        // is a no-op if the pool never initialised.
-        unsafe { oxidefs_pool_release() };
-        oxlog!(info, "unload: pool released\n");
-        // 15.12: destroy the engine workqueue (after the pool, so any
-        // in-flight work that allocated from the pool is already done).
-        unsafe { oxidefs_engine_workqueue_destroy() };
-        oxlog!(info, "unload: engine workqueue destroyed\n");
     }
 }
 

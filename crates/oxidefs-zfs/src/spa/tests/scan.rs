@@ -118,7 +118,7 @@ pub(super) fn scrub_repairs_a_corrupted_dataset_block_and_is_clean_on_rescan() {
 
 /// A fresh 3-leg RAID-Z1 pool with concrete handles to every leg (the
 /// corruption / byte-exact verification surface).
-fn fresh_raidz() -> (Spa, Vec<Arc<MemDevice>>) {
+fn fresh_raidz() -> (Box<Spa>, Vec<Arc<MemDevice>>) {
     let legs: Vec<Arc<MemDevice>> = (0..3).map(|_| Arc::new(MemDevice::new(PSIZE))).collect();
     let leaves = legs
         .iter()

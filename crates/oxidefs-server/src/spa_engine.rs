@@ -327,8 +327,9 @@ pub struct SpaPool {
     pub name: String,
     /// The leaf device paths backing this pool.
     pub leaves: Vec<String>,
-    /// The SPA layer (vdev table, labels, data layers).
-    pub spa: Spa,
+    /// The SPA layer (vdev table, labels, data layers). Heap-boxed to
+    /// match the kernel module's stack-budget rule (2026-12-13).
+    pub spa: Box<Spa>,
     /// The pool's `altroot` (C `zpool create -R`; registry-stored, see
     /// [`SpaPoolEntry::altroot`]).
     pub altroot: Option<String>,
