@@ -281,27 +281,30 @@ DEFINE_PER_CPU(int, ox_alloc_depth);
  * fault — so the asymmetry is in the safe direction. */
 static bool ox_alloc_forbidden_context(void)
 {
-	/* Primary signal: a non-sleepable context — a spinlock held, a
-	 * hard/soft interrupt, or the **page-fault handler**. `in_atomic()`
-	 * (= `preempt_count() != 0`) is the reliable detector: it is non-zero
-	 * in *any* of those contexts, including the PREEMPT(volatile)
-	 * page-fault fast path, where `irqs_disabled()` is FALSE (the 15:26
-	 * crash: a `kernel_write` in `Spa::create`'s vdev I/O demand-faulted
-	 * the page cache — `do_anonymous_page` — and the fault handler's own
-	 * page/memcg allocation re-entered `oxidefs_kmalloc`; `irqs_disabled()`
-	 * was false there, so the old guard let it through → double fault).
-	 * A sleepable `kvmalloc`/`GFP_KERNEL` allocation in any of these
-	 * contexts is illegal (it schedules / faults while a fault is in
-	 * progress), so refuse. */
-	if (in_atomic())
+	/* PRIMARY (15.11) — the *nesting* signal: we are already inside a
+	 * guarded allocation on this CPU. `ox_alloc_depth` is bumped the moment
+	 * we enter `oxidefs_kmalloc` in a *permitted* context and is never
+	 * released until the alloc returns, so ANY nested re-entry — including
+	 * the `count_memcg_events` charge that runs *inside* the demand fault
+	 * our own `get_user_pages` triggered (the 13:25 / 05:26 / 05:30 / 06:49
+	 * double faults) — sees depth > 0 here and is refused. This does NOT
+	 * depend on `in_atomic()`, which the kernel itself marks "Do not use in
+	 * driver code" (preempt.h) and which does *not* report true in this
+	 * memcg-charge path on a PREEMPT kernel — the 15.06 guard keyed on
+	 * `in_atomic()` and let the re-entry through, which is why the box died.
+	 * Depth-first is the reliable detector: it catches the re-entry
+	 * regardless of what the context flags happen to say. */
+	if (this_cpu_read(ox_alloc_depth) != 0)
 		return true;
-	/* Belt-and-suspenders: the legacy signal (true in hard/soft interrupt,
-	 * spinlock-held; kept because it is cheap and a superset check). */
+	/* SECONDARY — hard/soft interrupt (a re-entrant alloc there would run in
+	 * interrupt context; refuse). Cheap and a superset check. */
 	if (irqs_disabled())
 		return true;
-	/* Secondary signal: we are already inside a guarded allocation on
-	 * this CPU (a nested call). */
-	if (this_cpu_read(ox_alloc_depth) != 0)
+	/* TERTIARY — the legacy `in_atomic()` signal (a spinlock held). Kept as
+	 * belt-and-suspenders, but it is NOT the primary detector anymore: it is
+	 * unreliable in the memcg-charge re-entry path (see the PRIMARY note),
+	 * so we no longer depend on it. */
+	if (in_atomic())
 		return true;
 	return false;
 }
@@ -1029,10 +1032,11 @@ void *oxidefs_kmalloc(size_t size, size_t align)
 	}
 
 	/* Fallback (case c: pool not ready at insmod): the guard-protected
-	 * `kvmalloc` path (15.04). This is the only path that can still return
-	 * NULL (the pool init failed AND the kvmalloc failed) — but that is a
-	 * *load-time* failure, not a hot-path one, and the module's init reports
-	 * it cleanly (insmod fails), so the box is not left with a wedged module. */
+	 * `kvmalloc` path (15.04). 15.11 — NEVER NULL on this path either: if
+	 * the `kvmalloc` fails (or we are in a context where it would fault),
+	 * serve from the never-NULL overflow reserve instead of handing a NULL
+	 * to a deref (the double-fault class). The reserve is disjoint from the
+	 * pool and is always resident (touched at insmod), so this is safe. */
 	{
 		unsigned int gfp = irqs_disabled() ? GFP_ATOMIC : GFP_KERNEL;
 
@@ -1041,7 +1045,8 @@ void *oxidefs_kmalloc(size_t size, size_t align)
 	if (!raw) {
 		ox_alloc_guard_release();
 		ox_pool.refused_exhausted++;
-		return NULL;	/* load-time OOM: insmod will report it; not a hot path */
+		/* 15.11: never NULL — serve a valid block from the reserve. */
+		return ox_reserve_pop(size);
 	}
 
 	a = (unsigned long)raw;
