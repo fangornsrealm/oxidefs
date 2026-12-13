@@ -16,6 +16,7 @@ mod export;
 mod import;
 mod live_export;
 mod scan;
+mod stack_budget;
 mod sync;
 mod vdev;
 mod wedge_probe;
