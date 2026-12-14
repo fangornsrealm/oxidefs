@@ -76,6 +76,7 @@ extern crate alloc;
 pub mod backend;
 pub mod blockio;
 pub mod cdev;
+pub mod deep;
 pub mod errno;
 pub mod fdio;
 pub mod features;

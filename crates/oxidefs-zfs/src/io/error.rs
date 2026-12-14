@@ -133,6 +133,56 @@ impl ZioError {
         }
     }
 
+    /// The 15.18 **deep-dispatch code**: a lossless `u8` discriminant the
+    /// trampoline returns across the C boundary (in place of the lossy
+    /// `to_errno` round-trip, which collapses distinct classes — e.g. `Io` and
+    /// `BadChecksum` both map to `EIO` and the caller could not tell them
+    /// apart on the way back). The encoding is the variant order in this enum
+    /// (0 = `Ok` … 10 = `Stale`), and [`Self::from_deep_code`] inverts it.
+    ///
+    /// Unknown codes (a version skew) decode to [`ZioError::Io`] — the
+    /// severity-tier floor, so the caller still sees a failure, not a spurious
+    /// success.
+    #[must_use]
+    pub const fn deep_code(self) -> i32 {
+        match self {
+            ZioError::Ok => 0,
+            ZioError::BadChecksum => 1,
+            ZioError::Redacted => 2,
+            ZioError::Io => 3,
+            ZioError::Again => 4,
+            ZioError::Intr => 5,
+            ZioError::NoMem => 6,
+            ZioError::Faulted => 7,
+            ZioError::NoXio => 8,
+            ZioError::NameTooLong => 9,
+            ZioError::NoDev => 10,
+            ZioError::Stale => 11,
+        }
+    }
+
+    /// Invert [`Self::deep_code`] (see that method). A negative or out-of-range
+    /// value (a dispatch failure — the C shim returns `-errno` on a wedge /
+    /// OOM / timeout) decodes to [`ZioError::Io`].
+    #[must_use]
+    pub const fn from_deep_code(code: i32) -> Self {
+        match code {
+            0 => ZioError::Ok,
+            1 => ZioError::BadChecksum,
+            2 => ZioError::Redacted,
+            3 => ZioError::Io,
+            4 => ZioError::Again,
+            5 => ZioError::Intr,
+            6 => ZioError::NoMem,
+            7 => ZioError::Faulted,
+            8 => ZioError::NoXio,
+            9 => ZioError::NameTooLong,
+            10 => ZioError::NoDev,
+            11 => ZioError::Stale,
+            _ => ZioError::Io,
+        }
+    }
+
     /// The OpenZFS name for this error class (its `errno` symbol).
     #[must_use]
     pub const fn name(self) -> &'static str {

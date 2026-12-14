@@ -627,6 +627,25 @@ impl DslPool {
     /// The first task's check / sync error.
     #[inline(never)]
     pub fn sync(&mut self, txg: Txg) -> OxideResult<()> {
+        self.sync_inner(txg)
+    }
+
+    /// The txg-sync dispatch body (the C `dsl_pool_sync` → `dsl_pool_sync_done`
+    /// work the kernel build runs on the second engine kworker — see the
+    /// contract on [`Self::sync`]).
+    ///
+    /// `// NO LOCK ACQUISITION (15.18-R4)` — this body works on `&mut self`
+    /// only and must **never** re-acquire a lock the *blocked* caller holds
+    /// (the pool `Mutex`, the `Spa` lock, or the pool-registry the caller's
+    /// lock protects). `DslPool` is not `Send` (its `sync_jobs`/`early_jobs`
+    /// closures are not), so this body cannot be boxed onto a *further*
+    /// kworker — it runs on the dispatcher kworker that owns the outer
+    /// create/open/sync seam — and the caller is blocked in
+    /// `wait_for_completion` for the whole dispatch, so any re-acquisition of
+    /// one of those locks by the worker would wedge it forever. A grep test
+    /// (`dsl::pool::tests::r4_no_lock_acquisition`, 15.18-R4) enforces this.
+    #[inline(never)]
+    fn sync_inner(&mut self, txg: Txg) -> OxideResult<()> {
         for job in core::mem::take(&mut self.early_jobs) {
             let check = job.check;
             let sync = job.sync;

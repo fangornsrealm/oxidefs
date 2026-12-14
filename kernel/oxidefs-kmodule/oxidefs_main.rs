@@ -145,6 +145,14 @@ extern "C" {
     ) -> i64;
     /// 15.12: destroy the engine workqueue (at `rmmod`).
     fn oxidefs_engine_workqueue_destroy();
+    /// 15.18: destroy the **second** (deep) engine workqueue (at `rmmod`).
+    /// Flushes + destroys `ox_engine_deep_wq` so no in-flight deep-work
+    /// trampoline (the `DslPool::sync` / `open_impl` / `Zio::execute` leaf
+    /// dispatch) is still running on the deep kworker before the ctx /
+    /// backend (which hold the pools and devices) are freed. Must run
+    /// *before* the ctx / backend drop (see `EngineFree::drop`). Defined
+    /// in backend.c (the C `oxidefs_deep_workqueue_destroy`).
+    fn oxidefs_deep_workqueue_destroy();
     /// 15.17: mark the module as unloading (at `rmmod`, called first in
     /// `EngineFree::drop`). From this moment the OOM handler's wait loop
     /// (Rust) can break out and diverge, so `rmmod` is no longer wedged
@@ -812,10 +820,19 @@ impl Drop for EngineFree {
             //     waits for that — bounded by the 30 s timeout in
             //     `oxidefs_engine_dispatch_async` (the *caller's* wait) and
             //     the OOM handler's own break-out.
-            //  3. drop the ctx (the pool registry) and the backend — now no
-            //     work item is in flight, so their `drop` (which frees memory
-            //     through the module allocator) is safe.
-            //  4. `oxidefs_pool_release` — free the pre-pinned pool backing
+            //  3. 15.18: `oxidefs_deep_workqueue_destroy` — flush + destroy
+            //     the **second** (deep) workqueue. The deep kworker may still
+            //     be running a trampoline (the `DslPool::sync` / `open_impl`
+            //     / `Zio::execute` leaf dispatch) that touches the pool /
+            //     devices, so this must complete before the ctx / backend
+            //     (which hold them) are dropped. (The deep workqueue is a
+            //     *separate* workqueue from the engine's, so step 2 above
+            //     does not flush it.)
+            //  4. drop the ctx (the pool registry) and the backend — now no
+            //     work item is in flight (on either workqueue), so their
+            //     `drop` (which frees memory through the module allocator)
+            //     is safe.
+            //  5. `oxidefs_pool_release` — free the pre-pinned pool backing
             //     *last* (after the engine state that allocated from it is
             //     dropped). A no-op if the pool never initialised.
             //
@@ -833,6 +850,16 @@ impl Drop for EngineFree {
             );
             oxidefs_engine_workqueue_destroy();
             oxlog!(info, "unload: 15.17 — engine workqueue destroyed\n");
+
+            // 15.18: destroy the second (deep) workqueue, *before* the ctx /
+            // backend are dropped (an in-flight deep trampoline may still be
+            // touching the pool / devices). See the order note above (step 3).
+            oxlog!(
+                info,
+                "unload: 15.18 — destroying deep engine workqueue (flush + destroy)\n"
+            );
+            oxidefs_deep_workqueue_destroy();
+            oxlog!(info, "unload: 15.18 — deep engine workqueue destroyed\n");
 
             oxlog!(info, "unload: 15.17 — dropping CTX_SLOT (OxidefsContext)\n");
             // The ctx's pools hold the vdev files (the backend's open

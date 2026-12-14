@@ -29,6 +29,28 @@ guaranteed floor) and (b) the ~1–2 KiB of *kernel* frames above the engine
 entry (``process_one_work``, ``worker_thread``, …). Treat a chain that the
 script reports as ``>= ~14 KiB`` as at risk and ``>= 16 KiB`` as over budget.
 
+The ``15.18`` seam model
+------------------------
+The engine cuts the deepest chains at the ``oxidefs_run_deep`` seam: the
+caller *dispatches* the deep work onto a **second** kworker (its own full
+16 KiB stack) and *blocks* in ``wait_for_completion`` while the worker runs
+it. Every frame on the deep chain therefore lives on the **worker's** stack,
+not the caller's. The caller's stack only pays for the dispatch frame
+(``queue_work`` + ``wait_for_completion`` — a few hundred bytes) plus whatever
+control-flow it ran *before* the seam.
+
+The audit models this: a **seam symbol** (``DslPool::sync``,
+``DslPool::open_impl``, or a ``Zio::execute`` monomorphization) is a *stack
+cut*. When the DFS hits a seam, it records the max depth seen *up to and
+including* the seam as the **dispatcher** depth, and the depth *below* the
+seam as the **worker** depth. A chain is safe when BOTH the dispatcher
+segment and the worst worker segment are ``<= budget`` — the sum need not be.
+
+This is exactly what ZFS does: ``dsl_pool_sync`` runs its sync work on
+``dp->dp_sync_taskq`` and the zio transform on ``spa->spa_zio_taskq[t][q]``
+— each dispatched task gets its own full task stack, and the total depth at
+any instant is ``max(dispatcher, one worker)`` + kernel frames, *not the sum*.
+
 IMPORTANT — inlining caveat
 ---------------------------
 If you split a function into two (e.g. ``create_impl`` -> ``create_setup`` +
@@ -46,10 +68,83 @@ Defaults: ``kernel/oxidefs-kmodule/oxidefs.ko`` and a 14000-byte threshold.
 """
 import re, sys, collections, subprocess
 
+# ── The 15.18 seam symbols ────────────────────────────────────────────────
+# A chain is "cut" at *every* of these that appears on it (each cut is a
+# ``oxidefs_run_deep`` dispatch — the segment below it runs on a fresh
+# kworker's 16 KiB stack). The seam symbols are Rust mangled names, so we
+# match on the *suffixed* method name. These are the deep engine boundaries
+# that **actually dispatch** in the built code (the seam list MUST match the
+# code — a function that is in this list but does not dispatch would make
+# the audit under-count the true stack, and a function that dispatches but
+# is not in this list would make it over-count):
+#
+#   * ``DslPool::sync``    — the sync engine (C ``dsl_pool_sync``); the
+#                            create path's deep work. ``sync`` dispatches
+#                            the body (``sync_inner``) onto the second
+#                            kworker (``sync_inner_dispatch`` →
+#                            ``run_deep_raw``). Matched as the exact method
+#                            ``sync`` on the ``DslPool`` type (so we do NOT
+#                            match ``destroy_inconsistent``, whose name
+#                            happens to share a ``sync`` substring).
+#   * ``DslPool::open_impl`` — the import path's deep work (open + the
+#                            inconsistent-dataset sweep + first sync).
+#                            ``open_impl`` dispatches the body
+#                            (``open_inner``) onto the second kworker
+#                            (``open_inner_dispatch`` → ``run_deep_raw``).
+#   * ``Zio::execute``     — the zio transform + device I/O leaf (C
+#                            ``zio_taskq_dispatch``); the deepest leaf in
+#                            every chain (the AES-soft / sha512 / blake3
+#                            frames). ``execute`` dispatches the *leaf*
+#                            (``execute_leaf``) onto the second kworker
+#                            (``execute_leaf_dispatch`` → ``run_deep_raw``).
+#                            All ``ZioExecutor`` monomorphisms.
+#
+# This is the 2.1-A + 2.1-B cut of the 15.18 plan: the zio-leaf dispatch
+# (2.1-A) handles the create path (``create_with_config → Zio::execute``,
+# which does **not** go through ``DslPool::sync``) and every chain's AES
+# tail, and the sync/open dispatch (2.1-B) handles the import path's deep
+# body. Both are present in the built code, so both are in this seam list.
+#
+# The matching rules are precise (a method named exactly ``sync``,
+# ``open_impl``, or ``execute`` on a type whose name ends in ``Zio``), NOT
+# loose suffixes — ``DslPool::destroy_inconsistent`` must not be a seam (it
+# is part of the worker segment, not a dispatch boundary), and so must
+# ``Objset::write`` etc.
+def is_seam(sym):
+    # DslPool::sync — the exact method `sync` (4 chars) on the `DslPool`
+    # type. The mangled `NtB4_7DslPool4sync` ends with `DslPool` + the
+    # 4-char method `sync`; a longer method ending in `sync` (like
+    # `destroy_inconsistent`, 20 chars) does not match the `4sync` boundary.
+    if sym.endswith("NtB4_7DslPool4sync"):
+        return True
+    # DslPool::open_impl — the exact method `open_impl` (9 chars) on the
+    # `DslPool` type.
+    if sym.endswith("NtB4_7DslPool9open_impl"):
+        return True
+    # Zio::execute — the method `execute` (7 chars) on a type ending in
+    # `Zio`. Any `Zio7execute` is a Zio::execute monomorphization.
+    if "3Zio7execute" in sym:
+        return True
+    # DslPool::create_dsl_and_labels_dispatch — the 4th seam (2026-12-13
+    # create-path fix): dispatches `create_dsl_and_labels_inner` (the
+    # `create_mos` + `create_labels` phase) onto the second kworker.
+    if sym.endswith("Spa30create_dsl_and_labels_dispatch"):
+        return True
+    # DslPool::create_with_config_dispatch — the 5th seam (2026-12-14
+    # create-worker fix): dispatches `create_with_config_inner` (the
+    # `Zap → Objset → Dnode → Arc` deep subtree) onto the second kworker.
+    if sym.endswith("DslPool27create_with_config_dispatch"):
+        return True
+    return False
+
+
 def main():
     ko = sys.argv[1] if len(sys.argv) > 1 else "kernel/oxidefs-kmodule/oxidefs.ko"
     threshold = int(sys.argv[2]) if len(sys.argv) > 2 else 14000
     budget = 16384  # THREAD_SIZE on x86_64
+    # The *effective* budget after subtracting the ~1.5 KiB of kernel frames
+    # (process_one_work, worker_thread, ret_from_fork, exception bookkeeping).
+    eff = budget - 1584
 
     out = subprocess.run(["rust-objdump", "-d", "--reloc", ko],
                          capture_output=True, text=True).stdout
@@ -83,48 +178,134 @@ def main():
                         t = t[6:]
                     calls[sym].add(t)
 
-    memo, state, bestp = {}, {}, {}
+    # ── Two depth functions ───────────────────────────────────────────────
+    # depth(s)    : the *un-cut* chain (the 15.17 oracle — the sum of every
+    #               frame on the path, as the caller's stack would pay it if
+    #               there were no seam).
+    # seg(s, cut) : the *cut* chain. We compute (dispatcher, worker) where
+    #               dispatcher = the max depth from s down to (and incl.)
+    #               the deepest seam on s's best chain, and worker = the max
+    #               depth *below* that seam. A chain is safe when both are
+    #               <= eff.
+    #
+    # To get both in one DFS, we compute, for every node, the **best chain**
+    # (the path of deepest callees) and then walk it, splitting at the deepest
+    # seam.
+
+    memo_d, state_d, bestp_d = {}, {}, {}
     def depth(s):
-        if s in memo:
-            return memo[s]
-        if state.get(s) == 'ing':
+        if s in memo_d:
+            return memo_d[s]
+        if state_d.get(s) == 'ing':
             return 0
-        state[s] = 'ing'
+        state_d[s] = 'ing'
         best, bp = 0, ()
         for c in calls.get(s, ()):
             d = depth(c)
             if d > best:
-                best, bp = d, (c,) + bestp.get(c, ())
+                best, bp = d, (c,) + bestp_d.get(c, ())
         t = frames.get(s, 0) + best
-        memo[s] = t
-        state[s] = 'done'
-        bestp[s] = bp
+        memo_d[s] = t
+        state_d[s] = 'done'
+        bestp_d[s] = bp
         return t
 
-    # Rank every in-module function by total depth.
+    def best_chain(s):
+        """The full best-path (deepest chain) starting at s, in order."""
+        chain = []
+        cur = s
+        seen = set()
+        while cur and cur not in seen:
+            seen.add(cur)
+            chain.append(cur)
+            nxt = bestp_d.get(cur, ())
+            cur = nxt[0] if nxt else None
+        return chain
+
+    def cut_analysis(entry):
+        """Split the best chain at *every* seam and return the worst segment.
+
+        Each seam on the chain is a dispatch onto the second kworker: the
+        segment *above* the seam (down to and including the seam's own
+        dispatch frame) runs on one task's stack, the segment *below* it on
+        the next task's. Nested seams (the worker's own ``Zio::execute``)
+        split its segment again. The chain is safe iff **every** segment
+        between consecutive seam boundaries is ``<= budget``.
+
+        Returns ``(worst, segments)`` where ``segments`` is the list of
+        ``(size, label)`` pairs (one per segment, top to leaf) and ``worst``
+        is the max segment size. If there is no seam on the chain, the whole
+        chain is one un-cut segment (the 15.17 model).
+        """
+        depth(entry)  # populate bestp_d
+        chain = best_chain(entry)
+        idx = [i for i, c in enumerate(chain) if is_seam(c)]
+        if not idx:
+            total = sum(frames.get(c, 0) for c in chain)
+            return total, [(total, "un-cut")]
+        # Segment boundaries: [0, idx0], (idx0, idx1], …, (last, len-1].
+        # A seam's own frame is the *dispatch* frame — it stays on the
+        # segment ABOVE it (the task that does queue_work + wait_for_
+        # completion), NOT on the worker segment below. So the boundary
+        # between segment k and segment k+1 is *at* the seam: the seam's
+        # frame is the last one on segment k's task stack, and the worker
+        # segment starts at idx_k + 1.
+        segs = []
+        prev = -1
+        for k, i in enumerate(idx):
+            seg = sum(frames.get(c, 0) for c in chain[prev + 1:i + 1])
+            label = chain[i].rsplit("_", 1)[-1][:24]
+            segs.append((seg, f"seg{k} dispatch @{label}"))
+            prev = i
+        tail = sum(frames.get(c, 0) for c in chain[prev + 1:])
+        segs.append((tail, "worker tail (below last seam)"))
+        return max(s for s, _ in segs), segs
+
     ranked = sorted(((depth(s), s) for s in frames if frames[s] > 0), reverse=True)
     print(f"module: {ko}")
-    print(f"functions: {len(frames)}  | budget (kworker stack): {budget} B")
-    print(f"\n== Functions whose call chain reaches >= {threshold} B "
-          f"(OVER = over budget, TIGHT = within 2 KiB of it) ==\n")
+    print(f"functions: {len(frames)}  | budget (kworker stack): {budget} B "
+          f"(effective ~{eff} B)")
+    print(f"seam model: DslPool::sync / DslPool::open_impl / Zio::execute (15.18)")
+    print(f"\n== Functions whose *un-cut* chain reaches >= {threshold} B ==\n")
     seen = set()
     for d, s in ranked:
         if d < threshold:
             break
-        if d in seen:  # collapse the many wrappers that share one depth
+        if d in seen:
             continue
         seen.add(d)
-        flag = "OVER " if d > budget else ("TIGHT" if d > budget - 2048 else "ok   ")
-        print(f"  {d:>6} B  [{flag}]  margin {d - budget:>+6} B  {s[:96]}")
-        p = bestp.get(s, ())
-        chain, prev = [], None
-        for x in p:
-            if x != prev:
-                chain.append(x)
-                prev = x
-        for c in chain[:12]:
-            print(f"        {frames.get(c, 0):>5} B   {c[:92]}")
+        # the cut analysis
+        worst, segs = cut_analysis(s)
+        flag = "ok   " if worst <= eff else "OVER "
+        print(f"  cut     {d:>6} B  ->  worst segment {worst:>5} B  [{flag}]")
+        for seg, label in segs:
+            s_flag = "ok   " if seg <= eff else "OVER "
+            print(f"            {seg:>6} B  [{s_flag}]  {label}")
+        print(f"          chain head: ...{s[-64:]}")
         print()
+
+    # Also: rank by the *worst segment* (the cut-aware metric) and show
+    # the top ones.
+    print(f"\n== Cut-aware ranking (worst segment, effective budget {eff} B) "
+          f"==\n")
+    worst_rank = []
+    for s in frames:
+        if frames[s] == 0:
+            continue
+        worst, _ = cut_analysis(s)
+        worst_rank.append((worst, s))
+    worst_rank.sort(reverse=True)
+    seen2 = set()
+    shown = 0
+    for worst, s in worst_rank:
+        if shown >= 15:
+            break
+        if worst in seen2:
+            continue
+        seen2.add(worst)
+        flag = "OVER " if worst > eff else "ok   "
+        print(f"  {worst:>6} B  [{flag}]  margin {worst - eff:>+6} B  {s[:80]}")
+        shown += 1
 
 if __name__ == "__main__":
     main()

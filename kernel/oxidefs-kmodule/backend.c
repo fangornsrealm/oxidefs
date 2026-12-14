@@ -529,9 +529,23 @@ static int ox_heartbeat_fn(void *arg)
 		/* One tick per second (HZ = jiffies per second). The
 		 * `schedule_timeout_interruptible` makes this a real sleeping
 		 * task (process context), so it is visible in `ps` and does
-		 * not hold any lock. */
-		if (schedule_timeout_interruptible(HZ) == 0)
-			break;		/* a signal (kthread_stop) arrived */
+		 * not hold any lock.
+		 *
+		 * 15.18 LIVE FIX (the rmmod UAF): the previous version broke
+		 * on `schedule_timeout_interruptible(HZ) == 0` with the comment
+		 * "a signal (kthread_stop) arrived" — that is INVERTED. `schedule
+		 * _timeout_interruptible` returns 0 on a *normal* timeout (slept
+		 * the full second) and a *negative* value on a real signal. So the
+		 * old code broke on the first normal tick, the kthread exited and
+		 * was freed, while `ox_heart.task` still pointed at it. At `rmmod`,
+		 * `ox_heartbeat_stop` → `kthread_stop(<dangling>)` →
+		 * `refcount: addition on 0; use-after-free` → NULL deref (the
+		 * 2026-12-13 rmmod crash). Termination is now driven solely by
+		 * `kthread_should_stop()` at the loop head: `kthread_stop` sets
+		 * the exit flag + `wake_up_process`es the task, so this tick
+		 * returns early and the loop exits. (Canonical kthread idiom —
+		 * see `kthread.h`.) */
+		schedule_timeout_interruptible(HZ);
 		ox_heart.beat++;
 		/* Every 30 s: a rate-limited status line (process context,
 		 * printk legal). This is the "alive" signal — if the box is
@@ -1770,6 +1784,53 @@ struct ox_engine_work {
 
 static struct workqueue_struct *ox_engine_wq;	/* the dedicated workqueue */
 
+/* ─────────────────────────────────────────────────────────────────────
+ * 15.18 — the deep engine workqueue (the second kworker).
+ *
+ * The `oxidefs_run_deep` seam dispatches the deep engine work (the
+ * `Zio::execute` transform + I/O leaf, the `DslPool::sync` body) onto this
+ * *second* workqueue kworker, which has its own full `THREAD_SIZE` (16 KiB)
+ * stack. The caller (the first kworker, running the control-flow chain)
+ * blocks in `wait_for_completion` while the worker runs the deep work on its
+ * own stack. The total depth at any instant is therefore
+ * `max(dispatcher, one worker)` + kernel frames — **not the sum** of every
+ * frame on the create/import/open chain (exactly what ZFS does with
+ * `dp->dp_sync_taskq` + `spa->spa_zio_taskq[t][q]`).
+ *
+ * `max_active=4` (not 1, like `ox_engine_wq`): a deep worker can itself
+ * dispatch a nested zio leaf onto this same wq (2.1-A: the sync worker's
+ * `Zio::execute` goes through the same seam), so the wq needs headroom
+ * against a same-wq head-of-line stall (R1). Two *distinct* wqs
+ * (`ox_engine_wq` for the dispatcher, `ox_engine_deep_wq` for the worker)
+ * guarantee the dispatcher never queues onto the wq whose worker it is.
+ * ───────────────────────────────────────────────────────────────────── */
+static struct workqueue_struct *ox_engine_deep_wq;	/* the deep workqueue (15.18) */
+
+/* The deep work function-pointer type (R6: only a raw fn pointer + an
+ * opaque heap-resident arg cross the C boundary — no Rust closure). The
+ * `fn` is a named Rust trampoline (e.g. `zio_deep_fn`, `sync_deep_fn`,
+ * `open_deep_fn`) that reconstructs its types from `arg` (a `Box<DeepArgs>`
+ * / `usize` array the caller allocated) and runs the work. Returns a `long`
+ * (isize on x86-64) — the trampoline's exact type: the zio trampoline
+ * returns the `ZioError` deep code, the sync trampoline the errno, the open
+ * trampoline a heap-result pointer (Ok = a `*mut DslPool`, Err = a
+ * `*mut Error` tagged with bit 0). `long` (8 bytes on x86-64) carries all
+ * of these. */
+typedef long (*oxidefs_deep_fn)(void *arg);
+
+struct ox_deep_work {
+	struct work_struct work;	/* the work-item (must be first) */
+	oxidefs_deep_fn fn;		/* the Rust deep-work trampoline */
+	void *arg;			/* the `Box<DeepArgs>` pointer (opaque to C) */
+	long result;		/* the result (written by the worker) */
+	struct completion done;	/* the completion (wait for the work to finish) */
+};
+
+/* Forward declaration: the deep work-item handler (defined after the
+ * diagnostic helpers `ox_kworker_rsp` / `ox_task_stack_top` /
+ * `ox_check_sentinel` below, which it uses). */
+static void ox_deep_work_fn(struct work_struct *work);
+
 /* ── Diagnostic instrumentation (15.13) ───────────────────────────── */
 
 /* Read the current RSP (stack pointer). On x86_64, RSP is in %rsp. */
@@ -1794,6 +1855,150 @@ static inline int ox_check_sentinel(u8 *sentinel, size_t len)
 			return -1;
 	}
 	return 0;
+}
+
+/* The deep work-item handler (15.18): runs on the *second* kworker (a
+ * fresh task stack). Calls the Rust trampoline and completes.
+ *
+ * R4 — NO LOCK ACQUISITION: the deep worker must never try to acquire any
+ * lock the (blocked) caller holds (the pool `Mutex`, the per-pool guard).
+ * The trampoline's body is the current `DslPool::sync` body / `Zio::execute`
+ * body, which work on `&mut self` without re-locking. The sentinel + RSP
+ * diagnostics below prove this at run time (the worker's stack delta is the
+ * deep-work depth, and it must stay < `THREAD_SIZE`). */
+static void ox_deep_work_fn(struct work_struct *work)
+{
+	struct ox_deep_work *dw = container_of(work, struct ox_deep_work, work);
+
+	/* ── Diagnostic: capture RSP at entry (the deep kworker's stack) ── */
+	unsigned long rsp_entry = ox_kworker_rsp();
+	unsigned long stack_top = ox_task_stack_top();
+	unsigned long delta_entry = rsp_entry - stack_top;
+
+	/* ── Diagnostic: sentinel (64 bytes of 0xA5) ── */
+	u8 sentinel[64];
+	memset(sentinel, 0xA5, sizeof(sentinel));
+
+	/* R5 — fault-context guard: the deep worker is a fresh task, so
+	 * `current` differs from the caller's. We assert the worker is not in
+	 * an interrupt/fault context (a re-entrant `oxidefs_kmalloc` in a fault
+	 * context is the 15.05 double-fault class — a box-killer). In practice
+	 * the deep worker runs in process context (a workqueue worker), so this
+	 * is always false; the assertion documents the invariant. */
+	WARN_ON(in_interrupt());
+
+	pr_info("oxidefs: DIAG deep-kworker entry: rsp=0x%lx top=0x%lx delta=%lu (%lu/%lu KiB used)\n",
+		rsp_entry, stack_top, delta_entry, delta_entry / 1024, THREAD_SIZE / 1024);
+
+	/* Call the Rust deep-work trampoline (the deep engine path). */
+	dw->result = dw->fn(dw->arg);
+
+	/* ── Diagnostic: capture RSP at exit ── */
+	unsigned long rsp_exit = ox_kworker_rsp();
+	unsigned long delta_exit = rsp_exit - stack_top;
+
+	/* ── Diagnostic: check sentinel ── */
+	int sentinel_rc = ox_check_sentinel(sentinel, sizeof(sentinel));
+
+	pr_info("oxidefs: DIAG deep-kworker exit: rsp=0x%lx delta=%lu (%lu/%lu KiB used) result=%d sentinel=%s\n",
+		rsp_exit, delta_exit, delta_exit / 1024, THREAD_SIZE / 1024,
+		dw->result, sentinel_rc == 0 ? "INTACT" : "CORRUPTED");
+
+	if (sentinel_rc != 0) {
+		pr_err("oxidefs: FATAL: deep-kworker sentinel corrupted — stack overflow detected\n");
+	}
+
+	complete(&dw->done);
+}
+
+/**
+ * oxidefs_run_deep - run deep engine work on the second kworker (15.18).
+ * @fn: the Rust deep-work trampoline (a named fn, no captures — R6).
+ * @arg: the heap-resident context the trampoline reconstructs its
+ *       `Arc<Zio>` / `&mut DslPool` from (a `Box<DeepArgs>`).
+ *
+ * Schedules the trampoline on the deep workqueue and waits for it to
+ * complete (bounded, 300 s — R8: a genuinely slow sync of a large pool can
+ * exceed 30 s; the timeout is an OOM/wedge *detector*, not an SLA). On
+ * timeout the work item is *leaked* (not freed — the kworker is still
+ * executing it and will reference `arg` + `done` when it unwinds; freeing
+ * would be a UAF), the caller gets `-EIO`, and the box survives (R3).
+ *
+ * Returns the trampoline's `long` (isize) result (0 = success, positive =
+ * errno / deep code, or a heap-result pointer for the open trampoline), or
+ * a negative `-errno` on a dispatch failure (`-ENOMEM`, `-EIO`).
+ */
+long oxidefs_run_deep(oxidefs_deep_fn fn, void *arg)
+{
+	struct ox_deep_work *dw;
+	long ret;
+
+	dw = kmalloc(sizeof(*dw), GFP_KERNEL);
+	if (!dw)
+		return -12;	/* -ENOMEM */
+
+	INIT_WORK(&dw->work, ox_deep_work_fn);
+	dw->fn = fn;
+	dw->arg = arg;
+	dw->result = 0;
+	init_completion(&dw->done);
+
+	/* Ensure the deep workqueue is created (lazily, on first use).
+	 *
+	 * max_active=16 (generous headroom): a deep worker can itself dispatch
+	 * a *nested* leaf onto this same wq (the open worker's
+	 * `Zio::execute` goes through the same seam — 2.1-A nested under
+	 * 2.1-B). Even though the caller (a kworker, not a CPU) is never
+	 * throttled, a *same-wq* head-of-line stall is possible if all
+	 * max_active slots are busy when a nested dispatch arrives (the new
+	 * item would queue behind an in-flight one). With at most a few
+	 * concurrent deep workers (the control-flow threads are bounded), 16
+	 * slots is far more than the realistic concurrency, so a nested
+	 * dispatch always finds a free worker and never stalls (R1: the
+	 * dispatcher never waits behind its own worker). */
+	if (!ox_engine_deep_wq) {
+		ox_engine_deep_wq = alloc_workqueue("oxidefs_deep", WQ_UNBOUND, 16);
+	}
+	if (!ox_engine_deep_wq) {
+		kfree(dw);
+		return -12;	/* -ENOMEM */
+	}
+
+	queue_work(ox_engine_deep_wq, &dw->work);
+	{
+		/* 300 s (R8): a slow sync of a large pool can exceed the 30 s
+		 * the dispatcher uses; the timeout is a wedge detector, not an
+		 * SLA. On timeout: leak `dw` (the kworker is still running it),
+		 * return -EIO, the box survives. */
+		unsigned long ret_wait = wait_for_completion_timeout(&dw->done, msecs_to_jiffies(300 * 1000));
+		if (ret_wait == 0) {
+			pr_err("oxidefs: FATAL — deep dispatch timed out after 300 s (kworker parked / dead); returning -EIO (dw leaked, box survives)\n");
+			dump_stack();
+			return -5;	/* -EIO */
+		}
+	}
+
+	ret = dw->result;
+	kfree(dw);
+	return ret;
+}
+
+/**
+ * oxidefs_deep_workqueue_destroy - destroy the deep workqueue (at rmmod).
+ *
+ * 15.18 step 5: `flush_workqueue` *before* `destroy_workqueue` (the
+ * 15.17 pattern). `destroy_workqueue` already waits for in-flight work,
+ * but an explicit flush makes the intent clear and guarantees the deep
+ * worker is done before any pool free (R3: no UAF on unload). This is
+ * called from `EngineFree::drop` *before* the pool is freed.
+ */
+void oxidefs_deep_workqueue_destroy(void)
+{
+	if (ox_engine_deep_wq) {
+		flush_workqueue(ox_engine_deep_wq);
+		destroy_workqueue(ox_engine_deep_wq);
+		ox_engine_deep_wq = NULL;
+	}
 }
 
 /* The work-item handler: runs on a kworker (a fresh task stack). Calls the

@@ -19,6 +19,9 @@ scratch/*
 # throwaway per-session forensic probes (parity lifecycle) — never commit;
 # in particular the compiled `zz_fcheck` / `zz_lz4test` binaries + `zz_lz4test.bin`
 tests/parity/lifecycle/zz_*
+# the compiled fusefull mount helper (the harness builds it from the tracked
+# oxfuser.c via `gcc -o oxfuser oxfuser.c -lfuse3`)
+tests/parity/lifecycle/oxfuser
 
 # cached patched kernel build tree (see kernel/Makefile 'prep')
 kernel/build*/

@@ -304,13 +304,122 @@ impl Spa {
     #[inline(never)]
     /// Phase 2 of the pool create (15.18): the two-sub-phase dispatcher —
     /// kept minimal so its frame is tiny (kernel stack budget, M3).
+    ///
+    /// # The 15.18 dispatch seam (the `create_dsl_and_labels` cut — the 4th seam)
+    ///
+    /// **The 2026-12-13 live bluescreen** (the 17:46 `Kernel panic — Fatal
+    /// exception in interrupt`, RIP in `sort_unstable_by` from
+    /// `MetaslabGroup::find_valid_locked`) was a **dispatcher** stack
+    /// overflow: the create path `create_impl → create_dsl_and_labels →
+    /// create_mos → DslPool::create_with_config → MetaslabGroup::
+    /// from_geometry → find_valid_locked → sort_unstable_by` ran entirely on
+    /// the *control-flow* kworker's 16 KiB stack, over it. None of the other
+    /// three seams (`DslPool::sync`, `DslPool::open_impl`, the `Zio::execute`
+    /// leaf) is on this chain — create uses `DslPool::create_with_config`
+    /// (a constructor), not `DslPool::sync` — so the create path was the one
+    /// the other cuts did not cover, and the stack-overflow that 15.18 set
+    /// out to fix was still there, in create.
+    ///
+    /// In the **kernel** (`no_std`) build this method dispatches its body
+    /// (`create_mos` + `create_labels` — [`Self::create_dsl_and_labels_inner`])
+    /// onto the **second** engine kworker (`oxidefs_kernel::deep::
+    /// run_deep_raw` — `ox_engine_deep_wq`, its own 16 KiB stack) and blocks
+    /// in `wait_for_completion`. The dispatcher then pays only the shallow
+    /// entry frames (`… → create_impl → create_setup → create_dsl_and_labels`);
+    /// the deep `create_mos → create_with_config → find_valid_locked → sort`
+    /// chain lives on the *worker's* stack (exactly what ZFS does with
+    /// `dp->dp_sync_taskq` for `dsl_pool_create` / `dsl_sync_task_sync`).
+    ///
+    /// In the **host** build the body runs inline (no box, no thread — the
+    /// 3,241 tests assume inline execution and see no change).
+    ///
+    /// # Soundness (R2/R4/R6)
+    ///
+    /// * The hand-off is a heap-resident [`DeepCreateArgs`] box (R6: a named
+    ///   fn + an opaque arg, no closure). `CreateSetup` is `Send` (its fields
+    ///   — `String` / `u64` / `Vec<Vdev>` / `Vec<Option<Arc<dyn BlockIo>>>` /
+    ///   `Arc<Mutex<TxgManager>>` / `Uberblock` — are all `Send`), so the
+    ///   cross-kworker move is sound.
+    /// * The caller holds the pool lock and is **blocked** in
+    ///   `wait_for_completion` for the whole call (R2), so the worker's
+    ///   reconstructed `&CreateSetup` is the only accessor (no race).
+    /// * The worker acquires no lock the caller holds (R4): `create_mos` /
+    ///   `create_labels` work on the fresh `DslPool` they construct — there is
+    ///   no pool-registry / ctx lock in flight on the create path.
     #[inline(never)]
     fn create_dsl_and_labels(
         setup: CreateSetup,
         entropy: Arc<dyn EntropySource>,
     ) -> OxideResult<Box<Spa>> {
+        // The 15.18 seam (the 4th cut — the 2026-12-13 create-path
+        // dispatcher overflow): host build runs the body inline (no box, no
+        // thread — R7: the 3,241 tests assume inline execution). Kernel build
+        // dispatches it onto the second kworker (the worker's 16 KiB stack
+        // pays for the create_mos → create_with_config → sort chain, not the
+        // dispatcher's).
+        #[cfg(not(feature = "no_std"))]
+        {
+            return Self::create_dsl_and_labels_inner(setup, entropy);
+        }
+        #[cfg(feature = "no_std")]
+        {
+            return Self::create_dsl_and_labels_dispatch(setup, entropy);
+        }
+    }
+
+    /// The create phase-2 body (C `dsl_pool_create` + `dsl_sync_task_sync`).
+    /// The 15.18 seam dispatches this onto the second kworker (see
+    /// [`Self::create_dsl_and_labels`] for the 17:46 live-bluescreen
+    /// motivation).
+    #[inline(never)]
+    fn create_dsl_and_labels_inner(
+        setup: CreateSetup,
+        entropy: Arc<dyn EntropySource>,
+    ) -> OxideResult<Box<Spa>> {
         let phase = Self::create_mos(&setup, entropy)?;
         Self::create_labels(setup, phase)
+    }
+
+    /// The kernel (`no_std`) create phase-2 dispatch (the 15.18 4th seam):
+    /// run [`Self::create_dsl_and_labels_inner`] on the second kworker. See
+    /// [`Self::create_dsl_and_labels`] for the design.
+    #[inline(never)]
+    #[cfg(feature = "no_std")]
+    fn create_dsl_and_labels_dispatch(
+        setup: CreateSetup,
+        entropy: Arc<dyn EntropySource>,
+    ) -> OxideResult<Box<Spa>> {
+        use oxidefs_kernel::deep as oxdeep;
+
+        // The hand-off (R6: a heap-resident box, no closure). The worker
+        // reconstructs the `CreateSetup` + `Arc<dyn EntropySource>`, runs
+        // `create_dsl_and_labels_inner`, and returns the result as a tagged
+        // heap pointer (Ok = a `Box<Spa>` pointer; Err = a `Box<Error>`
+        // pointer tagged with bit 0 — a pointer is aligned ≥ 8, so bit 0 is
+        // free for the tag).
+        let args = Box::into_raw(Box::new(DeepCreateArgs { setup, entropy }))
+            as *mut core::ffi::c_void;
+
+        extern "C" fn create_deep_fn(arg: *mut core::ffi::c_void) -> isize {
+            let a = unsafe { Box::from_raw(arg as *mut DeepCreateArgs) };
+            let result = match Spa::create_dsl_and_labels_inner(a.setup, a.entropy) {
+                Ok(spa) => Box::into_raw(Box::new(spa)) as isize, // Ok tag
+                Err(e) => (Box::into_raw(Box::new(e)) as isize) | 1, // Err tag
+            };
+            // `a` (the `Box<DeepCreateArgs>`) is dropped here; its fields
+            // were moved out by `create_dsl_and_labels_inner`, so the drop
+            // is a no-op for them.
+            result
+        }
+
+        let ptr = oxdeep::run_deep_raw(create_deep_fn, args);
+        if ptr & 1 != 0 {
+            Err(unsafe { *Box::from_raw((ptr & !1) as *mut Error) })
+        } else if ptr == 0 {
+            Err(Error::Io)
+        } else {
+            Ok(unsafe { *Box::from_raw(ptr as *mut Box<Spa>) })
+        }
     }
 
     /// Phase 2a of the pool create (15.18): write the MOS + C-root to the
@@ -648,6 +757,18 @@ struct CreateSetup {
     txg_number: u64,
     uberblock: Uberblock,
     now: u64,
+}
+
+/// The 15.18 `create_dsl_and_labels` dispatch hand-off (R6: a heap-resident
+/// box the worker trampoline reconstructs). `CreateSetup` + the entropy
+/// source are `Send` (their fields — `String` / `u64` / `Vec<Vdev>` /
+/// `Vec<Option<Arc<dyn BlockIo>>>` / `Arc<Mutex<TxgManager>>` / `Uberblock`
+/// / `Arc<dyn EntropySource>` — are all `Send`), so the cross-kworker move
+/// (the worker is a different task) is sound.
+#[cfg(feature = "no_std")]
+struct DeepCreateArgs {
+    setup: CreateSetup,
+    entropy: Arc<dyn EntropySource>,
 }
 
 /// Phase 2a output of [`Spa::create_mos`] (15.18): the deep-path state —

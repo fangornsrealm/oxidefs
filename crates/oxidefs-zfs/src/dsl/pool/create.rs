@@ -135,8 +135,114 @@ impl DslPool {
     /// - [`Error::InvalidArgument`] — a malformed pool name;
     /// - [`Error::NoSpaceLeft`] — the vdev is too small for the MOS;
     /// - the mapped ZIO error on a write failure.
+    ///
+    /// The 15.18 seam (the 5th cut — the 2026-12-14 create-worker
+    /// overflow, `sort_unstable_by` in `find_valid_locked` on the deep
+    /// kworker): host build runs the body inline (no box, no thread — R7:
+    /// the 3,241 tests assume inline execution). Kernel build dispatches it
+    /// onto the second kworker (the worker's 16 KiB stack pays for the
+    /// `create_with_config → Zap → Objset → Dnode → Arc` chain, not the
+    /// 4th-seam worker's `create_mos` frame).
     #[inline(never)]
     pub fn create_with_config(
+        name: &str,
+        config: &[u8],
+        vdev_size: u64,
+        ashift: u64,
+        raidz: Option<crate::vdev::raidz::RaidzScale>,
+        vdev_zaps: &VdevZapLayout,
+        now: u64,
+        arc: ArcCache,
+        exec: DslExecutor,
+        entropy: Arc<dyn EntropySource>,
+        txg: Txg,
+    ) -> OxideResult<Self> {
+        #[cfg(not(feature = "no_std"))]
+        {
+            return Self::create_with_config_inner(
+                name, config, vdev_size, ashift, raidz, vdev_zaps, now, arc, exec, entropy, txg,
+            );
+        }
+        #[cfg(feature = "no_std")]
+        {
+            return Self::create_with_config_dispatch(
+                name, config, vdev_size, ashift, raidz, vdev_zaps, now, arc, exec, entropy, txg,
+            );
+        }
+    }
+
+    /// The kernel (`no_std`) create-with-config dispatch (the 15.18 5th
+    /// seam): run [`Self::create_with_config_inner`] on the second kworker.
+    /// See [`Self::create_with_config`] for the design.
+    #[inline(never)]
+    #[cfg(feature = "no_std")]
+    fn create_with_config_dispatch(
+        name: &str,
+        config: &[u8],
+        vdev_size: u64,
+        ashift: u64,
+        raidz: Option<crate::vdev::raidz::RaidzScale>,
+        vdev_zaps: &VdevZapLayout,
+        now: u64,
+        arc: ArcCache,
+        exec: DslExecutor,
+        entropy: Arc<dyn EntropySource>,
+        txg: Txg,
+    ) -> OxideResult<Self> {
+        use oxidefs_kernel::deep as oxdeep;
+
+        let args = Box::new(DeepCreateWithConfigArgs {
+            name: name.to_string(),
+            config: config.to_vec(),
+            vdev_size,
+            ashift,
+            raidz,
+            vdev_zaps: vdev_zaps.clone(),
+            now,
+            arc,
+            exec,
+            entropy,
+            txg,
+        });
+        let args_raw = Box::into_raw(args) as *mut core::ffi::c_void;
+
+        extern "C" fn create_with_config_deep_fn(arg: *mut core::ffi::c_void) -> isize {
+            let args = unsafe { Box::from_raw(arg as *mut DeepCreateWithConfigArgs) };
+            let result = match DslPool::create_with_config_inner(
+                &args.name,
+                &args.config,
+                args.vdev_size,
+                args.ashift,
+                args.raidz,
+                &args.vdev_zaps,
+                args.now,
+                args.arc,
+                args.exec,
+                args.entropy,
+                args.txg,
+            ) {
+                Ok(pool) => Box::into_raw(Box::new(pool)) as isize,
+                Err(e) => (Box::into_raw(Box::new(e)) as isize) | 1,
+            };
+            result
+        }
+
+        let ptr = oxdeep::run_deep_raw(create_with_config_deep_fn, args_raw);
+        if ptr & 1 != 0 {
+            Err(unsafe { *Box::from_raw((ptr & !1) as *mut Error) })
+        } else if ptr == 0 {
+            Err(Error::Io)
+        } else {
+            Ok(unsafe { *Box::from_raw(ptr as *mut DslPool) })
+        }
+    }
+
+    /// The create-with-config body (C `dsl_pool_create` + `dsl_dataset_create`
+    /// for the root dataset). The 15.18 seam (5th cut) dispatches this onto
+    /// the second kworker (see [`Self::create_with_config`] for the 04:47
+    /// live-bluescreen motivation).
+    #[inline(never)]
+    fn create_with_config_inner(
         name: &str,
         config: &[u8],
         vdev_size: u64,
@@ -2633,4 +2739,26 @@ impl DslPool {
         }
         self.read_dnode_record(offset, txg)
     }
+}
+
+/// The 15.18 5th-seam hand-off args (`create_with_config_dispatch`,
+/// `no_std` only). All fields are `Send`: `String` / `Vec<u8>` / `u64` /
+/// `Option<RaidzScale>` (a `Copy` struct of `u64`s) / `VdevZapLayout`
+/// (a `Clone` struct of `u64`s + `Vec<u64>`) / `ArcCache` (a
+/// `Box<Arc<Mutex<_>>>`) / `DslExecutor` (an `Arc<dyn ZioExecutor + Send +
+/// Sync>`) / `Arc<dyn EntropySource>` (the source is `Send + Sync`) /
+/// `Txg` (a `u64`).
+#[cfg(feature = "no_std")]
+struct DeepCreateWithConfigArgs {
+    name: String,
+    config: Vec<u8>,
+    vdev_size: u64,
+    ashift: u64,
+    raidz: Option<crate::vdev::raidz::RaidzScale>,
+    vdev_zaps: VdevZapLayout,
+    now: u64,
+    arc: ArcCache,
+    exec: DslExecutor,
+    entropy: Arc<dyn EntropySource>,
+    txg: Txg,
 }

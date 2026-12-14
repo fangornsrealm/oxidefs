@@ -134,3 +134,63 @@ pub(super) const LOG_POS_B: u64 = 6 << 20;
 /// C's log-space-map unit in bytes (`SPA_MINBLOCKSHIFT`, fixed by the
 /// on-disk entry encoding, independent of the metaslab's ashift).
 pub(super) const LOG_UNIT: u64 = 1 << 9;
+
+/// 15.18-R4 (the dispatch-seam no-lock-acquisition invariant): the deep
+/// work dispatch body (`DslPool::sync_inner` — the body the kernel build
+/// runs on the second kworker) must not acquire any lock the *blocked*
+/// caller holds. The caller holds the pool's `Mutex` and is blocked in
+/// `wait_for_completion` for the whole dispatch, so any re-acquisition of
+/// the pool lock / the per-pool guard / the context by the worker would
+/// deadlock (a different task, but the lock owner would never release).
+///
+/// This is a source-grep test (R4): it checks (a) the R4 marker comment
+/// is present on `sync_inner` (so the invariant is documented and can be
+/// re-grepped), and (b) `sync_inner`'s body contains no `pool.lock()`, no
+/// `self.ctx`, no pool-map / pool-registry access — i.e. the worker does
+/// not touch any lock the caller holds. If a future change adds such an
+/// access to `sync_inner`, this test fails and forces the re-audit.
+#[test]
+fn r4_no_lock_acquisition() {
+    let src = include_str!("sync.rs");
+    // (a) The R4 marker is present on the sync dispatch body.
+    assert!(
+        src.contains("NO LOCK ACQUISITION (15.18-R4)"),
+        "R4 marker missing from sync.rs — the dispatch body must document the no-lock invariant"
+    );
+    // (b) `sync_inner`'s body (from its `fn sync_inner` to the next
+    // top-level method) contains no POOL/SPA lock re-acquisition and no
+    // context / pool-registry access. (The worker MAY take per-dataset
+    // locks it owns — e.g. a ZIL's `zil.lock()` — those are not the
+    // caller's; the invariant is specifically about the pool's `Mutex`,
+    // the `Spa`'s lock, and the pool-registry the caller's lock protects.)
+    let body = {
+        let start = src
+            .find("fn sync_inner(")
+            .expect("sync_inner definition not found in sync.rs");
+        let rest = &src[start..];
+        // The body ends at the next top-level method after `sync_inner`.
+        let next_pub = rest[40..]
+            .find("\n    pub ")
+            .map(|i| i + 40)
+            .unwrap_or(usize::MAX);
+        &rest[..next_pub]
+    };
+    // The worker body must not re-acquire the SPA's lock (R4) — that is
+    // the lock the caller holds and is blocked behind.
+    assert!(
+        !body.contains("spa.lock()") && !body.contains(".spa.lock") && !body.contains("pool.lock()"),
+        "R4 violated: sync_inner body re-acquires the pool/SPA lock the caller holds (it would deadlock the blocked caller)"
+    );
+    // The worker body must not touch the context (R4) — the caller holds
+    // it and is blocked behind it.
+    assert!(
+        !body.contains("self.ctx") && !body.contains("ctx.lock()"),
+        "R4 violated: sync_inner body touches the context the caller holds"
+    );
+    // The worker body must not reach into the pool-registry (the map of
+    // pools the caller's lock protects) (R4).
+    assert!(
+        !body.contains("pool_map") && !body.contains("POOL_MAP") && !body.contains("pools.lock()"),
+        "R4 violated: sync_inner body reaches into the pool-registry the caller's lock protects"
+    );
+}

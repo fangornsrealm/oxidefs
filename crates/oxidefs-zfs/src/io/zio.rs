@@ -168,7 +168,17 @@ pub type ZioDoneFn = fn(&Zio, *mut u8);
 // ─────────────────────────────────────────────────────────────────────
 
 /// A backend that performs the leaf I/O for a [`Zio`].
-pub trait ZioExecutor {
+/// The `Send + Sync` supertrait (the 15.18 dispatch seam): a `ZioExecutor`
+/// is handed across the C boundary to the *second* engine kworker (the
+/// `Zio::execute` leaf dispatch, [`Self::execute_leaf_dispatch`]), so it
+/// must be safe to cross threads — `Send` (the worker is a different task)
+/// and `Sync` (the leaf runs `executor.read/write/flush` over a shared
+/// `&Zio` while the caller is blocked). Every implementor already satisfies
+/// this (they wrap `Arc<Mutex<_>>` / `Arc<dyn ZioExecutor + Send + Sync>` /
+/// `Box<dyn ZioExecutor + Send + Sync>` / `Arc<dyn BlockIo>`), so the
+/// supertrait is a no-op for them — it just makes the requirement explicit
+/// at the trait boundary instead of at each dispatch call site.
+pub trait ZioExecutor: Send + Sync {
     /// Read `zio.size()` bytes at `zio.offset()` into `zio`'s data buffer.
     fn read(&self, zio: &Zio) -> Result<(), ZioError>;
     /// Write `zio`'s data buffer at `zio.offset()`.
@@ -1890,11 +1900,31 @@ impl Zio {
     ///   error; under `ZIO_WAIT_ANY_OK` the first successful child short-circuits
     ///   the rest.
     /// - A **leaf** performs its I/O (read/write/flush) and runs its transforms.
+    ///
+    /// # The 15.18 dispatch seam (the `Zio::execute` cut, 2.1-A)
+    ///
+    /// In the **kernel** (`no_std`) build a *leaf* `execute` is dispatched
+    /// onto the **second** engine kworker (`oxidefs_kernel::deep::run_deep_raw`
+    /// — `ox_engine_deep_wq`, its own 16 KiB stack) and the caller blocks in
+    /// `wait_for_completion` while the worker runs it. The leaf's transform +
+    /// I/O tail (`execute_leaf → run_transforms → apply_transform → aes_ccm_*
+    /// → key_schedule`, ~3.4 KiB) then lives on the *worker's* stack, not the
+    /// caller's — the caller only pays for the dispatch frame. A *parent*
+    /// still aggregates on its own (small) frames, so the cut is at the leaf.
+    ///
+    /// In the **host** build the leaf runs inline (no box, no thread — the
+    /// 3,241 tests assume inline execution and see no change).
+    ///
+    /// The executor is a `dyn ZioExecutor` object. `ZioExecutor` carries a
+    /// `Send + Sync` supertrait (see the trait def), so the reference is
+    /// safe to cross the C boundary to the worker — the caller keeps the
+    /// executor pinned for the dispatch duration (the pool lock / device pin
+    /// hold it alive).
     #[must_use]
-    pub fn execute(&self, executor: &impl ZioExecutor) -> ZioError {
+    pub fn execute(&self, executor: &(dyn ZioExecutor)) -> ZioError {
         let children = self.live_children();
         if children.is_empty() {
-            return self.execute_leaf(executor);
+            return self.execute_leaf_seam(executor);
         }
         let wt = self.wait_type();
         let mut worst = ZioError::Ok;
@@ -1910,7 +1940,7 @@ impl Zio {
         worst
     }
 
-    fn execute_leaf(&self, executor: &impl ZioExecutor) -> ZioError {
+    fn execute_leaf(&self, executor: &(dyn ZioExecutor)) -> ZioError {
         let mut err = ZioError::Ok;
         match self.op {
             ZioType::Read => {
@@ -1973,6 +2003,99 @@ impl Zio {
         }
         self.complete(err);
         err
+    }
+
+    /// The 15.18 leaf seam, split by build so the host path stays a plain
+    /// `execute_leaf` (R7: the 3,241 tests assume inline execution — no
+    /// codegen change) and the kernel path dispatches onto the second kworker.
+    fn execute_leaf_seam(&self, executor: &(dyn ZioExecutor)) -> ZioError {
+        #[cfg(not(feature = "no_std"))]
+        {
+            // Host build: inline (no box, no thread). `execute_leaf` is
+            // monomorphized over the `dyn` here — a plain direct call, no
+            // codegen difference from the pre-15.18 generic version.
+            self.execute_leaf(executor)
+        }
+        #[cfg(feature = "no_std")]
+        {
+            self.execute_leaf_dispatch(executor)
+        }
+    }
+
+    /// The kernel (`no_std`) leaf dispatch: run [`Self::execute_leaf`] on the
+    /// second kworker (the 15.18 2.1-A seam). See [`Self::execute`] for the
+    /// design.
+    ///
+    /// # Soundness (R2/R4/R6)
+    ///
+    /// * The hand-off is a `usize` triple (`Zio` raw pointer + the executor's
+    ///   fat-pointer data and vtable) — a plain value, no closure (R6). The
+    ///   caller keeps both live for the dispatch duration: the `Zio` by its
+    ///   own `Arc` (it is the one who built it), the executor by the pool
+    ///   lock / device pin the caller holds.
+    /// * The caller is **blocked** in `wait_for_completion` for the whole
+    ///   call, so the `usize` triple (stack-resident on the caller) is live
+    ///   for the worker's read (no dangling — the worker only reads before
+    ///   the caller wakes and unwinds).
+    /// * The worker runs `execute_leaf` over a *reconstructed* `&Zio` (it
+    ///   borrows, does not own — the caller's `Arc` holds the refcount and
+    ///   drops it on unwind), so no double-free. `Zio` is `Send + Sync`
+    ///   (`unsafe impl Send/Sync for Zio` above) — the cross-thread hand-off
+    ///   is sound.
+    /// * The worker does **not** acquire any lock the caller holds (R4): it
+    ///   takes only the `Zio`'s own internal locks (`data`, `transforms`, …)
+    ///   and the executor's device handles — neither of which the caller
+    ///   (blocked in `wait_for_completion`) is holding at the moment of the
+    ///   leaf call.
+    /// * The executor is a `dyn ZioExecutor`; `ZioExecutor` carries a
+    ///   `Send + Sync` supertrait (see the trait def), so the reference is
+    ///   safe to cross threads. On x86-64 its reference is a fat pointer
+    ///   (data, vtable); we split it into two `usize`s so the worker can
+    ///   reconstruct it.
+    #[cfg(feature = "no_std")]
+    fn execute_leaf_dispatch(&self, executor: &(dyn ZioExecutor)) -> ZioError {
+        use oxidefs_kernel::deep as oxdeep;
+
+        // The hand-off: the `Zio` raw pointer + the executor fat pointer
+        // (data + vtable). All three are plain `usize` values the C boundary
+        // can carry (R6: a plain value, no closure).
+        // SAFETY: the caller keeps `self` (the `Zio`) and `executor` live
+        // for the dispatch duration (it is blocked in `wait_for_completion`,
+        // and its `Arc<Zio>` + pool lock keep them pinned).
+        let zio_raw = (self as *const Zio) as usize;
+        let (exec_data, exec_vtable) =
+            unsafe { core::mem::transmute::<&(dyn ZioExecutor), (usize, usize)>(executor) };
+        let mut args = [zio_raw, exec_data, exec_vtable];
+
+        // The worker trampoline (R6: a *named* fn, no captures — its
+        // arguments are the `usize` triple above). Reconstructs the `&Zio`
+        // + executor fat pointer and runs the leaf, returning the lossless
+        // `ZioError` deep code. The signature matches the `DeepFn` type
+        // (`extern "C" fn(*mut c_void) -> isize`).
+        extern "C" fn zio_deep_fn(arg: *mut core::ffi::c_void) -> isize {
+            let a = unsafe { &*(arg as *const [usize; 3]) };
+            // SAFETY: `a[0]` is the `Zio` raw pointer the caller handed
+            // across; the caller's `Arc<Zio>` keeps it alive for the
+            // dispatch duration (it is blocked in `wait_for_completion`).
+            let zio = unsafe { &*(a[0] as *const Zio) };
+            // SAFETY: the executor fat pointer was reconstructed from the
+            // caller's live object (the caller keeps it pinned via the pool
+            // lock / device pin). `ZioExecutor + Send + Sync` is object-safe
+            // and the fat pointer is well-formed for it.
+            let executor: &(dyn ZioExecutor) =
+                unsafe { core::mem::transmute::<(usize, usize), &(dyn ZioExecutor)>((a[1], a[2])) };
+            // The worker runs the leaf (device I/O + transforms). It borrows
+            // the `Zio` (does not own it — the caller's `Arc` holds the
+            // refcount and drops it on unwind), so no double-free.
+            let err = zio.execute_leaf(executor);
+            // Return the lossless deep code (not the lossy `to_errno` —
+            // `Io` and `BadChecksum` both map to `EIO` and the caller could
+            // not tell them apart on the way back).
+            err.deep_code() as isize
+        }
+
+        let result = oxdeep::run_deep_raw(zio_deep_fn, &mut args as *mut _ as *mut _);
+        ZioError::from_deep_code(result as i32)
     }
 
     /// A child of this ZIO completed (called from [`Zio::complete`]).

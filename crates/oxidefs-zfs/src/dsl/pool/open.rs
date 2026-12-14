@@ -16,6 +16,27 @@ pub(super) struct CState {
     top_zap: Option<u64>,
 }
 
+/// The 15.18 `open_impl` dispatch hand-off (R6: a heap-resident struct the
+/// worker trampoline reconstructs). The caller moves the owned arguments
+/// into this `Box`; the worker consumes it (its fields are moved out by
+/// `open_inner`) and drops the box at the end.
+///
+/// `Send` is required for the cross-kworker hand-off (the worker is a
+/// different task). All fields are `Send`: `String`, `ArcCache` (a
+/// `Box<Arc<Mutex<_>>>`), `DslExecutor` (an `Arc<dyn ZioExecutor + Send +
+/// Sync>`), `Txg` (a `u64`), `Arc<dyn EntropySource>` (the source is
+/// `Send + Sync`), and `Option<CState>` (`BlkPtr` + `Vec<TopSpaceImport>`
+/// + `Option<u64>` are all `Send`).
+#[cfg(feature = "no_std")]
+pub(super) struct DeepOpenArgs {
+    name: alloc::string::String,
+    arc: ArcCache,
+    exec: DslExecutor,
+    txg: oxidefs_core::Txg,
+    entropy: oxidefs_kernel::sync::Arc<dyn oxidefs_kernel::EntropySource>,
+    c_state: Option<CState>,
+}
+
 impl DslPool {
     /// Open an existing pool (C `dsl_pool_open`): read the superblock, detect
     /// the on-disk layout (K2a Step 2 — the NEW C-importable dir-tree vs the
@@ -164,7 +185,188 @@ impl DslPool {
     /// superblock is absent / corrupt, the durable state is rebuilt from
     /// the C MOS root.
     #[inline(never)]
+    /// The 15.18 seam: the **import path**'s deep work (C `dsl_pool_open` +
+    /// `dsl_destroy_inconsistent` + the first sync). See [`Self::open`] for
+    /// the dispatch design.
+    ///
+    /// # The 15.18 dispatch seam (the `open_impl` cut)
+    ///
+    /// In the **kernel** (`no_std`) build this method dispatches the open
+    /// body ([`Self::open_inner`]) onto the **second** engine kworker
+    /// (`oxidefs_kernel::deep::run_deep_raw` — `ox_engine_deep_wq`, its own
+    /// 16 KiB stack) and blocks in `wait_for_completion` while the worker
+    /// runs it. The caller's stack only pays for the dispatch frame; the
+    /// whole `open_inner → read_superblock → c_root_superblock →
+    /// destroy_inconsistent → free_dataset → … → Zio::execute →
+    /// apply_transform → aes_ccm_*` chain lives on the *worker's* stack.
+    ///
+    /// In the **host** build the body runs inline (no box, no thread — the
+    /// 3,241 tests assume inline execution and see no change).
+    ///
+    /// The result (`OxideResult<DslPool>`) is **heap-allocated** in the
+    /// worker (a `Box<DslPool>` / `Box<Error>` whose pointer is returned
+    /// across the C boundary) and **reconstructed** in the caller. `DslPool`
+    /// is `Send` (the engine invariant — the `SyncJob` closures capture
+    /// `&mut DslPool` and are `Send + Sync`, which requires `DslPool: Send`),
+    /// so the cross-kworker hand-off is sound.
+    ///
+    /// # Soundness (R2/R4)
+    ///
+    /// * The caller holds the pool lock (or is in the import path where the
+    ///   pool does not yet exist — the `DslPool` is a fresh heap object the
+    ///   worker creates) and is **blocked** in `wait_for_completion` for the
+    ///   whole call — it cannot touch the `DslPool` while the worker runs.
+    /// * The worker does **not** acquire any lock the caller holds (R4):
+    ///   `open_inner` constructs a fresh `DslPool` (no pool lock held) and
+    ///   works on it without re-locking.
+    #[inline(never)]
     pub(super) fn open_impl(
+        name: &str,
+        arc: ArcCache,
+        exec: DslExecutor,
+        txg: Txg,
+        entropy: Arc<dyn EntropySource>,
+        c_state: Option<CState>,
+    ) -> OxideResult<Self> {
+        // The 15.18 seam: host build runs the body inline (no box, no thread
+        // — R7: the 3,241 tests assume inline execution). Kernel build
+        // dispatches it onto the second kworker (the worker's 16 KiB stack
+        // pays for the open + read + sync + transform tail, not the caller's).
+        #[cfg(not(feature = "no_std"))]
+        {
+            return Self::open_inner(name, arc, exec, txg, entropy, c_state);
+        }
+        #[cfg(feature = "no_std")]
+        {
+            return Self::open_inner_dispatch(name, arc, exec, txg, entropy, c_state);
+        }
+    }
+
+    /// The kernel (`no_std`) open dispatch: run [`Self::open_inner`] on the
+    /// second kworker (the 15.18 seam). See [`Self::open_impl`] for the
+    /// design.
+    #[inline(never)]
+    #[cfg(feature = "no_std")]
+    fn open_inner_dispatch(
+        name: &str,
+        arc: ArcCache,
+        exec: DslExecutor,
+        txg: Txg,
+        entropy: Arc<dyn EntropySource>,
+        c_state: Option<CState>,
+    ) -> OxideResult<Self> {
+        use oxidefs_kernel::deep as oxdeep;
+        use oxidefs_kernel::sync as oxs;
+
+        // The hand-off args (R6: a heap-resident struct, no closure). The
+        // caller moves the owned arguments into the `DeepOpenArgs` box; the
+        // worker reconstructs them and runs `open_inner`, returning the
+        // result as a heap-allocated pointer (`Box<DslPool>` / `Box<Error>`).
+        //
+        // The `name: &str` is tricky (a borrow, not owned). The caller
+        // (import path) already owns the `String` (it decoded it from the
+        // label); we `to_owned()` it here so the worker can reconstruct it.
+        // This is one extra heap allocation (a `String`) — acceptable for the
+        // import path (a rare, slow operation, not a hot loop).
+        let name_owned = name.to_string();
+
+        // The `DeepOpenArgs` box (heap-resident, `Send`). The worker drops
+        // it at the end (the `Box<DeepOpenArgs>` is the worker's ownership).
+        let args = Box::new(DeepOpenArgs {
+            name: name_owned,
+            arc,
+            exec,
+            txg,
+            entropy,
+            c_state,
+        });
+        let args_raw = Box::into_raw(args) as *mut core::ffi::c_void;
+
+        // The worker trampoline (R6: a *named* fn, no captures). Reconstructs
+        // the `DeepOpenArgs` from the raw pointer, runs `open_inner`,
+        // heap-allocates the result (a `Box<DslPool>` on Ok / a `Box<Error>`
+        // on Err), drops the args box, and returns the result pointer.
+        //
+        // The signature must match the `DeepFn` type
+        // (`extern "C" fn(*mut c_void) -> isize`). The result is encoded
+        // as an `isize` pointer:
+        //   - Ok: the `Box<DslPool>` pointer (non-null, aligned ≥ 8, bit 0
+        //     clear).
+        //   - Err: the `Box<Error>` pointer (non-null, aligned ≥ 8) tagged
+        //     with bit 0 set (a pointer is aligned ≥ 8, so bit 0 is 0;
+        //     setting it distinguishes Err from Ok). The caller clears the
+        //     bit and reconstructs the `Box<Error>`.
+        extern "C" fn open_deep_fn(arg: *mut core::ffi::c_void) -> isize {
+            // Reconstruct the `DeepOpenArgs` (the caller moved the owned
+            // arguments into it).
+            let args = unsafe { Box::from_raw(arg as *mut DeepOpenArgs) };
+            // Run the open body.
+            let result = match DslPool::open_inner(
+                &args.name,
+                args.arc,
+                args.exec,
+                args.txg,
+                args.entropy,
+                args.c_state,
+            ) {
+                Ok(pool) => {
+                    // Ok: heap-allocate the `DslPool` and return its pointer
+                    // (the caller reconstructs it via `Box::from_raw`).
+                    let pool_box = Box::new(pool);
+                    let ptr = Box::into_raw(pool_box) as isize;
+                    ptr // non-null, aligned ≥ 8, low 3 bits 0 (Ok tag)
+                }
+                Err(e) => {
+                    // Err: heap-allocate the `Error` and return its pointer,
+                    // tagged with bit 0 (Err tag — a pointer is aligned ≥ 8,
+                    // so bit 0 is 0; setting it distinguishes Err from Ok).
+                    let e_box = Box::new(e);
+                    let ptr = (Box::into_raw(e_box) as isize) | 1;
+                    ptr // bit 0 set (Err tag)
+                }
+            };
+            // The `DeepOpenArgs` was consumed (its fields moved out by
+            // `open_inner`); drop the box (the fields are already moved, so
+            // the `Drop` impl is a no-op for them).
+            // NOTE: `args` is dropped here (the `Box<DeepOpenArgs>` is the
+            // worker's ownership). The fields were moved out by
+            // `open_inner`, so the `Drop` is a no-op for them.
+            result
+        }
+
+        let result_ptr = oxdeep::run_deep_raw(open_deep_fn, args_raw);
+        let result_ptr = result_ptr as usize;
+        if result_ptr & 1 != 0 {
+            // Err: reconstruct the `Box<Error>` (clear the tag bit).
+            let e_ptr = (result_ptr & !1) as *mut Error;
+            let e = unsafe { *Box::from_raw(e_ptr) };
+            Err(e)
+        } else if result_ptr == 0 {
+            // A dispatch failure (the C shim returned `-EIO` on timeout /
+            // OOM — encoded as `0` by the trampoline, which never happens
+            // because the trampoline always returns a non-null pointer).
+            // In practice this is unreachable (the trampoline always returns
+            // a non-null pointer), but handle it defensively.
+            Err(Error::Io)
+        } else {
+            // Ok: reconstruct the `Box<DslPool>`.
+            let pool_ptr = result_ptr as *mut DslPool;
+            let pool = unsafe { *Box::from_raw(pool_ptr) };
+            Ok(pool)
+        }
+    }
+
+    /// The open body (C `dsl_pool_open`). The 15.18 seam dispatches this onto
+    /// the second kworker (see [`Self::open_impl`]).
+    ///
+    /// # NO LOCK ACQUISITION (15.18-R4)
+    ///
+    /// This body constructs a **fresh** `DslPool` (no pool lock held) and
+    /// works on it without re-locking. The caller is blocked in
+    /// `wait_for_completion` while this runs, so any re-acquisition of a
+    /// lock the caller holds would deadlock.
+    #[inline(never)]
+    pub(super) fn open_inner(
         name: &str,
         arc: ArcCache,
         exec: DslExecutor,

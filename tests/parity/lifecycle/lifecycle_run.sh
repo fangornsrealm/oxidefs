@@ -410,16 +410,22 @@ lc_interop_ox2z() {
 # "File too large") — the plan's 30 TB legs are documented deviations.
 lc_mkleg() { # <path> <size_bytes>
     local p="$1" sz="$2"
-    # $SUDO: the kernel leg's `.img` legs are created/touched by the root
-    # `opool`/`ofs` CLI (sudo), so a later non-root `truncate`/`dd` on the
-    # same path (a re-run, or the attach/extend leg) fails with
-    # "Permission denied". Run the file op with the same $SUDO the rest of
-    # the kernel leg uses, so ownership matches. (The 15:23 run failed here:
-    # `truncate: cannot open .../leg_0.img for writing: Permission denied`.)
+    # CREATE AS THE CURRENT USER (no $SUDO). The leg must be writable by BOTH
+    # the kernel leg's root `opool`/`ofs` CLI (sudo) AND the fuse/fusefull
+    # leg's NON-root `opool` (which runs `env OFS_ROOT=... opool` with no
+    # sudo, lifecycle_lib.sh lc_opool). Root can write a user-owned file; a
+    # non-root CLI CANNOT write a root-owned one → a root-owned leg makes the
+    # fuse leg's `create` fail with "I/O error" (it can't lay the ZFS label).
+    # So user-owned is strictly correct for both legs. (The 15:23 re-run
+    # failure — `truncate: cannot open .../leg_0.img for writing: Permission
+    # denied` — was a STALE root-owned leg surviving the cell wipe; the fix
+    # for THAT is the sudo'd `rm -rf "$CELL_DIR"` below, which removes any
+    # stale root-owned leg before mkleg creates a fresh user-owned one — NOT
+    # sudo-ing the leg creation, which is what broke the fuse leg.)
     if command -v truncate >/dev/null 2>&1; then
-        "${SUDO[@]}" truncate -s "$sz" "$p" || fail "mkleg $p: truncate -s $sz"
+        truncate -s "$sz" "$p" || fail "mkleg $p: truncate -s $sz"
     else
-        "${SUDO[@]}" dd if=/dev/zero of="$p" bs=1M count=$((sz / 1048576)) status=none \
+        dd if=/dev/zero of="$p" bs=1M count=$((sz / 1048576)) status=none \
             || fail "mkleg $p: dd $((sz / 1048576)) MiB"
     fi
 }
@@ -465,7 +471,13 @@ run_cell() {
     # Fresh cell (crash-safe: never reuse a cell dir across runs). The vdev
     # images sit DIRECTLY in $CELL_DIR — `zpool import -d DIR` is
     # NON-recursive, so the search dir must contain the legs (l3x layout).
-    rm -rf "$CELL_DIR"
+    # ${SUDO[@]}: the kernel leg's cell dir + `.img` legs are root-owned
+    # (created by the root-run opool/zpool); a user `rm -rf` cannot delete
+    # them (no write perm on the root-owned dir) → the stale labeled image
+    # survives → the next iteration's create_pool hits EEXIST (17). Sudo the
+    # cleanup so a repeat bar (the box-kill stress) starts from a clean cell
+    # every time.
+    "${SUDO[@]}" rm -rf "$CELL_DIR" 2>/dev/null || true
     mkdir -p "$CELL_DIR"
     if [ "$builder" = zfs ]; then
         ALTROOT="$CELL_DIR/altroot"
@@ -506,10 +518,23 @@ run_cell() {
     fi
     export BACKEND LC_VDEV POOL CELL CELL_DIR DEVS_STR EXTRA_STR ALTROOT OFS_ROOT_DIR FP_FILE FP_SCRUB
 
-    # A pre-existing online pool under our name is a manual-cleanup error.
+    # A pre-existing online pool under our name is STALE SUITE STATE: a prior
+    # iteration (or a failed run) left the zfs cell's pool created but not
+    # exported (a mid-cell failure skips the export_pool teardown). `lc_*` is
+    # a suite-owned namespace, so this is never a user's pool — self-heal it
+    # (unmount + destroy + clear the import cache) so a repeat-bar iteration
+    # starts clean instead of FAILing on "pool already exists". (The original
+    # `fail "… zpool destroy it first"` was correct for a one-off but broke
+    # the --repeat stress bar the moment a zfs cell failed once.)
     if [ "$builder" = zfs ]; then
         if "${SUDO[@]}" zpool list "$POOL" >/dev/null 2>&1; then
-            fail "cell $CELL: pool $POOL already exists (zpool destroy it first)"
+            printf '  (self-heal: pool %s already online from a prior run — unmount + destroy)\n' "$POOL"
+            "${SUDO[@]}" zfs unmount -a 2>/dev/null || true
+            "${SUDO[@]}" zpool export -f "$POOL" 2>/dev/null || \
+                "${SUDO[@]}" zpool destroy -f "$POOL" 2>/dev/null || true
+            # drop the kernel's import-cache entry so import doesn't race
+            # the fresh create in this cell
+            "${SUDO[@]}" rm -f /etc/zfs/zpool.cache 2>/dev/null || true
         fi
     fi
 
@@ -686,7 +711,10 @@ run_cell() {
         printf '  (artifacts kept — C-poisoned images: %s)\n' "$CELL_DIR"
     else
         case "$rc" in
-            0|11|12|20) rm -rf "$CELL_DIR" 2>/dev/null || true ;;
+            # ${SUDO[@]}: same reason as the pre-cell wipe — the kernel leg's
+            # root-owned cell dir can't be removed by a user `rm -rf`, leaving
+            # stale labeled images that break the next iteration (EEXIST 17).
+            0|11|12|20) "${SUDO[@]}" rm -rf "$CELL_DIR" 2>/dev/null || true ;;
         esac
     fi
     # The gap rows (documented oxide gaps — the cell completed; recorded,
