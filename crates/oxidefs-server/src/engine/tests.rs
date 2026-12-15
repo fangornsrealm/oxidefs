@@ -10,5 +10,6 @@ mod holds;
 mod list;
 mod pool;
 mod props;
+mod rebuild;
 mod sendrecv;
 mod zpl;

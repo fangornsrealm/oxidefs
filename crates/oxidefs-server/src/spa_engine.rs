@@ -1267,6 +1267,31 @@ impl SpaPool {
         spa_set_pending_resilver(&self.root, &self.name, Some("replace"))
     }
 
+    /// Fault a leg (C `zpool fault <pool> <leg>` / `spa_vdev_fault`): the
+    /// leg's `FaultedBlockIo` flag is set so the next I/O on it returns
+    /// `BlockIoError::Io`, and the top's state is recomputed from its
+    /// children (C `vdev_mirror_state_change` / `vdev_raidz_state_change` /
+    /// `vdev_draid_state_change`). The pool continues to serve I/O: the
+    /// parent's row read path (RAID-Z combrec / DRAID per-group
+    /// reconstruction) serves the block from the surviving columns (the
+    /// transparent-recovery path).
+    ///
+    /// This is **not** persisted to the label (C `zpool fault`'s state is
+    /// in-memory + the label's `state` field; the label rewrite is done by
+    /// the caller via `spa_sync` if it wants it durable). A subsequent
+    /// [`Self::open`] of the same pool re-imports the leg as `Healthy`
+    /// (the label's state is unchanged) — the same C `zpool fault`
+    /// semantics (fault is a per-process runtime state).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotPermitted`] — the pool is not open;
+    /// - [`Error::InvalidArgument`] — no leaf leg named `path` in the pool.
+    pub fn fault(&mut self, path: &Path) -> OxideResult<()> {
+        let path_str = path.display().to_string();
+        self.spa.fault_leg(&path_str)
+    }
+
     /// Split the pool's two-leg mirror into two independent single-disk
     /// pools (C `zpool split` → [`Spa::vdev_split`]): the pool keeps its
     /// first leg and its identity (name, guid); the second leg is relabelled

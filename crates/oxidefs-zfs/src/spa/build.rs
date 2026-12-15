@@ -20,6 +20,43 @@ pub(super) fn new_leaf(kind: VdevKind, path: &str, guid: u64) -> OxideResult<Vde
     }
 }
 
+/// Wrap each leaf device in a [`crate::spa::executor::FaultedBlockIo`] and
+/// mint the per-leaf fault flags, all in one pass: the wrapped `devices`
+/// (same shape as the input — `Some(wrapped)` at each leaf, `None` at each
+/// non-leaf) and the `fault_flags` (one shared `Arc<AtomicBool>` per leaf,
+/// `None` at non-leaves).
+///
+/// The same `Arc<AtomicBool>` sits in both the pool's fault table
+/// ([`crate::spa::Spa::fault_flags`]) and the executor's leg list (the
+/// [`crate::spa::executor::FaultedBlockIo`] wrapper), so
+/// [`crate::spa::Spa::fault_leg`] flips the flag and the **next** I/O on
+/// that leg returns `BlockIoError::Io` — the row read path then treats the
+/// window as missing and reconstructs it from the surviving parity columns
+/// (C `vdev_raidz_reconstruct` / `vdev_draid`'s per-group reconstruction,
+/// the `opool fault` → transparent-recovery path).
+pub(super) fn wrap_devices_with_faults(
+    devices: &[Option<Arc<dyn BlockIo>>],
+) -> (Vec<Option<Arc<dyn BlockIo>>>, Vec<Option<Arc<core::sync::atomic::AtomicBool>>>) {
+    let mut wrapped = Vec::with_capacity(devices.len());
+    let mut flags = Vec::with_capacity(devices.len());
+    for d in devices {
+        match d {
+            Some(dev) => {
+                let flag = Arc::new(core::sync::atomic::AtomicBool::new(false));
+                let fbi =
+                    crate::spa::executor::FaultedBlockIo::new(Arc::clone(dev), Arc::clone(&flag));
+                wrapped.push(Some(Arc::from_concrete(Arc::new(fbi))));
+                flags.push(Some(flag));
+            }
+            None => {
+                wrapped.push(None);
+                flags.push(None);
+            }
+        }
+    }
+    (wrapped, flags)
+}
+
 /// The pool's address-space size (the DMU/DSL `vdev_size`): the smallest
 /// leaf's `psize` minus the two label regions (a mirror's is bounded by its
 /// smallest leg — C `vdev_mirror`; `None` if there is no leaf).

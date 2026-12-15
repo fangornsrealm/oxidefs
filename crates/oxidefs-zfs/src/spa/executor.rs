@@ -64,6 +64,59 @@ use crate::vdev::raidz_math::{
     generate_p, generate_pq, generate_pqr, reconstruct, RaidzRow, VDEV_RAIDZ_MAXPARITY,
 };
 
+/// A leg whose fault flag is currently set: every I/O returns
+/// `BlockIoError::Io` (C `vdev_disk_io_done`'s "faulted child" → the parent
+/// row sees `rr_missingdata` and reconstructs from the surviving columns).
+///
+/// This is the fault-injection seam for the `opool fault <pool> <leg>`
+/// path (C `zpool offline -f` / `zpool fault`, `spa_vdev_fault` → the child
+/// vdev's `vdev_state` becomes `OFFLINE`/`FAULTED` and the parent's I/O
+/// path routes around it). The flag is shared (`Arc<AtomicBool>`) between
+/// the `Spa`'s fault table and the executor's leg list, so flipping it
+/// takes effect on the next I/O without rebuilding the pool.
+pub struct FaultedBlockIo {
+    inner: Arc<dyn BlockIo>,
+    faulted: Arc<core::sync::atomic::AtomicBool>,
+}
+
+impl core::fmt::Debug for FaultedBlockIo {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("FaultedBlockIo").finish()
+    }
+}
+
+impl FaultedBlockIo {
+    /// Wrap `inner` behind the shared `faulted` flag.
+    #[must_use]
+    pub fn new(inner: Arc<dyn BlockIo>, faulted: Arc<core::sync::atomic::AtomicBool>) -> Self {
+        Self { inner, faulted }
+    }
+}
+
+impl BlockIo for FaultedBlockIo {
+    fn block_size(&self) -> usize {
+        self.inner.block_size()
+    }
+    fn read(&self, offset: u64, buf: &mut [u8]) -> Result<(), oxidefs_kernel::blockio::BlockIoError> {
+        if self.faulted.load(core::sync::atomic::Ordering::Acquire) {
+            return Err(oxidefs_kernel::blockio::BlockIoError::Io);
+        }
+        self.inner.read(offset, buf)
+    }
+    fn write(&self, offset: u64, buf: &[u8]) -> Result<(), oxidefs_kernel::blockio::BlockIoError> {
+        if self.faulted.load(core::sync::atomic::Ordering::Acquire) {
+            return Err(oxidefs_kernel::blockio::BlockIoError::Io);
+        }
+        self.inner.write(offset, buf)
+    }
+    fn flush(&self) -> Result<(), oxidefs_kernel::blockio::BlockIoError> {
+        if self.faulted.load(core::sync::atomic::Ordering::Acquire) {
+            return Err(oxidefs_kernel::blockio::BlockIoError::Io);
+        }
+        self.inner.flush()
+    }
+}
+
 /// A [`ZioExecutor`] over the pool's leaf devices (C
 /// `vdev_mirror_io_start`'s fan-out + `vdev_disk_io_start`'s offset
 /// translation) — the backend the pool's data layers ([`DslPool`]) drive.
@@ -1235,6 +1288,91 @@ impl DraidExecutor {
             out.push(layout);
         }
         Some(out)
+    }
+
+    /// The leg devices (one per draid group window position, in config
+    /// order).
+    #[must_use]
+    pub fn leaves(&self) -> &[Arc<dyn BlockIo>] {
+        &self.leaves
+    }
+
+    /// Scrub one block and self-heal (C `vdev_draid_io_done_verified`'s
+    /// repair semantics): fresh-read every group row the block spans, verify
+    /// the assembled block with `gate` (the caller's block-pointer reference
+    /// — the K7-3 raw-physical semantics); on failure find the suspect
+    /// column combination per group (C `vdev_raidz_combrec` applied per
+    /// draid group) and write the reconstructed columns back to their legs
+    /// (the repair write — raw physical bytes, C `ZIO_FLAG_IO_REPAIR |
+    /// ZIO_FLAG_SELF_HEAL`).
+    ///
+    /// Returns the `devidx` list of the legs rewritten — `Ok(vec![])` when
+    /// the block verified clean (no repair I/O). `ZioError::BadChecksum`
+    /// when no combination verifies (an unrecoverable block); `ZioError::Io`
+    /// on a device failure (parity unreadable, a missing column beyond the
+    /// budget, or a failed repair write).
+    ///
+    /// Data-column suspects only (the C math cannot take parity-column
+    /// targets) — the same documented limitation as the RAID-Z path.
+    pub fn scrub_repair(
+        &self,
+        io_offset: u64,
+        io_size: u64,
+        gate: &dyn Fn(&[u8]) -> bool,
+    ) -> Result<Vec<usize>, ZioError> {
+        let layouts = self.map_alloc(io_offset, io_size).ok_or(ZioError::Io)?;
+        // The per-row state (read fresh; missing = I/O-errored columns).
+        let mut rows: Vec<RowRead> = Vec::with_capacity(layouts.len());
+        for layout in &layouts {
+            let rr = row_read(layout, &self.leaves, self.base).ok_or(ZioError::Io)?;
+            if rr.missing.len() > layout.nparity {
+                return Err(ZioError::Io); // too many windows gone for this group
+            }
+            rows.push(rr);
+        }
+        // A clean block (C `dsl_scan_scrub_cb` clean path): every row has
+        // no missing windows **and** the assembled block verifies → zero
+        // repair I/O.
+        if rows.iter().all(|rr| rr.missing.is_empty()) {
+            let mut assembled = Vec::with_capacity(io_size as usize);
+            for rr in &rows {
+                assembled.extend_from_slice(&rr.assemble());
+            }
+            if gate(&assembled) {
+                return Ok(Vec::new());
+            }
+        }
+        // The combrec search per row (C `vdev_raidz_combrec` applied per
+        // draid group): find the suspect column combination and write the
+        // reconstructed windows back to their legs. The gate is the
+        // caller's full-block digest test; for the single-row case (the
+        // common data block) the row's window **is** the block, so the
+        // gate applies directly to the reconstructed window.
+        let mut legs_written: Vec<usize> = Vec::new();
+        for rr in &rows {
+            let layout = &rr.layout;
+            let (winner, combo) =
+                combrec(rr, &|seg, _suspects| gate(seg)).ok_or(ZioError::BadChecksum)?;
+            // The repair writes: the reconstructed suspect windows back to
+            // their legs at the mapped offsets, in window order.
+            let mut off = 0usize;
+            for c in layout.nparity..layout.ncols {
+                if combo.contains(&c) {
+                    let col = &layout.cols[c];
+                    let csz = col.size as usize;
+                    if csz == 0 {
+                        continue;
+                    }
+                    let chunk = &winner[off..off + csz];
+                    self.leaves[col.devidx]
+                        .write(self.base + col.offset, chunk)
+                        .map_err(ZioError::from_blockio_error)?;
+                    legs_written.push(col.devidx);
+                }
+                off += layout.cols[c].size as usize;
+            }
+        }
+        Ok(legs_written)
     }
 }
 

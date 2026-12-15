@@ -946,6 +946,15 @@ impl Spa {
         // the rollback obligation is over.
         rollback.disown();
 
+        // Wrap every leaf in a `FaultedBlockIo` (the `opool fault` →
+        // transparent-recovery path; see `wrap_devices_with_faults`). The
+        // label writes above already completed, so the rollback guard
+        // (which holds the raw devices) is disowned — only the executor,
+        // the `fanout_legs`, and the `Spa::devices` table need the wrapped
+        // form now, and all three share the same per-leaf fault flag as
+        // `fault_flags`.
+        let (devices, fault_flags) = super::build::wrap_devices_with_faults(&devices);
+
         // The executor's leg list is frozen here (see `Spa::fanout_legs`):
         // at create, the current table **is** the fan-out set.
         let fanout_legs: Vec<Arc<dyn BlockIo>> = devices.iter().flatten().cloned().collect();
@@ -956,6 +965,7 @@ impl Spa {
             guid: pool_guid,
             vdevs,
             devices,
+            fault_flags,
             psizes,
             txg,
             uberblock: Some(ub),

@@ -151,8 +151,23 @@ pub struct Spa {
     pub vdevs: Vec<Vdev>,
 
     /// Per-vdev leaf device (shared ownership; the pool keeps the device
-    /// alive); `None` for non-leaf entries.
+    /// alive); `None` for non-leaf entries. Each leaf device is wrapped in
+    /// a [`crate::spa::executor::FaultedBlockIo`] (see
+    /// [`Self::fault_flags`]) so the executor's leg list and this table
+    /// share the same underlying device + fault flag.
     pub devices: Vec<Option<Arc<dyn BlockIo>>>,
+
+    /// Per-leaf fault flag (C `vdev_state`'s `OFFLINE`/`FAULTED` set for a
+    /// leg via `zpool offline -f` / `zpool fault`, `spa_vdev_fault`).
+    /// `Some(flag)` for leaf entries (mirrors [`Self::devices`]); `None`
+    /// for non-leaves (tops, the root, `replacing` nodes). The flag is
+    /// shared with the executor's leg list (both hold a `FaultedBlockIo`
+    /// over the same underlying device + `Arc<AtomicBool>`), so flipping
+    /// it takes effect on the next I/O without rebuilding the pool — the
+    /// executor's read path then sees `BlockIoError::Io` from that leg and
+    /// reconstructs from parity (C `vdev_raidz_reconstruct` /
+    /// `vdev_draid`'s per-group reconstruction).
+    pub fault_flags: Vec<Option<Arc<core::sync::atomic::AtomicBool>>>,
 
     /// Per-vdev leaf size in bytes (`psize`); 0 for non-leaf entries.
     pub psizes: Vec<u64>,
@@ -232,6 +247,14 @@ enum ScanTop {
         /// The RAID-Z executor over the top's legs (layout + the parity
         /// math + the repair writes).
         exec: RaidzExecutor,
+    },
+    /// A DRAID top (VDEV-3 / P2.29): the executor's per-group read +
+    /// reconstruction + write-back is the repair path (C
+    /// `vdev_draid_io_done` → `vdev_raidz_reconstruct` applied per
+    /// group).
+    Draid {
+        /// The DRAID executor over the top's legs.
+        exec: DraidExecutor,
     },
 }
 

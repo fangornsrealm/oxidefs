@@ -1755,4 +1755,86 @@ impl Spa {
         self.catch_up_unreached_legs(fallback)?;
         Ok(())
     }
+
+    /// Fault a leg (C `zpool fault <pool> <leg>` / `spa_vdev_fault`): the
+    /// leg's state becomes `Faulted` (C `vdev_state_update`) and its
+    /// [`crate::spa::executor::FaultedBlockIo`] flag is set, so the next
+    /// I/O on that leg returns `BlockIoError::Io` — the row read path
+    /// (RAID-Z combrec / DRAID per-group reconstruction) then serves the
+    /// block from the surviving columns (the transparent-recovery path the
+    /// rebuild / spare acceptance bar exercises).
+    ///
+    /// `path` is the leg's configured path (the pool-relative or absolute
+    /// path the pool was created / imported with) — C `zpool fault`'s
+    /// `zpool_lookup_vdev` lookup. The top's state is recomputed from its
+    /// children (C `vdev_mirror_state_change` / `vdev_raidz_state_change` /
+    /// `vdev_draid_state_change`): a draid top stays `Degraded` while its
+    /// fault count is within the parity budget, `CantOpen` once past it.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotPermitted`] — the pool is not open;
+    /// - [`Error::InvalidArgument`] — no leaf leg named `path` in the pool.
+    pub fn fault_leg(&mut self, path: &str) -> OxideResult<()> {
+        if self.state != SpaState::Open {
+            return Err(Error::NotPermitted);
+        }
+        let leaf_idx = self
+            .vdevs
+            .iter()
+            .position(|v| v.children.is_empty() && v.path.as_deref() == Some(path))
+            .ok_or(Error::InvalidArgument)?;
+        let flag = self
+            .fault_flags
+            .get(leaf_idx)
+            .and_then(Option::as_ref)
+            .ok_or(Error::InvalidArgument)?;
+        // Flip the shared flag (C `vdev_state_update`'s child state change)
+        // — the executor's `FaultedBlockIo` reads this on the next I/O.
+        flag.store(true, core::sync::atomic::Ordering::Release);
+        // The vdev state (C `vdev_state`): `Faulted` + `IoFailure` aux.
+        crate::vdev::vdev_fault(&self.vdevs[leaf_idx]);
+        // The top's state recomputed from its children (C
+        // `vdev_mirror_state_change` / `vdev_raidz_state_change` /
+        // `vdev_draid_state_change`). The top is the leaf's `top` ancestor
+        // (the leaf's own `top` field, set at import — C `vd->vdev_top`).
+        let top_idx = self.vdevs[leaf_idx].top.map(|t| t.get() as usize - 1);
+        if let Some(top_idx) = top_idx {
+            // Recompute the top's state from its children (C
+            // `vdev_mirror_state_change` / `vdev_raidz_state_change` /
+            // `vdev_draid_state_change`). The state_change fns take `&[Vdev]`
+            // (owned slice) — since `Vdev` is not `Clone`, compute the
+            // result inline instead (identical logic to the pub fns).
+            let top = &self.vdevs[top_idx];
+            let children_states: Vec<crate::vdev::VdevState> = top
+                .children
+                .iter()
+                .map(|c| self.vdevs[c.get() as usize - 1].state())
+                .collect();
+            let (state, aux) = match top.kind {
+                VdevKind::Mirror => {
+                    let all_healthy = children_states.iter().all(|s| *s == crate::vdev::VdevState::Healthy);
+                    let any_usable = children_states.iter().any(|s| *s == crate::vdev::VdevState::Healthy || *s == crate::vdev::VdevState::Degraded);
+                    let s = if all_healthy { crate::vdev::VdevState::Healthy }
+                              else if any_usable { crate::vdev::VdevState::Degraded }
+                              else { crate::vdev::VdevState::Faulted };
+                    (s, crate::vdev::VdevAux::None)
+                }
+                VdevKind::Raidz | VdevKind::Draid => {
+                    let nparity = top.nparity as usize;
+                    let faulted = children_states.iter().filter(|s| **s == crate::vdev::VdevState::Faulted || **s == crate::vdev::VdevState::CantOpen).count();
+                    let degraded = children_states.iter().filter(|s| **s == crate::vdev::VdevState::Degraded).count();
+                    let s = if faulted > nparity { crate::vdev::VdevState::CantOpen }
+                              else if degraded + faulted != 0 { crate::vdev::VdevState::Degraded }
+                              else { crate::vdev::VdevState::Healthy };
+                    let a = if s == crate::vdev::VdevState::CantOpen { crate::vdev::VdevAux::NoReplicas } else { crate::vdev::VdevAux::None };
+                    (s, a)
+                }
+                _ => (top.state(), top.r#dyn().aux),
+            };
+            // Re-set the top's state (C `vdev_state_update` for the top).
+            self.vdevs[top_idx].set_state(state, aux, 0);
+        }
+        Ok(())
+    }
 }

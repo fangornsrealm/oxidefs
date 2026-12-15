@@ -586,6 +586,12 @@ impl Spa {
         } = setup;
 
         let top_idx = vdevs[0].children[0].get() as usize - 1;
+        // Wrap every leaf in a `FaultedBlockIo` (the `opool fault` →
+        // transparent-recovery path; see `wrap_devices_with_faults`).
+        // Every downstream use of `devices` (the executor legs, the
+        // `fanout_legs` list, the `Spa::devices` table) then shares the
+        // same per-leaf fault flag as `fault_flags`.
+        let (devices, fault_flags) = super::build::wrap_devices_with_faults(&devices);
         let legs: Vec<Arc<dyn BlockIo>> = devices.iter().flatten().cloned().collect();
         let c_root = crate::io::blkptr::BlkPtr::from_raw(blkptr_raw_from_bytes(&ub.ub_rootbp));
         let mut dsl = match DslPool::open(
@@ -712,6 +718,7 @@ impl Spa {
             guid: pool_guid,
             vdevs,
             devices,
+            fault_flags,
             psizes,
             txg,
             uberblock: Some(ub),

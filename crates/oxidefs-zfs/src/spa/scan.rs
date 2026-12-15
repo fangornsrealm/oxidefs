@@ -47,6 +47,10 @@ pub(crate) fn scan_block_step(
             let (outcome, bad) = scrub_block_raidz(exec, txg, bm, bp, scan);
             (outcome, if bad.is_empty() { None } else { Some((i, bad)) })
         }
+        ScanTop::Draid { exec } => {
+            let (outcome, bad) = crate::dsl::scrub::scrub_block_draid(exec, txg, bm, bp, scan);
+            (outcome, if bad.is_empty() { None } else { Some((i, bad)) })
+        }
     }
 }
 
@@ -108,6 +112,7 @@ impl Spa {
             .map(|t| match t {
                 ScanTop::Mirror { legs } => legs.len(),
                 ScanTop::Raidz { exec } => exec.leaves().len(),
+                ScanTop::Draid { exec } => exec.leaves().len(),
             })
             .sum();
         if total_legs == 0 {
@@ -194,6 +199,7 @@ impl Spa {
             .map(|t| match t {
                 ScanTop::Mirror { legs } => legs.len(),
                 ScanTop::Raidz { exec } => exec.leaves().len(),
+                ScanTop::Draid { exec } => exec.leaves().len(),
             })
             .sum();
         if total_legs == 0 {
@@ -585,6 +591,27 @@ impl Spa {
                         VDEV_LABEL_START_SIZE,
                     ),
                 });
+            } else if self.vdevs[top_idx].kind == VdevKind::Draid {
+                // DRAID top (VDEV-3): the executor reads each group row's data
+                // windows fresh and reconstructs any missing window from that
+                // row's parity (C `vdev_raidz_reconstruct` applied per draid
+                // group), so a leg whose fault flag is set is treated as
+                // missing by the row read path and the scrub repairs the
+                // region from the surviving columns.
+                let top = &self.vdevs[top_idx];
+                let ashift = top.ashift() as u32;
+                match crate::spa::executor::DraidExecutor::new(
+                    legs.clone(),
+                    ashift,
+                    VDEV_LABEL_START_SIZE,
+                    top.ndata as u64,
+                    top.nparity as u64,
+                    top.nspares as u64,
+                    top.ngroups as u64,
+                ) {
+                    Some(exec) => tops.push(ScanTop::Draid { exec }),
+                    None => tops.push(ScanTop::Mirror { legs }),
+                }
             } else {
                 tops.push(ScanTop::Mirror { legs });
             }
