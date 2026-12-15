@@ -75,8 +75,8 @@
 //!
 //! `zstd-pure-rs` is GPL-2.0-only, a port of the GPL-2.0-only C libzstd. That
 //! is compatible with (and the same license as) the OpenZFS code this crate
-//! mirrors, so inlining the decompressor introduces no new licensing
-//! constraint.
+//! mirrors, so inlining the compressor and decompressor introduces no new
+//! licensing constraint.
 
 #![allow(
     // rustc lints (bare names)

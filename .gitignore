@@ -13,6 +13,10 @@ tools/parity/
 zfs-2.4.4
 zfs-2.4.4/*
 zfs-2.4.4/.github/*
+kernel/freebsd-src-15.0
+kernel/freebsd-src-15.0/*
+kernel/oxidefs-kmodule-freebsd/build
+kernel/oxidefs-kmodule-freebsd/build/*
 scratch/*
 !scratch/README.md
 
