@@ -1294,7 +1294,7 @@ pub fn vdev_config_generate(
     config.set_u64("guid", leg_guid);
     config.set_u64("vdev_children", root.children.len() as u64);
     config.set_nvlist("vdev_tree", tree);
-    config.set_nvlist("features_for_read", label_features());
+    config.set_nvlist("features_for_read", label_features(vdevs.iter().any(|v| v.kind == super::VdevKind::Draid)));
 
     config
 }
@@ -1343,7 +1343,7 @@ pub fn vdev_mos_config_generate(
         "vdev_tree",
         node_config(vdevs, 0, 0, create_txg, metaslab_array, Some(vdev_zaps)),
     );
-    config.set_nvlist("features_for_read", label_features());
+    config.set_nvlist("features_for_read", label_features(vdevs.iter().any(|v| v.kind == super::VdevKind::Draid)));
 
     config
 }
@@ -1370,10 +1370,21 @@ pub(crate) fn system_hostname() -> alloc::string::String {
 /// (OpenZFS `spa_label_features`, activated on enable at create time):
 /// the same three booleans the oracle kernel stamps, in the same order
 /// (verified byte-for-byte on `tank`, `freshpool`, and a fresh 64 MiB pool).
-fn label_features() -> Nvlist {
+///
+/// `has_draid` (a C 2.4.5 pool that has a draid top) adds the
+/// `org.openzfs:draid` feature — C `spa_feature_incr(spa, SPA_FEATURE_DRAID, tx)`
+/// (spa.c:7337) activates it when a draid vdev is present, and a C
+/// `zpool import` of a pool whose top is `type: draid` REFUSES without it
+/// (`vdev.c:906` returns `ENOTSUP` → "insufficient replicas"). The feature
+/// is therefore REQUIRED on any pool that stores a draid top; the C order
+/// (zdb dump) places it after `embedded_data`, before `vdev_zaps_v2`.
+fn label_features(has_draid: bool) -> Nvlist {
     let mut feats = Nvlist::new();
     feats.set_bool("com.delphix:hole_birth", true);
     feats.set_bool("com.delphix:embedded_data", true);
+    if has_draid {
+        feats.set_bool("org.openzfs:draid", true);
+    }
     feats.set_bool("com.klarasystems:vdev_zaps_v2", true);
     feats
 }
