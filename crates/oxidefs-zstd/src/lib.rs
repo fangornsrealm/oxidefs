@@ -1,47 +1,56 @@
-//! # In-crate zstd decompressor (`no_std` + `alloc`)
-//!
-//! Phase 1 of the zstd no_std port: the **decompressor only**.
+//! # In-crate zstd codec (`no_std` + `alloc`)
 //!
 //! This module is a faithful in-crate port of the pure-Rust zstd
-//! *decompression* half of [`zstd-pure-rs`](https://crates.io/crates/zstd-pure-rs)
-//! v0.1.2 (itself a port of the C libzstd decompressor). It is inlined here
-//! — mirroring how `gzip`/DEFLATE, `zle`, and `lzjb` are implemented in
-//! [`super::compress`] — so the kernel module (`no_std`) can read OpenZFS
-//! zstd blocks **without linking `std`**. `zstd-pure-rs` is std-only
-//! (`compile_error!` without its `std` feature; uses `std::thread::local` /
-//! `OnceLock` / `Vec`), so we cannot simply add a `no_std` feature to it and
-//! keep it as an external dependency for the kernel build; inlining the
-//! decompressor and stripping its `std`-only parts is the path that keeps the
-//! crate's §5 "does it use std anyway?" guard honest.
+//! **compressor and decompressor** of
+//! [`zstd-pure-rs`](https://crates.io/crates/zstd-pure-rs)
+//! v0.1.2 (itself a port of the C libzstd). It is inlined here — mirroring
+//! how the `gzip`/DEFLATE, `zle`, and `lzjb` codecs are implemented in the
+//! consumer crate (`oxidefs_zfs::compress`) — so the kernel module
+//! (`no_std`) can read **and** write OpenZFS zstd blocks **without linking
+//! `std`**. `zstd-pure-rs` is
+//! std-only (`compile_error!` without its `std` feature; uses
+//! `std::thread::local` / `OnceLock` / `Vec`), so we cannot simply add a
+//! `no_std` feature to it and keep it as an external dependency for the
+//! kernel build; inlining the codec and stripping its `std`-only parts is
+//! the path that keeps the crate's §5 "does it use std anyway?" guard honest.
+//!
+//! The port was built in two phases — the *decompressor* first (so the
+//! `no_std` kernel build could read real OpenZFS zstd blocks), then the
+//! single-threaded *compressor* — and both halves are now present in-tree.
 //!
 //! ## Layout
 //!
-//! The upstream `common/` and `decompress/` sources (the minimal closure
-//! needed for `ZSTD_decompress`) are inlined as submodules of this module,
-//! one file each, under [`common`] and [`decompress`]:
+//! The upstream `common/`, `decompress/`, and `compress/` sources are
+//! inlined as submodules of this module, one file each, under [`common`],
+//! [`decompress`], and [`compress`]:
 //!
 //! - [`common`] — bit utilities, the bitstream reader, FSE / HUF entropy
-//!   decoding, error codes, `xxh` (frame-header checksum), and the shared
+//!   codecs, error codes, `xxh` (frame-header checksum), and the shared
 //!   ZSTD constants.
 //! - [`decompress`] — `ZSTD_DCtx` (the decompression context), frame-header
-//!   parsing, and the block / sequence executor (the actual data path).
+//!   parsing, and the block / sequence executor (the read data path).
+//! - [`compress`] — `ZSTD_CCtx` (the compression context), the matchers
+//!   (`fast` / `double_fast` / `lazy` / `opt` / `ldm`), FSE / HUF
+//!   encoding, sequence encoding, and the one-shot / streaming entry
+//!   points (the write data path).
 //!
-//! The inlined files were lifted verbatim from `zstd-pure-rs` v0.1.2; the
-//! `crate::common::*` / `crate::decompress::*` path prefixes they use have
-//! been re-rooted to `crate::common::*` / `crate::decompress::*`
-//! so they resolve against this module. The one upstream `std`-only artifact
-//! in the decompressor (a `std::sync::OnceLock`-cached FSE table) has been
-//! replaced with a per-context owned table, which is what ZFS wants anyway
-//! (it builds a fresh context per block).
+//! The inlined files were lifted from `zstd-pure-rs` v0.1.2; the
+//! `crate::common::*` / `crate::decompress::*` / `crate::compress::*` path
+//! prefixes they use have been re-rooted to `crate::common::*` /
+//! `crate::decompress::*` / `crate::compress::*` so they resolve against
+//! this module. The one upstream `std`-only artifact in the decompressor
+//! (a `std::sync::OnceLock`-cached FSE table) has been replaced with a
+//! per-context owned table, which is what ZFS wants anyway (it builds a
+//! fresh context per block).
 //!
 //! ## Public surface
 //!
-//! The key one-shot and inspection entry points are re-exported at the top of
-//! this module so callers can write `oxidefs_zfs::zstd::ZSTD_decompress(...)`
-//! directly:
+//! The key one-shot entry points are re-exported at the top of this module so
+//! callers can write `oxidefs_zfs::zstd::ZSTD_compress(...)` /
+//! `ZSTD_decompress(...)` directly:
 //!
 //! ```ignore
-//! use oxidefs_zfs::zstd::{ZSTD_decompress, ZSTD_isError, ZSTD_DCtx};
+//! use oxidefs_zfs::zstd::{ZSTD_compress, ZSTD_decompress, ZSTD_isError};
 //!
 //! // `src` is a *magic-prefixed* zstd1 stream (ZFS prepends the 4 magic
 //! // bytes, because on disk the frame is `ZSTD_f_zstd1_magicless`).
@@ -50,18 +59,17 @@
 //! assert!(!ZSTD_isError(n));
 //! ```
 //!
-//! The full API (streaming, dictionary, frame-header inspection, …) is
-//! available through the public [`common`] and [`decompress`] submodules.
+//! The full API (streaming, dictionary, frame-header inspection, the
+//! `ZSTD_CCtx` / `ZSTD_DCtx` stateful paths, …) is available through the
+//! public [`common`], [`decompress`], and [`compress`] submodules.
 //!
-//! ## What is intentionally NOT here (yet)
+//! ## What is intentionally NOT here
 //!
-//! - **The compressor.** `zstd_compress` in [`super::compress`] still uses the
-//!   std-only `zstd-pure-rs` backend behind the opt-in `zstd` feature (the
-//!   kernel never compresses, so the compressor does not block the `no_std`
-//!   build). Phase 2 inlines the single-threaded compressor and drops the
-//!   external dependency entirely.
-//! - **`dict_builder`** and the **multi-threaded** path — neither is used by
-//!   ZFS and both are `std`/`alloc`-heavy, so they are not inlined.
+//! - **`dict_builder`** — building a dictionary from a corpus; ZFS never
+//!   builds one and it is `std`/`alloc`-heavy, so it is not inlined.
+//! - **The multi-threaded (`mt`) path** — `zstdmt_compress` + `rayon`; not
+//!   used by ZFS and `std`-heavy. It exists behind the opt-in `mt` feature
+//!   for the std build but is never enabled in the `no_std` kernel build.
 //!
 //! ## License
 //!

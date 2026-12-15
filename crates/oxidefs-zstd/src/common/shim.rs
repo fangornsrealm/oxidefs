@@ -4,15 +4,17 @@
 //! `compress/zstd_compress.rs` that the decompressor also references (the
 //! `ZSTD_DCtx` struct carries a `ZSTD_customMem` field, a
 //! `ZSTD_forceIgnoreChecksum_e` flag, and a header buffer sized by
-//! `ZSTD_FRAMEHEADERSIZE_MAX`). Because Phase 1 inlines only the decompressor,
-//! we provide minimal, `no_std`-compatible definitions of those three types
-//! here so the decompressor compiles without pulling in the (much larger)
-//! compressor module.
+//! `ZSTD_FRAMEHEADERSIZE_MAX`). To keep the decompressor's dependency graph
+//! flat (and avoid a `common` → `compress` module cycle), we provide
+//! minimal, `no_std`-compatible definitions of those three types here instead
+//! of reaching into the compressor module.
 //!
 //! These definitions are byte-for-byte compatible with the upstream types:
-//! same field order, same derives, same discriminants. When Phase 2 inlines
-//! the single-threaded compressor, this file can be replaced by re-exporting
-//! from the inlined compressor module.
+//! same field order, same derives, same discriminants. The inlined
+//! compressor ([`crate::compress::zstd_compress`]) also carries its own
+//! copies of the same types (lifted verbatim upstream); the two are
+//! structurally identical and are used independently by their respective
+//! sides, so there is no cross-reference between them.
 
 #[cfg(feature = "no_std")]
 use alloc::{boxed::Box, vec::Vec};

@@ -1,10 +1,9 @@
 # Open Points in order of priority
 
 - implement FreeBSD kernel driver
-- implement fully functional Linux kernel module
-- implement Zstd compress as no_std pure rust code and remove the feature using external code
 - implement missing VDEV types
 
 - implemnet AnyRAID
+- implement Raidz Expansion
 - implement DRAID
 - implement odb command line tool
