@@ -106,7 +106,9 @@ use crate::vdev::{
     VDEV_LABEL_START_SIZE,
 };
 
-pub use executor::{LegExecutor, PoolExecutor, RaidzExecutor, TopRouter};
+pub use executor::{
+    DraidExecutor, LegExecutor, PoolExecutor, RaidzExecutor, TopRouter,
+};
 
 /// Wall-clock seconds from nanoseconds (the `ub_timestamp` unit).
 const NANOS_PER_SEC: u64 = 1_000_000_000;

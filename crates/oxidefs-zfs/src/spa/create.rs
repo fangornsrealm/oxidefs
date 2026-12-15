@@ -33,6 +33,71 @@ impl Spa {
         Self::create_impl(name, leaves, nparity, time, entropy)
     }
 
+    /// Create a new DRAID pool over `leaves` with the given geometry
+    /// (C `zpool create draid[<parity>][:<data><d|D>]`).
+    ///
+    /// `ndata` + `nparity` form one redundancy group of width `groupwidth`;
+    /// `nspares` distributed spares are additional legs (parsed + validated,
+    /// not activated — the plan's explicit MVP out-of-scope); `ngroups` is
+    /// the group count per slice (C's divisibility gates apply). The pool
+    /// needs at least `ndata + nparity + nspares` legs and a fixed map for
+    /// the total child count (C `vdev_draid_lookup_map`).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] — the geometry fails C
+    /// `vdev_draid_init`'s gates (parity outside `1..=3`, `ndata == 0`,
+    /// children < ndata+nparity+nspares, no map for the child count,
+    /// `ngroups` misaligned);
+    /// plus [`Self::create`]'s errors.
+    pub fn create_draid(
+        name: &str,
+        leaves: Vec<(String, VdevKind, Arc<dyn BlockIo>, u64)>,
+        ndata: u8,
+        nparity: u8,
+        nspares: u8,
+        ngroups: u8,
+        time: &dyn TimeSource,
+        entropy: Arc<dyn EntropySource>,
+    ) -> OxideResult<Box<Spa>> {
+        // C `vdev_draid_init` gates (vdev_draid.c:2224): `nparity == 0 ||
+        // nparity > MAXPARITY`, `ndata == 0`, `nspares > 100 ||
+        // nspares > children - (ndata + nparity)`, `ngroups == 0 ||
+        // ngroups > MAX_CHILDREN`, `children < ndata + nparity + nspares`,
+        // and a map must exist for the child count (`vdev_draid_lookup_map`).
+        let max = crate::vdev::draid_types::VDEV_DRAID_MAXPARITY as u8;
+        let children = leaves.len();
+        if nparity < 1
+            || nparity > max
+            || ndata == 0
+            || ngroups < 1
+            || ngroups > children as u8
+            || children < (ndata + nparity + nspares) as usize
+            || crate::vdev::draid_types::lookup_map(children as u64).is_none()
+        {
+            return Err(Error::InvalidArgument);
+        }
+        // The C `build_config`'s divisibility gates: a draid with spares
+        // (ndisks < groupwidth + spares) may have no valid `ngroups` for
+        // its child count, so we reject here rather than in the create
+        // phase (a `NoSpaceLeft` would mislead).
+        if crate::vdev::draid_types::build_config(
+            ndata as u64,
+            nparity as u64,
+            nspares as u64,
+            ngroups as u64,
+            children as u64,
+        )
+        .is_none()
+        {
+            return Err(Error::InvalidArgument);
+        }
+        // Build the vdev table (root → draid → legs) with the draid keys
+        // set, then run the shared phase-2 (DSL + labels).
+        let setup = Self::create_setup_draid(name, leaves, ndata, nparity, nspares, ngroups, time, &entropy)?;
+        Self::create_dsl_and_labels(setup, entropy)
+    }
+
     /// Create a new pool over `leaves` (each `(path, kind, device, psize)`).
     ///
     /// Each leaf kind must be [`VdevKind::Disk`] or [`VdevKind::File`]; one
@@ -367,6 +432,149 @@ impl Spa {
         }
     }
 
+    /// The DRAID create phase-1 setup (C `vdev_draid_init` + `vdev_draid_open`
+    /// at create time): build the vdev table (root → draid → legs), set the
+    /// draid keys (`ndata` / `nparity` / `nspares` / `ngroups`), open the
+    /// vdevs (children before parents), propagate ashift/asize, and run the
+    /// duplicate-leg and in-use checks.
+    ///
+    /// Mirrors [`Self::create_setup`] for the parity>0 path, except:
+    /// * the top is a `draid` (not a `raidz`) with its own draid keys,
+    /// * `nspares` is parsed but not activated (the plan's explicit
+    ///   MVP out-of-scope),
+    /// * the legs keep the user's config order (C `zpool create draid`
+    ///   does not re-order the legs — the executor's permutation map
+    ///   handles the window→leg mapping).
+    #[inline(never)]
+    fn create_setup_draid(
+        name: &str,
+        leaves: Vec<(String, VdevKind, Arc<dyn BlockIo>, u64)>,
+        ndata: u8,
+        nparity: u8,
+        nspares: u8,
+        ngroups: u8,
+        time: &dyn TimeSource,
+        entropy: &Arc<dyn EntropySource>,
+    ) -> OxideResult<CreateSetup> {
+        if name.is_empty() || leaves.is_empty() {
+            return Err(Error::InvalidArgument);
+        }
+        for (_, kind, _, _) in &leaves {
+            if !matches!(kind, VdevKind::Disk | VdevKind::File) {
+                return Err(Error::NotSupported);
+            }
+        }
+
+        let pool_guid = random_guid(entropy);
+        let Ok(top_id) = NonZeroU64::try_from(2) else {
+            return Err(Error::InvalidArgument);
+        };
+        let Ok(root_id) = NonZeroU64::try_from(1) else {
+            return Err(Error::InvalidArgument);
+        };
+
+        let mut vdevs: Vec<Vdev> = Vec::new();
+        let mut devices: Vec<Option<Arc<dyn BlockIo>>> = Vec::new();
+        let mut psizes: Vec<u64> = Vec::new();
+
+        let mut root = Vdev::new_root()?;
+        root.guid = pool_guid;
+        vdevs.push(root);
+        devices.push(None);
+        psizes.push(0);
+
+        let mut draid = crate::vdev::draid::draid_new(None, random_guid(entropy))?;
+        draid.ndata = ndata;
+        draid.nparity = nparity;
+        draid.nspares = nspares;
+        draid.ngroups = ngroups;
+        draid.top = Some(top_id);
+        draid.parent = Some(root_id);
+        vdevs.push(draid);
+        devices.push(None);
+        psizes.push(0);
+
+        for (path, kind, dev, psize) in &leaves {
+            let mut leaf = new_leaf(*kind, path, random_guid(entropy))?;
+            leaf.top = Some(top_id);
+            leaf.parent = Some(top_id);
+            vdevs.push(leaf);
+            devices.push(Some(Arc::clone(dev)));
+            psizes.push(*psize);
+        }
+
+        let draid_idx = top_id.get() as usize - 1;
+        let mut children = Vec::with_capacity(vdevs.len() - draid_idx - 1);
+        for i in draid_idx + 1..vdevs.len() {
+            let Some(id) = NonZeroU64::new(i.saturating_add(1) as u64) else {
+                return Err(Error::InvalidArgument);
+            };
+            children.push(id);
+        }
+        vdevs[draid_idx].children = children;
+        vdevs[0].children = vec![top_id];
+
+        for i in (0..vdevs.len()).rev() {
+            let mut sum = vdevs[i].guid;
+            for &c in &vdevs[i].children {
+                sum = sum.wrapping_add(vdevs[c.get() as usize - 1].guid_sum);
+            }
+            vdevs[i].guid_sum = sum;
+        }
+
+        for i in (0..vdevs.len()).rev() {
+            vdev_open(&vdevs[i], psizes[i])?;
+        }
+        propagate_ashift(&vdevs);
+        propagate_asize(&vdevs);
+
+        let txg = Arc::new(Mutex::new(TxgManager::new(name)));
+        let txg_number = txg.lock().open().lock().number;
+
+        let mut ub = Uberblock::new();
+        ub.ub_version = crate::vdev::label::SPA_VERSION;
+        ub.update(
+            txg_number,
+            vdevs[0].guid_sum,
+            time.wallclock_ns() / NANOS_PER_SEC,
+            0,
+            false,
+        );
+
+        let legs_arcs: Vec<&Arc<dyn BlockIo>> = devices.iter().flatten().collect();
+        for i in 0..legs_arcs.len() {
+            for j in (i + 1)..legs_arcs.len() {
+                if Arc::ptr_eq(legs_arcs[i], legs_arcs[j]) {
+                    return Err(Error::AlreadyExists);
+                }
+            }
+        }
+
+        for i in 0..vdevs.len() {
+            if let Some(dev) = &devices[i] {
+                if vdev_label_read_best_config(dev.as_ref(), psizes[i])
+                    .map_err(zio_err)?
+                    .is_some()
+                {
+                    return Err(Error::AlreadyExists);
+                }
+            }
+        }
+
+        let now = time.wallclock_ns() / NANOS_PER_SEC;
+        Ok(CreateSetup {
+            name: name.to_string(),
+            pool_guid,
+            vdevs,
+            devices,
+            psizes,
+            txg,
+            txg_number,
+            uberblock: ub,
+            now,
+        })
+    }
+
     /// The create phase-2 body (C `dsl_pool_create` + `dsl_sync_task_sync`).
     /// The 15.18 seam dispatches this onto the second kworker (see
     /// [`Self::create_dsl_and_labels`] for the 17:46 live-bluescreen
@@ -449,12 +657,20 @@ impl Spa {
         // first, the identity last (PLAN §7.4).
         let top_idx = vdevs[0].children[0].get() as usize - 1;
         let is_raidz = vdevs[top_idx].kind == VdevKind::Raidz;
+        let is_draid = vdevs[top_idx].kind == VdevKind::Draid;
         let data_region_size = if is_raidz {
             // A RAID-Z's pool address space is its **data capacity** (C
             // `vdev_raidz_asize_to_psize` over the top's `asize`): the
             // allocatable bytes, parity excluded — the DMU must not hand out
             // more data than the data legs hold.
             crate::vdev::raidz::raidz_asize_to_psize(&vdevs[top_idx], vdevs[top_idx].asize())
+        } else if is_draid {
+            // A DRAID's pool address space is its **data capacity** (C
+            // `vdev_draid_asize_to_psize` over the top's `asize`): the
+            // allocatable bytes, parity excluded — the DMU must not hand out
+            // more data than the data legs hold (the same invariant as
+            // RAID-Z, per C's `asize_to_psize((asize / groupwidth) * ndata)`).
+            crate::vdev::draid::draid_asize_to_psize(&vdevs[top_idx], vdevs[top_idx].asize())
         } else {
             data_region_size_of(&psizes).unwrap_or(0)
         };
@@ -462,12 +678,13 @@ impl Spa {
             return Err(Error::NoSpaceLeft); // the leaf is too small for the pool
         }
         // The space-map / allocator offset space is the top's **full asize**
-        // (C `vdev_raidz_map_alloc` indexes legs by asize rows across all
-        // columns — parity included; the metaslab covers `vd->vdev_asize`),
-        // decoupled from the reported pool size (the data capacity above).
-        // `data_region_size` is passed through unchanged for non-RAID-Z tops
-        // (C `vdev_default_asize`: asize == psize).
-        let space_asize = if is_raidz {
+        // (C `vdev_raidz_map_alloc` / `vdev_draid_map_alloc` index legs by
+        // asize rows across all columns — parity included; the metaslab
+        // covers `vd->vdev_asize`), decoupled from the reported pool size
+        // (the data capacity above). `data_region_size` is passed through
+        // unchanged for non-parity tops (C `vdev_default_asize`: asize ==
+        // psize).
+        let space_asize = if is_raidz || is_draid {
             vdevs[top_idx].asize()
         } else {
             data_region_size
@@ -476,10 +693,24 @@ impl Spa {
         // metaslab layer): a block reserves its data sectors plus its rows'
         // parity sectors — what keeps two adjacent asize blocks from aliasing
         // the same leg region. Non-RAID-Z tops reserve psize 1:1.
-        let raidz_scale = is_raidz.then(|| crate::vdev::raidz::RaidzScale {
+        // A DRAID top reserves exactly the same shape as a RAID-Z of its
+        // group width (`ndata + nparity`): the block's data sectors rounded
+        // up to full data columns, plus one parity sector per data column,
+        // rounded up to the group width. A DRAID top selects the DRAID
+        // reservation form (C `vdev_draid_psize_to_asize`): `draid = Some(ndata)`
+        // is what keeps two adjacent blocks on disjoint physical rows — the
+        // RAID-Z `nparity+1`-rounding is too narrow for the DRAID row stride
+        // and would let the DMU hand two dnodes to the same physical row
+        // (the `dn_extra_slots` garbage read-back on import).
+        let raidz_scale = (is_raidz || is_draid).then(|| crate::vdev::raidz::RaidzScale {
             ashift: vdevs[top_idx].ashift() as u64,
             nparity: vdevs[top_idx].nparity as u64,
-            ncols: vdevs[top_idx].children.len() as u64,
+            ncols: if is_draid {
+                (vdevs[top_idx].ndata + vdevs[top_idx].nparity) as u64
+            } else {
+                vdevs[top_idx].children.len() as u64
+            },
+            draid: is_draid.then_some(vdevs[top_idx].ndata as u64),
         });
         let arc_target = default_arc_target(data_region_size);
         let legs: Vec<Arc<dyn BlockIo>> = devices.iter().flatten().cloned().collect();

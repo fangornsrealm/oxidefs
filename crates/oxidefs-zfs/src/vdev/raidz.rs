@@ -50,6 +50,9 @@ pub fn raidz_new(path: Option<&str>, guid: u64) -> OxideResult<Vdev> {
         parent: None,
         children: Vec::new(),
         nparity: 0,
+        ndata: 0,
+        nspares: 0,
+        ngroups: 1,
         noalloc: false,
         ms_array: None,
         ms_shift: None,
@@ -162,9 +165,27 @@ pub fn raidz_asize_to_psize(vdev: &Vdev, asize: u64) -> u64 {
     psize << ashift
 }
 
-/// A RAID-Z top's geometry for psize→asize reservation (C
-/// `vdev_raidz_psize_to_asize`): the sector shift, the parity column count,
-/// and the **total** column count (parity + data).
+/// A parity top's geometry for psize→asize reservation: the sector shift, the
+/// parity column count, the **total** column count (parity + data), and an
+/// optional DRAID marker.
+///
+/// # DRAID reservation (C `vdev_draid_psize_to_asize`)
+///
+/// A DRAID top's rows are `groupwidth` (= `ndata + nparity`) sectors wide, and
+/// `map_alloc` strides a block's data footprint at **`rows × groupwidth`**
+/// sectors (`rows = ceil(data_sectors / ndata)`). The block's asize must be
+/// reserved at *exactly* that stride, or two adjacent allocations land on the
+/// **same physical row** and clobber each other (the `dn_extra_slots` garbage
+/// on the dnode-array read-back). C reserves:
+///
+/// ```text
+/// asize = (ceil(psize / (ndata << ashift)) * groupwidth) << ashift
+/// ```
+///
+/// which is the DRAID form selected when [`Self::draid`] is set. The plain
+/// (RAID-Z) form uses the narrower `nparity+1`-rounding below — valid only for
+/// a RAID-Z top, whose `map_alloc` strides at `nparity+1` sectors per data
+/// sector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RaidzScale {
     /// The sector shift (byte-count log2 of one sector).
@@ -172,16 +193,38 @@ pub struct RaidzScale {
     /// The parity column count (C `vd_nparity`), `1..=3`.
     pub nparity: u64,
     /// The total column count (C `vdev_raidz_get_logical_width`), `> nparity`.
+    /// For a DRAID top this is the **group width** (`ndata + nparity`).
     pub ncols: u64,
+    /// `Some(ndata)` when the top is a DRAID (selects the DRAID reservation
+    /// form above); `None` for a RAID-Z top.
+    pub draid: Option<u64>,
 }
 
 impl RaidzScale {
     /// The asize (bytes) a psize (bytes) block occupies on this top (C
-    /// `vdev_raidz_psize_to_asize`); the identity for a degenerate geometry.
+    /// `vdev_raidz_psize_to_asize` / `vdev_draid_psize_to_asize`); the
+    /// identity for a degenerate geometry.
     #[must_use]
     pub fn psize_to_asize(&self, psize: u64) -> u64 {
+        if let Some(ndata) = self.draid {
+            return draid_psize_to_asize_geom(self.ashift, ndata, self.ncols, psize);
+        }
         raidz_psize_to_asize_geom(self.ashift, self.nparity, self.ncols, psize)
     }
+}
+
+/// The DRAID psize→asize reservation (C `vdev_draid_psize_to_asize`,
+/// vdev_draid.c): a block's data spans `ceil(data_sectors / ndata)` rows, each
+/// `groupwidth` (= `ncols`) sectors wide — the exact stride the DRAID
+/// `map_alloc` uses, which is what keeps two adjacent blocks on disjoint
+/// physical rows.
+#[must_use]
+pub fn draid_psize_to_asize_geom(ashift: u64, ndata: u64, groupwidth: u64, psize: u64) -> u64 {
+    if ndata == 0 || groupwidth == 0 || psize == 0 {
+        return psize;
+    }
+    let rows = ((psize - 1) / (ndata << ashift)) + 1;
+    (rows * groupwidth) << ashift
 }
 
 /// Convert a RAID-Z psize (bytes) to the asize (bytes) it occupies, from the
@@ -219,6 +262,7 @@ pub fn raidz_psize_to_asize(vdev: &Vdev, psize: u64) -> u64 {
         ashift: vdev.ashift() as u64,
         nparity: vdev.nparity as u64,
         ncols: vdev.children.len() as u64,
+        draid: None,
     }
     .psize_to_asize(psize)
 }
@@ -440,6 +484,56 @@ mod tests {
         let psize = 1u64 << 9; // one sector
         let asize = raidz_psize_to_asize(&v, psize);
         assert_eq!(asize, 2u64 << 9);
+    }
+
+    #[test]
+    fn draid_psize_to_asize_reserves_a_full_row() {
+        // C `vdev_draid_psize_to_asize` (vdev_draid.c): a block's data spans
+        // `ceil(data_sectors / ndata)` rows, each `groupwidth` sectors wide.
+        // With ndata=4, groupwidth=5, ashift=9, a 512-byte (1-sector) block
+        // reserves a full row: (1 * 5) << 9 = 2560 asize — *not* the RAID-Z
+        // `nparity+1` rounding (1024), which would be too narrow.
+        let asize = draid_psize_to_asize_geom(9, /*ndata*/ 4, /*groupwidth*/ 5, 512);
+        assert_eq!(asize, 2560);
+    }
+
+    #[test]
+    fn draid_reservation_keeps_adjacent_dnodes_on_disjoint_rows() {
+        // The regression the draid pool create hit: the DMU reserves each
+        // block's asize, and the DRAID executor's `map_alloc` strides a
+        // block's data at `rows × groupwidth` sectors. If the reservation
+        // step (RaidzScale) is narrower than that stride, two adjacent
+        // allocations land on the *same physical row* and clobber each other
+        // (garbage `dn_extra_slots` on the dnode-array read-back →
+        // `load_dnode` refuses it → `NotSupported`). This pins the
+        // DRAID-scale reservation so the dnode at asize `2560` (the next
+        // dnode after the one at 0) lands on physical row 1, not row 0.
+        let scale = RaidzScale {
+            ashift: 9,
+            nparity: 1,
+            ncols: 5,
+            draid: Some(4), // ndata
+        };
+        let step = scale.psize_to_asize(512);
+        assert_eq!(step, 2560, "a 512-byte dnode reserves a full DRAID row");
+        // The second dnode's asize (0 + step) must be a fresh row: with
+        // ndata=4 the row stride is groupwidth=5 sectors, so asize 2560
+        // (5 sectors in) is the first offset on row 1 — disjoint from the
+        // 512-byte footprint of the dnode at asize 0 (row 0).
+        assert_eq!(step % (5 << 9), 0, "the step is a whole DRAID row");
+        assert!(step > 512, "the step strictly exceeds the block's own size");
+    }
+
+    #[test]
+    fn draid_scale_selects_draid_form_and_raidz_does_not() {
+        // The `draid` marker must not change a RAID-Z top's reservation.
+        let raidz = RaidzScale { ashift: 9, nparity: 1, ncols: 3, draid: None };
+        let draid = RaidzScale { ashift: 9, nparity: 1, ncols: 5, draid: Some(4) };
+        // RAID-Z1 of 3 columns: a 1-sector block reserves 2 sectors.
+        assert_eq!(raidz.psize_to_asize(512), 2 << 9);
+        // DRAID of groupwidth 5 / ndata 4: the same 1-sector block reserves
+        // a full row (5 sectors) — the wider stride.
+        assert_eq!(draid.psize_to_asize(512), 5 << 9);
     }
 
     #[test]

@@ -135,9 +135,25 @@ enum Command {
         #[arg(long)]
         raidz: bool,
 
-        /// raidz parity level (1–3; default 1).
+        /// Treat all paths as a single draid vdev.
+        #[arg(long)]
+        draid: bool,
+
+        /// raidz/draid parity level (1–3; default 1).
         #[arg(long, value_name = "N", default_value_t = 1)]
         parity: u8,
+
+        /// draid data-column count (default = devices − parity).
+        #[arg(long, value_name = "N")]
+        draid_data: Option<u8>,
+
+        /// draid distributed-spare count (default 0).
+        #[arg(long, value_name = "N", default_value_t = 0)]
+        draid_spares: u8,
+
+        /// draid group count per slice (default 1; the MVP is ngroups = 1).
+        #[arg(long, value_name = "N", default_value_t = 1)]
+        draid_groups: u8,
 
         /// Mark as log device (SLOG); only valid with a single path.
         #[arg(long)]
@@ -674,7 +690,11 @@ fn run(cli: &Cli) -> Result<()> {
             size,
             mirror,
             raidz,
+            draid,
             parity,
+            draid_data,
+            draid_spares,
+            draid_groups,
             log,
             cache,
             force,
@@ -687,7 +707,11 @@ fn run(cli: &Cli) -> Result<()> {
             size,
             mirror: *mirror,
             raidz: *raidz,
+            draid: *draid,
             parity: *parity,
+            draid_data: *draid_data,
+            draid_spares: *draid_spares,
+            draid_groups: *draid_groups,
             log: *log,
             cache: *cache,
             force: *force,

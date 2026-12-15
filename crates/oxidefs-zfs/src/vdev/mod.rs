@@ -29,6 +29,7 @@ use oxidefs_kernel::sync::Mutex;
 
 pub mod disk;
 pub mod draid;
+pub mod draid_types;
 pub mod file;
 pub mod label;
 pub mod mirror;
@@ -36,6 +37,7 @@ pub mod missing;
 pub mod raidz;
 pub mod raidz_math;
 pub mod refused;
+pub mod spare;
 pub mod root;
 
 // Re-exports for the crate root. Label geometry comes from `vdev::label` (the
@@ -245,6 +247,20 @@ pub struct Vdev {
     /// create) and drives open validation, `asize` scaling, `min_asize`,
     /// the asize↔psize translation, and the parity data path.
     pub nparity: u8,
+
+    /// DRAID data columns per redundancy group (C `vdc->vdc_ndata`): `1..=`
+    /// children for a DRAID vdev, `0` for every other kind. With
+    /// [`Self::nparity`] and [`Self::nspares`] it drives the group layout,
+    /// the asize↔psize translation, and the data path.
+    pub ndata: u8,
+    /// DRAID distributed spares (C `vdc->vdc_nspares`): `0..=children` for a
+    /// DRAID vdev, `0` otherwise. MVP: parsed + validated but no activation
+    /// path yet (group expansion is out of scope — 63 §5 risk 4).
+    pub nspares: u8,
+    /// DRAID groups per slice (C `vdc->vdc_ngroups`): `1..=` children for a
+    /// DRAID vdev, `1` otherwise. MVP defaults to `1` (the fork's default
+    /// map set).
+    pub ngroups: u8,
 
     // Per-top metaslab / allocatable-space surface (C `vdev_t`'s
     // `vdev_noalloc` / `vdev_ms_array` / `vdev_ms_shift`). C derives these
@@ -565,6 +581,9 @@ impl Vdev {
             parent: None,
             children: Vec::new(),
             nparity: 0,
+            ndata: 0,
+            nspares: 0,
+            ngroups: 1,
             noalloc: false,
             ms_array: None,
             ms_shift: None,
@@ -586,6 +605,9 @@ impl Vdev {
             parent: None,
             children: Vec::new(),
             nparity: 0,
+            ndata: 0,
+            nspares: 0,
+            ngroups: 1,
             noalloc: false,
             ms_array: None,
             ms_shift: None,
@@ -607,6 +629,9 @@ impl Vdev {
             parent: None,
             children: Vec::new(),
             nparity: 0,
+            ndata: 0,
+            nspares: 0,
+            ngroups: 1,
             noalloc: false,
             ms_array: None,
             ms_shift: None,
@@ -628,6 +653,9 @@ impl Vdev {
             parent: None,
             children: Vec::new(),
             nparity: 0,
+            ndata: 0,
+            nspares: 0,
+            ngroups: 1,
             noalloc: false,
             ms_array: None,
             ms_shift: None,
@@ -683,8 +711,11 @@ pub fn vdev_open(vdev: &Vdev, psize: u64) -> OxideResult<()> {
         VdevKind::Raidz => raidz::raidz_open(vdev),
         VdevKind::Draid => draid::draid_open(vdev),
         VdevKind::Dspare => draid::draid_spare_open(vdev),
-        VdevKind::Spare
-        | VdevKind::Log
+        // `spare` is a mirror **alias** (C `vdev_spare_ops =
+        // vdev_mirror_ops`, vdev_mirror.c:1023): a pool imported with a
+        // registered hot spare opens it like a mirror (VDEV-5).
+        VdevKind::Spare => spare::spare_open(vdev),
+        VdevKind::Log
         | VdevKind::L2cache
         | VdevKind::Indirect
         | VdevKind::Top => refused::refused_open(vdev),
@@ -711,11 +742,17 @@ pub fn vdev_close(vdev: &Vdev) -> OxideResult<()> {
         VdevKind::Raidz
         | VdevKind::Draid
         | VdevKind::Dspare
-        | VdevKind::Spare
         | VdevKind::Log
         | VdevKind::L2cache
         | VdevKind::Indirect
         | VdevKind::Top => {
+            vdev_set_state(vdev, VdevState::Closed, VdevAux::None, 0);
+            Ok(())
+        }
+        // `spare` is a mirror alias (C `vdev_spare_ops = vdev_mirror_ops`):
+        // it closes exactly like a mirror.
+        VdevKind::Spare => {
+            vdev_close_children(vdev)?;
             vdev_set_state(vdev, VdevState::Closed, VdevAux::None, 0);
             Ok(())
         }
@@ -766,11 +803,16 @@ pub fn vdev_io_start(
         VdevKind::Raidz => raidz::raidz_io_start(vdev, zio, executor),
         VdevKind::Draid => draid::draid_io_start(vdev, zio, executor),
         VdevKind::Dspare
-        | VdevKind::Spare
         | VdevKind::Log
         | VdevKind::L2cache
         | VdevKind::Indirect
         | VdevKind::Top => refused::refused_io_start(vdev, zio, executor),
+        // `spare` is a mirror alias but is **never on the data path** (it
+        // is registered in the `spares:` section, not the vdev tree) — an
+        // I/O dispatched to it is a misparse, so it refuses (C has no
+        // `vdev_spare_io_start`; a spare's data plane is its mirror alias,
+        // reached only after activation).
+        VdevKind::Spare => refused::refused_io_start(vdev, zio, executor),
     }
 }
 
@@ -856,6 +898,7 @@ pub fn vdev_asize_to_psize(vdev: &Vdev, offset: u64) -> u64 {
         VdevKind::Disk => disk::disk_asize_to_psize(vdev, offset),
         VdevKind::File => file::file_asize_to_psize(vdev, offset),
         VdevKind::Raidz => raidz::raidz_asize_to_psize(vdev, offset),
+        VdevKind::Draid => draid::draid_asize_to_psize(vdev, offset),
         _ => offset,
     }
 }
@@ -866,6 +909,7 @@ pub fn vdev_psize_to_asize(vdev: &Vdev, offset: u64) -> u64 {
         VdevKind::Disk => disk::disk_psize_to_asize(vdev, offset),
         VdevKind::File => file::file_psize_to_asize(vdev, offset),
         VdevKind::Raidz => raidz::raidz_psize_to_asize(vdev, offset),
+        VdevKind::Draid => draid::draid_psize_to_asize(vdev, offset),
         _ => offset,
     }
 }

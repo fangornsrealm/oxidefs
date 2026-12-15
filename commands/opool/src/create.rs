@@ -20,7 +20,11 @@ pub(crate) struct CreateArgs<'a> {
     pub(crate) size: &'a str,
     pub(crate) mirror: bool,
     pub(crate) raidz: bool,
+    pub(crate) draid: bool,
     pub(crate) parity: u8,
+    pub(crate) draid_data: Option<u8>,
+    pub(crate) draid_spares: u8,
+    pub(crate) draid_groups: u8,
     pub(crate) log: bool,
     pub(crate) cache: bool,
     pub(crate) force: bool,
@@ -65,7 +69,11 @@ pub(crate) fn cmd_create(args: CreateArgs<'_>) -> Result<()> {
         size,
         mirror,
         raidz,
+        draid,
         parity,
+        draid_data,
+        draid_spares,
+        draid_groups,
         log,
         cache,
         force,
@@ -77,6 +85,27 @@ pub(crate) fn cmd_create(args: CreateArgs<'_>) -> Result<()> {
     } = args;
     if mirror && raidz {
         bail!("--mirror and --raidz are mutually exclusive");
+    }
+    if mirror && draid {
+        bail!("--mirror and --draid are mutually exclusive");
+    }
+    if raidz && draid {
+        bail!("--raidz and --draid are mutually exclusive");
+    }
+    // C `zpool create draid` derives the data-column count from the device
+    // count (children − nparity − nspares) when not given explicitly.
+    if draid {
+        if !(1..=3).contains(&parity) {
+            bail!("invalid vdev specification: draid parity must be 1, 2, or 3");
+        }
+        if let Some(nd) = draid_data {
+            if nd == 0 {
+                bail!("invalid vdev specification: draid data must be at least 1");
+            }
+        }
+        if draid_groups < 1 {
+            bail!("invalid vdev specification: draid groups must be at least 1");
+        }
     }
 
     // VDEV-6 (a): C `zpool create` has **no** `--log`/`--cache` options
@@ -100,8 +129,8 @@ pub(crate) fn cmd_create(args: CreateArgs<'_>) -> Result<()> {
         // mirror / raidz / multi-leg create has no in-kernel path (V3 = the
         // single-leg cell). Bail 99 (harness SKIP) — silently creating a
         // single-leg pool from the first leg would be a topology lie.
-        if mirror || raidz || paths.len() > 1 {
-            kernel_unsupported("create (mirror / raidz / multi-leg)");
+        if mirror || raidz || draid || paths.len() > 1 {
+            kernel_unsupported("create (mirror / raidz / draid / multi-leg)");
         }
         let mut src = oxidefs_user::Nvlist::new();
         if let Some(path) = paths.first() {
@@ -163,6 +192,29 @@ pub(crate) fn cmd_create(args: CreateArgs<'_>) -> Result<()> {
                         parity);
                 }
             }
+            // C `zpool create draid`: validate the data-column count and
+            // leg count before opening any device file (C "invalid vdev
+            // specification"). The data count defaults to
+            // `children − nparity − nspares` when not given explicitly.
+            let draid_ndata = if draid {
+                let ndata = draid_data.unwrap_or_else(|| {
+                    let c = paths.len() as u64;
+                    let n = parity as u64 + draid_spares as u64;
+                    let d = c.saturating_sub(n);
+                    d.min(u8::MAX as u64) as u8
+                });
+                if ndata < 1 {
+                    bail!("invalid vdev specification: draid requires at least 1 data device");
+                }
+                if paths.len() < (ndata as usize) + parity as usize + draid_spares as usize {
+                    bail!("invalid vdev specification: draid requires at least {} devices ({} data + {} parity + {} spares)",
+                        (ndata as usize) + parity as usize + draid_spares as usize,
+                        ndata, parity, draid_spares);
+                }
+                ndata
+            } else {
+                0
+            };
             // C `zpool create -R <rel>` (zpool_main.c `zpool_create`): the
             // altroot must be an absolute path — checked after the vdev-spec
             // validation and before pool creation (live-C message, rc 1).
@@ -175,6 +227,12 @@ pub(crate) fn cmd_create(args: CreateArgs<'_>) -> Result<()> {
             let pool = if raidz {
                 oxidefs_server::spa_engine::SpaPool::create_raidz_altroot(
                     &root, name, &devices, parity, altroot,
+                )
+            } else if draid {
+                oxidefs_server::spa_engine::SpaPool::create_draid_altroot(
+                    &root, name, &devices,
+                    draid_ndata, parity, draid_spares, draid_groups,
+                    altroot,
                 )
             } else {
                 oxidefs_server::spa_engine::SpaPool::create_altroot(&root, name, &devices, altroot)
@@ -194,7 +252,7 @@ pub(crate) fn cmd_create(args: CreateArgs<'_>) -> Result<()> {
                         Error::NoSpaceLeft => {
                             format!("cannot create '{name}': device is too small")
                         }
-                        Error::InvalidArgument if raidz => {
+                        Error::InvalidArgument if raidz || draid => {
                             format!("cannot create '{name}': invalid vdev specification")
                         }
                         other => format!("cannot create '{name}': {other}"),

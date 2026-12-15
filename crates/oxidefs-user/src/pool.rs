@@ -349,9 +349,12 @@ pub fn vdev_name(pool_name: &str, nv: &Nvlist) -> String {
         }
         return path.to_string();
     }
-    let base = if type_ == "raidz" {
+    let base = if type_ == "raidz" || type_ == "draid" {
+        // C `zpool status` labels a parity top by its kind + parity level
+        // (a RAID-Z's `raidz<nparity>`, a DRAID's `draid<nparity>` — the
+        // label carries the parity count, not the data/par split).
         if let Some(nparity) = nv.get_u64("nparity") {
-            format!("raidz{nparity}")
+            format!("{type_}{nparity}")
         } else {
             type_.clone()
         }

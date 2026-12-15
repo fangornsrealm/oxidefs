@@ -83,9 +83,9 @@ case "$LC_REPEAT" in
     ''|*[!0-9]*|0) printf 'repeat must be a positive integer\n' >&2; exit 2 ;;
 esac
 case "$VDEV_FILTER" in
-    all) VDEV_TYPES=(single mirror raidz1 raidz2 raidz3) ;;
-    single|mirror|raidz1|raidz2|raidz3) VDEV_TYPES=("$VDEV_FILTER") ;;
-    *) printf 'VDEV must be single|mirror|raidz1|raidz2|raidz3|all\n' >&2; exit 2 ;;
+    all) VDEV_TYPES=(single mirror raidz1 raidz2 raidz3 draid1 spare) ;;
+    single|mirror|raidz1|raidz2|raidz3|draid1|spare) VDEV_TYPES=("$VDEV_FILTER") ;;
+    *) printf 'VDEV must be single|mirror|raidz1|raidz2|raidz3|draid1|spare|all\n' >&2; exit 2 ;;
 esac
 
 # ── root (the zfs backend) ──────────────────────────────────────────────
@@ -449,6 +449,14 @@ run_cell() {
         raidz1) legs=3 ;;
         raidz2) legs=4 ;;
         raidz3) legs=5 ;;
+        # draid1 = 4 data + 1 parity = 5 legs (C `draid1` / `draid:1`); the
+        # shell cell uses the `--draid --parity 1` form (C `draid1` syntax is
+        # equivalent — `draid_config_by_type` reads `parity=1`, `ndata=4`
+        # default = `children - nparity`).
+        draid1) legs=5 ;;
+        # A hot spare cell is a mirror (2 legs) + 1 spare device — the
+        # cell's spare is on leg_2 (DEVS[2] is the spare, not a data leg).
+        spare) legs=3 ;;
     esac
     DEVS_STR=""
     local i

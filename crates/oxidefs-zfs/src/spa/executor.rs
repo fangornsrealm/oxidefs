@@ -292,7 +292,7 @@ struct RaidzCol {
 
 /// The single-row RAID-Z layout for one I/O (C `raidz_map_t` + `raidz_row_t`,
 /// `rm_nrows == 1`).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct RaidzRowLayout {
     /// The accessed columns, in window order: window `0..nparity` are parity
     /// (P at 0, Q at 1, R at 2), window `nparity..ncols` are data.
@@ -1000,6 +1000,441 @@ impl ZioExecutor for RaidzExecutor {
 }
 
 // ─────────────────────────────────────────────────────────────────────
+// ─────────────────────────────────────────────────────────────────────
+// DraidExecutor — the DRAID top (VDEV-3 / P2.29, PLAN_63)
+// ─────────────────────────────────────────────────────────────────────
+
+/// Assemble one candidate row's data columns (the reconstructed set) in
+/// window order, per-column truncated. Shared by [`RaidzExecutor`] and
+/// [`DraidExecutor`] (C `vdev_raidz_map_alloc_read`'s slice order).
+fn assemble_row(layout: &RaidzRowLayout, row: &RaidzRow) -> Vec<u8> {
+    let mut out = Vec::with_capacity(layout.cols.iter().skip(layout.nparity).map(|c| c.size as usize).sum::<usize>());
+    for c in layout.nparity..layout.ncols {
+        let csz = layout.cols[c].size as usize;
+        if let Some(d) = row.data_column(c) {
+            out.extend_from_slice(&d[..csz.min(d.len())]);
+        }
+    }
+    out
+}
+
+/// Build a candidate row for a suspect set (C `vdev_raidz_row_init`): the
+/// present data zero-padded to the parity height, the parity set, the
+/// suspect columns absent (the reconstruction target).
+fn candidate_row(layout: &RaidzRowLayout, rr: &RowRead, suspects: &[usize]) -> RaidzRow {
+    let nparity = layout.nparity;
+    let ncols = layout.ncols;
+    let colsize = layout.colsize;
+    let mut row = RaidzRow::new(nparity, ncols - nparity, colsize);
+    for c in 0..nparity {
+        row.set_parity(c, &rr.parity[c]);
+    }
+    for c in nparity..ncols {
+        if suspects.contains(&c) {
+            row.clear_data(c);
+            continue;
+        }
+        let d = rr.data_cols[c].as_ref().expect("non-suspect was read");
+        let mut padded = vec![0u8; colsize];
+        padded[..d.len().min(colsize)].copy_from_slice(&d[..d.len().min(colsize)]);
+        row.set_data(c, &padded);
+    }
+    row
+}
+
+/// Read a group row's data (C `vdev_draid_io_start_read` + the standard
+/// RAID-Z row state): the data windows are read fresh (C
+/// `vdev_draid_read_all`), tolerating leg failures (those become the
+/// missing set); a parity window I/O-errors → `None` (the math needs the
+/// parity). Shared by [`RaidzExecutor`] and [`DraidExecutor`].
+fn row_read(layout: &RaidzRowLayout, leaves: &[Arc<dyn BlockIo>], base: u64) -> Option<RowRead> {
+    let nparity = layout.nparity;
+    let ncols = layout.ncols;
+    if layout.colsize == 0 {
+        return None;
+    }
+    let mut data_cols: Vec<Option<Vec<u8>>> = vec![None; ncols];
+    let mut missing: Vec<usize> = Vec::new();
+    for c in nparity..ncols {
+        let col = &layout.cols[c];
+        let csz = col.size as usize;
+        if csz == 0 {
+            data_cols[c] = Some(Vec::new()); // empty (skipped) column
+            continue;
+        }
+        let mut buf = vec![0u8; csz];
+        match leaves[col.devidx].read(base + col.offset, &mut buf) {
+            Ok(()) => data_cols[c] = Some(buf),
+            Err(_) => missing.push(c),
+        }
+    }
+    let mut parity: Vec<Vec<u8>> = Vec::with_capacity(nparity);
+    for c in 0..nparity {
+        let col = &layout.cols[c];
+        if col.size == 0 {
+            return None; // a missing parity cannot be reconstructed
+        }
+        let csz = col.size as usize;
+        let mut buf = vec![0u8; csz];
+        if leaves[col.devidx].read(base + col.offset, &mut buf).is_err() {
+            return None;
+        }
+        parity.push(buf);
+    }
+    Some(RowRead {
+        layout: layout.clone(),
+        data_cols,
+        missing,
+        parity,
+    })
+}
+
+/// The combrec search (C `vdev_raidz_combrec`): Stage A first (the
+/// I/O-errored columns — C `io_done_reconstruct_known_missing`), then
+/// Stage B (each failure count `nf = max(1, missing)..=nparity`, every
+/// combination of `nf` suspect data columns containing the missing ones;
+/// the first pass that verifies wins). Shared by [`RaidzExecutor`] and
+/// [`DraidExecutor`].
+fn combrec(rr: &RowRead, gate: &dyn Fn(&[u8], &[usize]) -> bool) -> Option<(Vec<u8>, Vec<usize>)> {
+    if !rr.missing.is_empty() {
+        let mut row = candidate_row(&rr.layout, rr, &rr.missing);
+        reconstruct(&mut row, &rr.missing);
+        let buf = assemble_row(&rr.layout, &row);
+        if gate(&buf, &rr.missing) {
+            return Some((buf, rr.missing.clone()));
+        }
+    }
+    let present: Vec<usize> = (rr.layout.nparity..rr.layout.ncols)
+        .filter(|c| !rr.missing.contains(c))
+        .collect();
+    for nf in rr.missing.len().max(1)..=rr.layout.nparity {
+        let pick = nf - rr.missing.len();
+        if pick == 0 {
+            continue;
+        }
+        for extra in combinations(&present, pick) {
+            let mut combo: Vec<usize> = rr.missing.clone();
+            combo.extend(extra);
+            combo.sort_unstable();
+            let mut row = candidate_row(&rr.layout, rr, &combo);
+            reconstruct(&mut row, &combo);
+            let buf = assemble_row(&rr.layout, &row);
+            if gate(&buf, &combo) {
+                return Some((buf, combo));
+            }
+        }
+    }
+    None
+}
+
+/// The DRAID top's [`ZioExecutor`] (C `vdev_draid_io_start` /
+/// `vdev_draid_io_done` = the standard RAID-Z row machinery applied per
+/// group over a permutation-map layout).
+///
+/// # How it differs from [`RaidzExecutor`]
+///
+/// * **Layout** — a draid group's windows map to *permuted* legs (a
+///   permutation row from the fixed map table) at offsets computed by
+///   `logical_to_physical`, and one I/O may span **two** groups (C
+///   `vdev_draid_map_alloc` allocates at most two rows). The layout is
+///   produced by [`crate::vdev::draid_types::DraidConfig::map_alloc`],
+///   which is bit-exact to C (validated in `draid_types::tests`).
+/// * **Parity math** — identical to RAID-Z *within each group* (C sets
+///   `rr_firstdatacol = nparity` and `rr_cols = groupwidth` and calls the
+///   standard `vdev_raidz_generate_parity_row` / `vdev_raidz_reconstruct`;
+///   the coefficients are a function of the window position, not the disk),
+///   so each group row reuses the shared [`RaidzRow`] + `generate_*` +
+///   `reconstruct` from [`crate::vdev::raidz_math`].
+/// * **Reconstruction budget** — a draid group tolerates `nparity` missing
+///   windows (same as raidz); a second group's failure is independent.
+///
+/// # MVP scope (PLAN_63 §2.3 VDEV-3)
+///
+/// The data path (read / write / recover) is implemented per group with the
+/// static map table (no group expansion, no `dspare` activation — the
+/// plan's explicit out-of-scope items). The `dspare` vdev itself is built
+/// as a leaf under the draid top (C `vdev_draid_spare_ops` is an alias for
+/// mirror in C) and is addressable but not auto-activated.
+pub struct DraidExecutor {
+    /// The draid top's legs in config order (data + parity + spares).
+    leaves: Vec<Arc<dyn BlockIo>>,
+    /// The top's ashift (log2 sector size).
+    ashift: u32,
+    /// The label skip (C `VDEV_LABEL_START_SIZE`).
+    base: u64,
+    /// The draid config (group geometry + permutation array).
+    config: crate::vdev::draid_types::DraidConfig,
+}
+
+impl core::fmt::Debug for DraidExecutor {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("DraidExecutor")
+            .field("leaves", &self.leaves.len())
+            .field("ndata", &self.config.ndata)
+            .field("nparity", &self.config.nparity)
+            .field("nspares", &self.config.nspares)
+            .field("ngroups", &self.config.ngroups)
+            .finish()
+    }
+}
+
+impl DraidExecutor {
+    /// Construct a draid executor over `leaves` (the top's legs in config
+    /// order), with `ashift` (log2 sector) and `base` (the label skip).
+    /// `ndata` / `nparity` / `nspares` / `ngroups` are the draid keys
+    /// (C `vdev_draid_init` config).
+    ///
+    /// Returns `None` if the config does not pass C's `EINVAL` gates
+    /// (see [`crate::vdev::draid_types::build_config`]).
+    #[must_use]
+    pub fn new(
+        leaves: Vec<Arc<dyn BlockIo>>,
+        ashift: u32,
+        base: u64,
+        ndata: u64,
+        nparity: u64,
+        nspares: u64,
+        ngroups: u64,
+    ) -> Option<Self> {
+        let children = leaves.len() as u64;
+        let config =
+            crate::vdev::draid_types::build_config(ndata, nparity, nspares, ngroups, children)?;
+        Some(Self {
+            leaves,
+            ashift,
+            base,
+            config,
+        })
+    }
+
+    /// The per-row layout for an I/O (C `vdev_draid_map_alloc`): one or two
+    /// group rows, each a [`RaidzRowLayout`] (the shared row-math layout).
+    fn map_alloc(&self, io_offset: u64, io_psize: u64) -> Option<Vec<RaidzRowLayout>> {
+        let rows = self.config.map_alloc(io_offset, io_psize, self.ashift)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            for col in &r.cols {
+                if col.devidx >= self.leaves.len() as u64 {
+                    return None;
+                }
+            }
+            let layout = RaidzRowLayout {
+                cols: r
+                    .cols
+                    .into_iter()
+                    .map(|c| RaidzCol {
+                        devidx: c.devidx as usize,
+                        offset: c.offset,
+                        size: c.size,
+                    })
+                    .collect(),
+                ncols: r.ncols as usize,
+                nparity: r.nparity as usize,
+                colsize: r.colsize as usize,
+            };
+            out.push(layout);
+        }
+        Some(out)
+    }
+}
+
+impl ZioExecutor for DraidExecutor {
+    /// Read (C `vdev_draid_io_start_read` + the standard RAID-Z row
+    /// reconstruction per group): each group row's data windows are read
+    /// fresh, and if any window is missing it is reconstructed from that
+    /// row's parity (C `vdev_raidz_reconstruct` — the same math a RAID-Z
+    /// top uses, applied per group). The assembled bytes are returned in
+    /// window (data-column) order across the rows.
+    fn read(&self, zio: &Zio) -> Result<(), ZioError> {
+        let size = zio.phys_size() as usize;
+        let offset = zio.offset();
+        let layouts = self.map_alloc(offset, size as u64).ok_or(ZioError::Io)?;
+        let mut out = Vec::with_capacity(size);
+        for layout in &layouts {
+            let rr = row_read(layout, &self.leaves, self.base).ok_or(ZioError::Io)?;
+            if rr.missing.len() > layout.nparity {
+                return Err(ZioError::Io); // too many windows gone for this group
+            }
+            if !rr.missing.is_empty() {
+                // Reconstruct the missing windows from this row's parity
+                // (C `vdev_raidz_reconstruct` applied per draid group),
+                // then assemble in window order.
+                let mut row2 = candidate_row(layout, &rr, &rr.missing);
+                reconstruct(&mut row2, &rr.missing);
+                let mut assembled = Vec::with_capacity(size);
+                for c in layout.nparity..layout.ncols {
+                    let csz = layout.cols[c].size as usize;
+                    if csz == 0 {
+                        continue;
+                    }
+                    if let Some(d) = row2.data_column(c) {
+                        assembled.extend_from_slice(&d[..csz.min(d.len())]);
+                    }
+                }
+                out.extend_from_slice(&assembled);
+                continue;
+            }
+            // Clean read (every data window present): assemble in window
+            // order, truncated to the physical bytes (C
+            // `vdev_draid_map_alloc_read`).
+            for c in layout.nparity..layout.ncols {
+                let csz = layout.cols[c].size as usize;
+                if csz == 0 {
+                    continue;
+                }
+                let d = rr.data_cols[c].as_ref().ok_or(ZioError::Io)?;
+                out.extend_from_slice(&d[..csz]);
+            }
+        }
+        zio.set_data_buf(ZioBuf::from_vec(out));
+        Ok(())
+    }
+
+    /// Read-recovery (C `vdev_raidz_combrec` per group): the checksum
+    /// failed, so some windows hold bad bytes (or I/O-errored). Re-read
+    /// every group row fresh and run the combrec search per group; the
+    /// first row that verifies wins (C's combrec semantics — the first
+    /// pass is trusted).
+    fn recover_read(
+        &self,
+        zio: &Zio,
+        verify: &dyn Fn(&Zio) -> bool,
+    ) -> Option<Result<(), ZioError>> {
+        let size = zio.phys_size() as usize;
+        let offset = zio.offset();
+        let layouts = self.map_alloc(offset, size as u64)?;
+        let mut assembled = Vec::with_capacity(size);
+        for layout in &layouts {
+            let rr = row_read(layout, &self.leaves, self.base)?;
+            if rr.missing.len() > layout.nparity {
+                return Some(Err(ZioError::Io));
+            }
+            let gate = |buf: &[u8], _combo: &[usize]| -> bool {
+                zio.set_data_buf(ZioBuf::from_vec(buf.to_vec()));
+                verify(zio)
+            };
+            if rr.missing.is_empty() && gate(&rr.assemble(), &[]) {
+                assembled = rr.assemble();
+                continue;
+            }
+            let (winner, _combo) = combrec(&rr, &gate)?;
+            assembled = winner;
+        }
+        zio.set_data_buf(ZioBuf::from_vec(assembled));
+        Some(Ok(()))
+    }
+
+    /// Write (C `vdev_draid_map_alloc_write`): the write's data is
+    /// distributed across the rows' data windows in window order, and
+    /// parity is generated per row (C `vdev_raidz_generate_parity_row`
+    /// applied per group).
+    fn write(&self, zio: &Zio) -> Result<(), ZioError> {
+        let size = zio.phys_size() as usize;
+        let offset = zio.offset();
+        let data = zio.data_slice();
+        if data.len() < size {
+            return Err(ZioError::Io);
+        }
+        let data = &data[..size];
+        let layouts = self.map_alloc(offset, size as u64).ok_or(ZioError::Io)?;
+        // The write's data spans the rows in window order; the first row
+        // gets the first N data sectors, the second (if any) the rest.
+        //
+        // C `vdev_draid_io_start_write` (vdev_draid.c:1848): "Empty columns
+        // are zero filled and included in the parity calculation and
+        // therefore must be written." This is what makes dRAID's sequential
+        // rebuild work (the comment at `vdev_draid_map_alloc` :1107) — the
+        // parity of a row is the XOR over *every* data window (the empty
+        // ones contribute zero), and the reconstruction read recovers a
+        // failed window from that full-width parity.
+        let mut cursor = 0usize;
+        for layout in &layouts {
+            let nparity = layout.nparity;
+            let ncols = layout.ncols;
+            let colsize = layout.colsize;
+            let mut math = RaidzRow::new(nparity, ncols - nparity, colsize);
+            // The per-window payload to write to each data leg: the data
+            // bytes for an accessed window, zeros for a skipped (empty)
+            // window (C: empty columns are zero-filled and written).
+            let mut window_bytes: Vec<Vec<u8>> = Vec::with_capacity(ncols - nparity);
+            for c in nparity..ncols {
+                let csz = layout.cols[c].size as usize;
+                let mut padded = vec![0u8; colsize];
+                if csz > 0 {
+                    if cursor + csz > data.len() {
+                        return Err(ZioError::Io);
+                    }
+                    padded[..csz].copy_from_slice(&data[cursor..cursor + csz]);
+                    cursor += csz;
+                }
+                // Present *or* zero-filled (a skipped window) — never
+                // `None`, so `generate_*` sees a full-width row.
+                math.set_data(c, &padded);
+                window_bytes.push(if csz > 0 { padded[..csz].to_vec() } else { Vec::new() });
+            }
+            // Generate parity over the full-width row (C
+            // `vdev_raidz_generate_parity_row` applied per draid group).
+            let mut parity: Vec<Vec<u8>> = Vec::with_capacity(nparity);
+            match nparity {
+                1 => parity.push(generate_p(&math)),
+                2 => {
+                    let (p, q) = generate_pq(&math);
+                    parity.push(p);
+                    parity.push(q);
+                }
+                3 => {
+                    let (p, q, r) = generate_pqr(&math);
+                    parity.push(p);
+                    parity.push(q);
+                    parity.push(r);
+                }
+                _ => return Err(ZioError::Io),
+            }
+            // Write the data windows (original bytes; a skipped window
+            // writes nothing), then the parity columns.
+            for (i, c) in (nparity..ncols).enumerate() {
+                let col = &layout.cols[c];
+                let csz = col.size as usize;
+                if csz == 0 {
+                    continue;
+                }
+                let w = &window_bytes[i];
+                self.leaves[col.devidx]
+                    .write(self.base + col.offset, w)
+                    .map_err(ZioError::from_blockio_error)?;
+            }
+            for c in 0..nparity {
+                let col = &layout.cols[c];
+                let csz = col.size as usize;
+                if csz == 0 {
+                    continue;
+                }
+                self.leaves[col.devidx]
+                    .write(self.base + col.offset, &parity[c][..csz])
+                    .map_err(ZioError::from_blockio_error)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A device-level sync: every leg (a failed leg fails the pool).
+    fn flush(&self) -> Result<(), ZioError> {
+        let mut worst = ZioError::Ok;
+        for leaf in &self.leaves {
+            if let Err(e) = leaf.flush() {
+                worst = worst_error(worst, ZioError::from_blockio_error(e));
+            }
+        }
+        if worst.is_ok() {
+            Ok(())
+        } else {
+            Err(worst)
+        }
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// ─────────────────────────────────────────────────────────────────────
 // TopRouter — the per-top pool dispatcher (C's per-top vdev model)
 // ─────────────────────────────────────────────────────────────────────
 
@@ -1659,6 +2094,261 @@ mod tests {
         let zio = zio_read_phys(TXG, ZioPriority::SyncRead, off, size);
         exec.read(&zio).unwrap();
         zio.data_slice()
+    }
+
+    // ── DRAID executor tests (VDEV-3) ────────────────────────────────
+
+    /// `n` in-memory legs for a draid top.
+    fn draid_legs(n: usize) -> (Vec<Arc<dyn BlockIo>>, Vec<Arc<MemDev>>) {
+        let mut legs = Vec::new();
+        let mut dev = Vec::new();
+        for _ in 0..n {
+            let d = Arc::new(MemDev::new(BASE + (1u64 << 20) + 4096));
+            dev.push(Arc::clone(&d));
+            legs.push(Arc::from_concrete(d));
+        }
+        (legs, dev)
+    }
+
+    fn draid_exec(
+        legs: Vec<Arc<dyn BlockIo>>,
+        ndata: u64,
+        nparity: u64,
+        nspares: u64,
+        ngroups: u64,
+    ) -> DraidExecutor {
+        DraidExecutor::new(legs, ASHIFT, BASE, ndata, nparity, nspares, ngroups)
+            .expect("a valid draid config")
+    }
+
+    fn draid_write(exec: &DraidExecutor, off: u64, data: &[u8]) {
+        let zio = zio_write_phys(TXG, ZioPriority::SyncWrite, off, data.len() as u64);
+        zio.set_data_buf(ZioBuf::from_vec(data.to_vec()));
+        exec.write(&zio).unwrap();
+    }
+
+    fn draid_read(exec: &DraidExecutor, off: u64, size: u64) -> Vec<u8> {
+        let zio = zio_read_phys(TXG, ZioPriority::SyncRead, off, size);
+        exec.read(&zio).unwrap();
+        zio.data_slice()
+    }
+
+    #[test]
+    fn draid_write_read_roundtrip_draid1() {
+        // A draid1 (4 data + 1 parity = 5 legs, ngroups = 1): an 8-sector
+        // (4096 B) write at group 0 is a full group row (q = 2 sectors/col,
+        // r = 0 → all 5 cols uniform, 1024 B each). The 4 data cols carry
+        // the 4096 B in window order; the parity col is generated.
+        let (legs, _dev) = draid_legs(5);
+        let exec = draid_exec(legs, 4, 1, 0, 1);
+        let data = pattern(0x11, 4096);
+        draid_write(&exec, 0, &data);
+        assert_eq!(draid_read(&exec, 0, 4096), data, "clean round-trip");
+    }
+
+    #[test]
+    fn draid_partial_write_smaller_than_group() {
+        // A 2-sector (1024 B) write: q = 0, r = 2 → bc = r + nparity = 3;
+        // the first 3 cols are (q+1) = 1 sector (512 B), the remaining 2
+        // data cols are empty (q == 0 && i >= bc). 2 data sectors land on
+        // 2 of the 4 data cols.
+        let (legs, _dev) = draid_legs(5);
+        let exec = draid_exec(legs, 4, 1, 0, 1);
+        let data = pattern(0x42, 1024);
+        draid_write(&exec, 0, &data);
+        assert_eq!(draid_read(&exec, 0, 1024), data, "partial round-trip");
+    }
+
+    #[test]
+    fn draid_second_group_independent() {
+        // A write at group 1 (offset = groupsz) uses a *different*
+        // permutation (perm = group / ngroups = 1) — the legs are hit at a
+        // different physical offset than group 0. Both groups round-trip.
+        let cfg = crate::vdev::draid_types::DraidConfig::from_vdev(&{
+            let mut v = crate::vdev::draid::draid_new(None, 1).unwrap();
+            v.ndata = 4;
+            v.nparity = 1;
+            v.ngroups = 1;
+            v.children = (0..5).map(|i| std::num::NonZeroU64::new(i + 1).unwrap()).collect();
+            v
+        })
+        .unwrap();
+        let groupsz = cfg.groupsz;
+        let (legs, _dev) = draid_legs(5);
+        let exec = draid_exec(legs, 4, 1, 0, 1);
+        let d0 = pattern(0x11, 4096);
+        let d1 = pattern(0x22, 4096);
+        draid_write(&exec, 0, &d0);
+        draid_write(&exec, groupsz, &d1);
+        assert_eq!(draid_read(&exec, 0, 4096), d0, "group 0 intact after group 1 write");
+        assert_eq!(draid_read(&exec, groupsz, 4096), d1, "group 1 round-trip");
+    }
+
+    /// A full-group write with every window present: 4 data + 1 parity,
+    /// 4096 B per window. Failing a *present data* leg must reconstruct
+    /// from parity; failing the *parity* leg is unrecoverable (C: a parity
+    /// loss with no redundancy to recover from is a read error).
+    const FULL_GROUP: u64 = 4096; // 4 windows * 1024 B each (ashift 9)
+
+    /// The pool writes dnode records as a 512-byte raw write at a bare
+    /// asize offset (e.g. 36864) — the exact shape `write_raw` / `read_raw`
+    /// use for dnode homes. This is the case that regressed on the pool's
+    /// create path (the DRAID read returned garbage for a dnode record).
+    #[test]
+    fn draid_write_512_dnode_at_offset() {
+        const LEG: u64 = 16 * 1024 * 1024;
+        let mut legs = Vec::new();
+        let mut dev = Vec::new();
+        for _ in 0..5 {
+            let d = Arc::new(MemDev::new(LEG + (1u64 << 20)));
+            dev.push(Arc::clone(&d));
+            legs.push(Arc::from_concrete(d));
+        }
+        let exec = draid_exec(legs, 4, 1, 0, 1);
+        let data = pattern(0x77, 512);
+        draid_write(&exec, 36864, &data);
+        assert_eq!(
+            draid_read(&exec, 36864, 512),
+            data,
+            "a 512-byte dnode record at offset 36864 round-trips"
+        );
+    }
+
+    /// A 16 KiB (MOS_BLOCKSIZE) write at offset 0 over 16 MiB legs — the
+    /// shape the pool's `create_mos` writes when the pool is a DRAID (the
+    /// first dnode record + the pool dir's ZAP block). Catches any bug in
+    /// the DraidExecutor's write path that the 4 KiB tests do not.
+    #[test]
+    fn draid_write_16k_mos_blocksize_pool_legs() {
+        const LEG: u64 = 16 * 1024 * 1024;
+        let mut legs = Vec::new();
+        let mut dev = Vec::new();
+        for _ in 0..5 {
+            let d = Arc::new(MemDev::new(LEG + (1u64 << 20)));
+            dev.push(Arc::clone(&d));
+            legs.push(Arc::from_concrete(d));
+        }
+        let exec = draid_exec(legs, 4, 1, 0, 1);
+        let data = pattern(0x5A, 16384); // MOS_BLOCKSIZE
+        draid_write(&exec, 0, &data);
+        assert_eq!(draid_read(&exec, 0, 16384), data, "16K MOS-blocksize write round-trips");
+    }
+
+    /// The index of the leg that holds the parity window, found by
+    /// faulting each leg and observing which failure is unrecoverable.
+    fn find_parity_leg(dev: &[Arc<MemDev>], ndata: u64, nparity: u64) -> Option<usize> {
+        for i in 0..dev.len() {
+            let legs: Vec<Arc<dyn BlockIo>> = (0..dev.len())
+                .map(|j| {
+                    if j == i {
+                        arc(FailDev)
+                    } else {
+                        Arc::from_concrete(Arc::clone(&dev[j]))
+                    }
+                })
+                .collect();
+            let exec = DraidExecutor::new(legs, ASHIFT, BASE, ndata, nparity, 0, 1)
+                .expect("valid draid config");
+            let zio = zio_read_phys(TXG, ZioPriority::SyncRead, 0, FULL_GROUP);
+            if exec.read(&zio).is_err() {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn draid1_reconstructs_a_failed_data_leg() {
+        // A draid1 (4 data + 1 parity = 5 legs), full-group write. Exactly
+        // one leg is parity; failing any of the four data legs must
+        // reconstruct that window from parity, and failing the parity leg
+        // must be unrecoverable (C `vdev_raidz`'s parity-loss semantics).
+        let (legs, dev) = draid_legs(5);
+        let good = draid_exec(legs, 4, 1, 0, 1);
+        let data = pattern(0x77, 4096);
+        draid_write(&good, 0, &data);
+        assert_eq!(draid_read(&good, 0, 4096), data, "clean full-group read");
+
+        let parity = find_parity_leg(&dev, 4, 1).expect("exactly one parity leg");
+        for i in 0..5 {
+            let legs: Vec<Arc<dyn BlockIo>> = (0..5)
+                .map(|j| {
+                    if j == i {
+                        arc(FailDev)
+                    } else {
+                        Arc::from_concrete(Arc::clone(&dev[j]))
+                    }
+                })
+                .collect();
+            let exec = draid_exec(legs, 4, 1, 0, 1);
+            if i == parity {
+                // Failing the parity leg is unrecoverable.
+                let zio = zio_read_phys(TXG, ZioPriority::SyncRead, 0, 4096);
+                assert!(exec.read(&zio).is_err(), "parity leg {i} failure must be unrecoverable");
+            } else {
+                assert_eq!(
+                    draid_read(&exec, 0, 4096),
+                    data,
+                    "data leg {i} failure must reconstruct"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn draid2_reconstructs_two_failed_data_legs() {
+        // A draid2 (4 data + 2 parity = 6 legs), full-group write. The two
+        // parity legs are unrecoverable; failing two *data* legs must
+        // reconstruct both from P + Q (C `vdev_raidz_rec_pq` per group).
+        let (legs, dev) = draid_legs(6);
+        let good = draid_exec(legs, 4, 2, 0, 1);
+        let data = pattern(0xAB, 4096);
+        draid_write(&good, 0, &data);
+        assert_eq!(draid_read(&good, 0, 4096), data, "clean full-group read");
+
+        // The two parity legs: each individually unrecoverable.
+        let mut parity = Vec::new();
+        for i in 0..6 {
+            let legs: Vec<Arc<dyn BlockIo>> = (0..6)
+                .map(|j| {
+                    if j == i {
+                        arc(FailDev)
+                    } else {
+                        Arc::from_concrete(Arc::clone(&dev[j]))
+                    }
+                })
+                .collect();
+            let exec = draid_exec(legs, 4, 2, 0, 1);
+            let zio = zio_read_phys(TXG, ZioPriority::SyncRead, 0, 4096);
+            if exec.read(&zio).is_err() {
+                parity.push(i);
+            }
+        }
+        assert_eq!(parity.len(), 2, "draid2 has exactly two parity legs");
+
+        // Fail any two *data* legs: both reconstruct from P + Q.
+        let data_legs: Vec<usize> = (0..6).filter(|i| !parity.contains(i)).collect();
+        assert_eq!(data_legs.len(), 4, "draid2 has four data legs");
+        for ai in 0..data_legs.len() {
+            for bi in (ai + 1)..data_legs.len() {
+                let (a, b) = (data_legs[ai], data_legs[bi]);
+                let legs: Vec<Arc<dyn BlockIo>> = (0..6)
+                    .map(|j| {
+                        if j == a || j == b {
+                            arc(FailDev)
+                        } else {
+                            Arc::from_concrete(Arc::clone(&dev[j]))
+                        }
+                    })
+                    .collect();
+                let exec = draid_exec(legs, 4, 2, 0, 1);
+                assert_eq!(
+                    draid_read(&exec, 0, 4096),
+                    data,
+                    "data legs {a}+{b} must reconstruct"
+                );
+            }
+        }
     }
 
     #[test]

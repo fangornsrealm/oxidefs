@@ -15,8 +15,18 @@
 #
 # VDEV-type applicability lives in lc_ops_for(): `single` runs
 # attach → scrub → add-mixed-size-singles; the redundant types
-# (mirror / raidz1-3) run the corrupt → import → scrub → add-same-layout
-# dance (the user's requested per-type op set).
+# (mirror / raidz1-3 / draid1) run the corrupt → import → scrub →
+# add-same-layout dance (the user's requested per-type op set).
+#
+# The hot-spare cell (`spare`) is a documented GAP: the OxideFS engine has
+# no `Spa::spares` list, no `opool` hot-spare create verb, and no
+# `spare_activate` wired to a leg-fault (C `spa_spare_activate`
+# `spa.c:8478` is unimplemented; `vdev/spare.rs` is a stub). The cell
+# records `GAP oxide-hot-spare-not-implemented` on the first op and
+# completes; the zfs backend cell exercises the same ops (C supports
+# hot spares natively). When the gap is fixed (VDEV-5), the oxide side
+# flips to PASS — the ops below are written to the C-parity bar so that
+# happens automatically.
 . "$(dirname "${BASH_SOURCE[0]}")/lifecycle_lib.sh"
 
 # ── the ordered op sequences (per vdev type) ────────────────────────────
@@ -116,6 +126,16 @@ lc_ops_for() { # <vdev> → ordered op list on stdout
 #                         asserted per-cell against its local reference)
 
 lc_op_create_pool() {
+    # Hot-spare cell (documented GAP): the OxideFS engine has no
+    # `Spa::spares` list / no hot-spare create verb / no spare-activate
+    # (C `spa_spare_activate` `spa.c:8478` unimplemented). Record the gap
+    # on the first op; the zfs backend cell still runs the full dance
+    # (C supports hot spares natively) so the cross-backend bar is
+    # exercised where it is implemented.
+    if [ "$LC_VDEV" = spare ] && [ "$BACKEND" = oxide ]; then
+        lc_gap_set "oxide-hot-spare-not-implemented"
+        return 0
+    fi
     local spec=()
     case "$LC_VDEV" in
         single) spec=("${DEVS[0]}") ;;
@@ -123,13 +143,20 @@ lc_op_create_pool() {
         raidz1) spec=(raidz1 "${DEVS[0]}" "${DEVS[1]}" "${DEVS[2]}") ;;
         raidz2) spec=(raidz2 "${DEVS[0]}" "${DEVS[1]}" "${DEVS[2]}" "${DEVS[3]}") ;;
         raidz3) spec=(raidz3 "${DEVS[0]}" "${DEVS[1]}" "${DEVS[2]}" "${DEVS[3]}" "${DEVS[4]}") ;;
+        # draid1 = 4 data + 1 parity = 5 legs; C `draid1` is the `draid`
+        # type with parity 1 (ndata defaults to children - nparity = 4).
+        draid1) spec=(draid1 "${DEVS[0]}" "${DEVS[1]}" "${DEVS[2]}" "${DEVS[3]}" "${DEVS[4]}") ;;
+        # Hot-spare cell: a mirror of the first two legs + a third spare
+        # device (C `zpool create tank mirror a b spare=c`).
+        spare) spec=(mirror "${DEVS[0]}" "${DEVS[1]}" spare="${DEVS[2]}") ;;
     esac
     if [ "$BACKEND" = zfs ]; then
-        if [ "$LC_VDEV" = mirror ]; then
+        if [ "$LC_VDEV" = mirror ] || [ "$LC_VDEV" = spare ]; then
             # C parity: a mirror with legs of DIFFERENT sizes (the matrix's
             # 2T "SSD" + 8T "HDD" fleet) is refused ("mirror contains devices
             # of different sizes") unless forced with -f; the mirror's size
-            # is the MIN leg (2T) on both backends.
+            # is the MIN leg (2T) on both backends. The hot-spare cell is a
+            # mirror with a spare leg — same C create path.
             lc_run_c 60 "zpool create -f" zpool create -f -o altroot="$ALTROOT" "$POOL" "${spec[@]}"
         else
             lc_run_c 60 "zpool create" zpool create -o altroot="$ALTROOT" "$POOL" "${spec[@]}"
@@ -140,6 +167,7 @@ lc_op_create_pool() {
             single) lc_opool create "$POOL" "${DEVS[0]}" ;;
             mirror) lc_opool create "$POOL" "${DEVS[0]}" "${DEVS[1]}" --mirror ;;
             raidz*) lc_opool create "$POOL" "${DEVS[@]}" --raidz --parity "$(( ${LC_VDEV#raidz} ))" ;;
+            draid1) lc_opool create "$POOL" "${DEVS[@]}" --draid --parity 1 ;;
         esac
         assert_rc 0 "$RC" "create $LC_VDEV pool $POOL"
     fi

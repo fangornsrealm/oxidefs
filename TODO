@@ -5,5 +5,4 @@
 
 - implemnet AnyRAID
 - implement Raidz Expansion
-- implement DRAID
 - implement odb command line tool

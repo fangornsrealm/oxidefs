@@ -62,19 +62,46 @@ pub(super) fn dsl_executor(
     vdevs: &[Vdev],
     legs: Vec<Arc<dyn BlockIo>>,
 ) -> DslExecutor {
+    // Build one concrete executor over `slice` for `vd` (RAID-Z / DRAID /
+    // mirror / single), type-erased through `DslExecutor::new`. A draid
+    // top whose geometry does not pass C's gates (a corrupt or hand-built
+    // label) falls back to the mirror executor so the pool still opens
+    // (the pool-level error already surfaced at import).
+    fn build_one(vd: &Vdev, slice: Vec<Arc<dyn BlockIo>>) -> DslExecutor {
+        match vd.kind {
+            VdevKind::Raidz => DslExecutor::new(RaidzExecutor::new(
+                slice,
+                vd.nparity as usize,
+                vd.ashift() as u32,
+                VDEV_LABEL_START_SIZE,
+            )),
+            VdevKind::Draid => {
+                let ndata = vd.ndata as u64;
+                let nparity = vd.nparity as u64;
+                let nspares = vd.nspares as u64;
+                let ngroups = vd.ngroups as u64;
+                let ashift = vd.ashift() as u32;
+                match DraidExecutor::new(
+                    slice.clone(),
+                    ashift,
+                    VDEV_LABEL_START_SIZE,
+                    ndata,
+                    nparity,
+                    nspares,
+                    ngroups,
+                ) {
+                    Some(e) => DslExecutor::new(e),
+                    None => DslExecutor::new(PoolExecutor::new(slice, VDEV_LABEL_START_SIZE)),
+                }
+            }
+            _ => DslExecutor::new(PoolExecutor::new(slice, VDEV_LABEL_START_SIZE)),
+        }
+    }
     let ranges = top_leg_ranges(vdevs, legs.len());
     if ranges.len() == 1 {
         // A single top (or the corrupt-label fallback): the flat view over
         // every leg, exactly the legacy behavior.
-        if vdevs[top_idx].kind == VdevKind::Raidz {
-            return DslExecutor::new(RaidzExecutor::new(
-                legs,
-                vdevs[top_idx].nparity as usize,
-                vdevs[top_idx].ashift() as u32,
-                VDEV_LABEL_START_SIZE,
-            ));
-        }
-        return DslExecutor::new(PoolExecutor::new(legs, VDEV_LABEL_START_SIZE));
+        return build_one(&vdevs[top_idx], legs);
     }
     // A multi-top pool: the ranges partition `legs` in the root's child
     // (vdev) order, so range `i` is top `i`'s legs (`vdevs[0].children[i]`
@@ -84,18 +111,38 @@ pub(super) fn dsl_executor(
     for (i, &(start, end)) in ranges.iter().enumerate() {
         let vd = &vdevs[vdevs[0].children[i].get() as usize - 1];
         let slice: Vec<Arc<dyn BlockIo>> = legs[start..end].to_vec();
-        if vd.kind == VdevKind::Raidz {
-            tops.push(Box::new(RaidzExecutor::new(
+        // The multi-top path still needs a `dyn ZioExecutor` (for the
+        // `TopRouter`); build one via a helper that type-erases the
+        // concrete executor into the trait object.
+        let exec: Box<dyn ZioExecutor + Send + Sync> = match vd.kind {
+            VdevKind::Raidz => Box::new(RaidzExecutor::new(
                 slice,
                 vd.nparity as usize,
                 vd.ashift() as u32,
                 VDEV_LABEL_START_SIZE,
-            )));
-        } else {
-            // Mirror or single-disk top: the mirror per-leg semantics over
-            // its own legs (a single disk is a one-leg mirror).
-            tops.push(Box::new(PoolExecutor::new(slice, VDEV_LABEL_START_SIZE)));
-        }
+            )),
+            VdevKind::Draid => {
+                let ndata = vd.ndata as u64;
+                let nparity = vd.nparity as u64;
+                let nspares = vd.nspares as u64;
+                let ngroups = vd.ngroups as u64;
+                let ashift = vd.ashift() as u32;
+                match DraidExecutor::new(
+                    slice.clone(),
+                    ashift,
+                    VDEV_LABEL_START_SIZE,
+                    ndata,
+                    nparity,
+                    nspares,
+                    ngroups,
+                ) {
+                    Some(e) => Box::new(e),
+                    None => Box::new(PoolExecutor::new(slice, VDEV_LABEL_START_SIZE)),
+                }
+            }
+            _ => Box::new(PoolExecutor::new(slice, VDEV_LABEL_START_SIZE)),
+        };
+        tops.push(exec);
     }
     DslExecutor::new(TopRouter::new(tops))
 }
@@ -158,7 +205,10 @@ pub(super) fn propagate_ashift(vdevs: &[Vdev]) {
 /// the mirror's allocatable space is bounded by its smallest leg;
 /// C `vdev_raidz_open`: the RAID-Z's is the smallest leg's **× ncols**,
 /// parity included — the pool's addressable *data* region is then
-/// `raidz_asize_to_psize` of that).
+/// `raidz_asize_to_psize` of that; C `vdev_draid_open`: the DRAID's is the
+/// smallest leg's × ndisks rounded down to the last full group, after
+/// subtracting the reflow scratch reserve — the pool's addressable *data*
+/// region is then `draid_asize_to_psize` of that).
 pub(super) fn propagate_asize(vdevs: &[Vdev]) {
     for i in (0..vdevs.len()).rev() {
         if vdevs[i].children.is_empty() {
@@ -174,6 +224,30 @@ pub(super) fn propagate_asize(vdevs: &[Vdev]) {
             VdevKind::Raidz => {
                 let ncols = vdevs[i].children.len() as u64;
                 vdevs[i].set_asize(min_child.saturating_mul(ncols));
+            }
+            VdevKind::Draid => {
+                // C `vdev_draid_open` (vdev_draid.c:1580): `child_asize =
+                // (child_asize - REFLOW_RESERVE) / ROWHEIGHT * ROWHEIGHT;
+                // *asize = ((child_asize * ndisks) / groupsz) * groupsz`.
+                let Some(cfg) = crate::vdev::draid::draid_config(&vdevs[i]) else {
+                    // A draid top whose geometry we cannot reconstruct
+                    // (a corrupt label): fall back to the mirror bound so
+                    // the pool still opens; the state is `CantOpen`
+                    // (`draid_open` already surfaced the `BadLabel`).
+                    vdevs[i].set_asize(min_child);
+                    continue;
+                };
+                let reserve = crate::vdev::draid_types::VDEV_DRAID_REFLOW_RESERVE;
+                let rowheight = crate::vdev::draid_types::VDEV_DRAID_ROWHEIGHT;
+                let child = if min_child > reserve {
+                    min_child - reserve
+                } else {
+                    0
+                };
+                let child = child / rowheight * rowheight;
+                let groupsz = cfg.groupsz;
+                let asize = ((child * cfg.ndisks) / groupsz) * groupsz;
+                vdevs[i].set_asize(asize);
             }
             _ => vdevs[i].set_asize(min_child),
         }
@@ -241,7 +315,10 @@ pub(super) fn build_node(
         VdevKind::Raidz => crate::vdev::raidz::raidz_new(composite_path, guid)?,
         VdevKind::Draid => crate::vdev::draid::draid_new(composite_path, guid)?,
         VdevKind::Dspare => crate::vdev::draid::draid_spare_new(composite_path, guid)?,
-        VdevKind::Spare => crate::vdev::refused::refused_new(kind, guid)?,
+        // `spare` is a mirror **alias** (C `vdev_spare_ops =
+        // vdev_mirror_ops`, vdev_mirror.c:1023): a pool imported with a
+        // registered hot spare builds it (VDEV-5).
+        VdevKind::Spare => crate::vdev::spare::spare_new(composite_path, guid)?,
         VdevKind::Log => crate::vdev::refused::refused_new(kind, guid)?,
         VdevKind::L2cache => crate::vdev::refused::refused_new(kind, guid)?,
         VdevKind::Indirect => crate::vdev::refused::refused_new(kind, guid)?,
@@ -258,6 +335,19 @@ pub(super) fn build_node(
         // (C's fallback when the key is absent is 1); an out-of-range value
         // is rejected by the kind's `open` (`BadLabel`).
         vd.nparity = node.get_u64("nparity").unwrap_or(1) as u8;
+    }
+    if kind == VdevKind::Draid {
+        // C `vdev_draid_init` (vdev_draid.c:2224): the draid keys are
+        // `draid_ndata` / `draid_nspares` / `draid_ngroups` (the label
+        // emits all three, vdev_draid.c:2213). C rejects a missing
+        // `draid_ndata` (the first `nvlist_lookup` is a hard `EINVAL`
+        // gate), so `ndata == 0` is the "not a valid draid" sentinel and
+        // `draid_open` refuses it (`BadLabel`). `nspares` defaults to 0
+        // (a draid with no spares — the common case); `ngroups` to 1
+        // (C's default map set is `ngroups == 1`).
+        vd.ndata = node.get_u64("draid_ndata").unwrap_or(0) as u8;
+        vd.nspares = node.get_u64("draid_nspares").unwrap_or(0) as u8;
+        vd.ngroups = node.get_u64("draid_ngroups").unwrap_or(1).max(1) as u8;
     }
 
     // Per-top metaslab / alloc surface (C `vdev_noalloc` / `vdev_ms_array` /

@@ -349,6 +349,182 @@ pub(super) fn create_raidz_import_round_trip() {
     );
 }
 
+// -- DRAID (VDEV-3) acceptance ---------------------------------------
+
+/// `n` fresh disk legs for a DRAID create (each a full [`PSIZE`]).
+fn draid_leaves(n: usize) -> Vec<(String, VdevKind, Arc<dyn BlockIo>, u64)> {
+    (0..n)
+        .map(|i| {
+            (
+                format!("dleg{i}"),
+                VdevKind::Disk,
+                dev_arc(MemDevice::new(PSIZE)),
+                PSIZE,
+            )
+        })
+        .collect()
+}
+
+
+#[test]
+pub(super) fn create_raidz5_legs_control() {
+    // Control: a 5-leg RAID-Z (4 data + 1 parity, ncols = 5 — the same
+    // column count as the 5-leg DRAID). If this ALSO fails, the bug is in
+    // the shared create path at ncols >= 5, not DRAID-specific.
+    let spa = Spa::create_raidz("rz5", raidz_leaves(5), 1, &FixedTime(T0), entropy()).unwrap();
+    assert_eq!(spa.state, SpaState::Open);
+    assert_eq!(spa.vdevs.len(), 7);
+}
+
+#[test]
+pub(super) fn create_draid3_legs() {
+    let spa = Spa::create_draid("d3", draid_leaves(3), 2, 1, 0, 1, &FixedTime(T0), entropy()).unwrap();
+    assert_eq!(spa.state, SpaState::Open);
+    assert_eq!(spa.vdevs.len(), 5);
+    assert_eq!(spa.vdevs[1].ndata, 2);
+    assert_eq!(spa.vdevs[1].nparity, 1);
+}
+
+#[test]
+pub(super) fn create_draid_pool_shape_and_config() {
+    // DRAID1 over 5 legs (4 data + 1 parity, ngroups = 1):
+    // root(0) → draid(1, the top) → 5 disks.
+    let spa = Spa::create_draid(
+        "dpool",
+        draid_leaves(5),
+        4,
+        1,
+        0,
+        1,
+        &FixedTime(T0),
+        entropy(),
+    )
+    .unwrap();
+
+    assert_eq!(spa.state, SpaState::Open);
+    assert_eq!(spa.name, "dpool");
+    assert_eq!(spa.vdevs.len(), 7);
+    assert!(matches!(spa.vdevs[0].kind, VdevKind::Root));
+    assert!(matches!(spa.vdevs[1].kind, VdevKind::Draid));
+    assert_eq!(spa.vdevs[1].ndata, 4, "draid ndata");
+    assert_eq!(spa.vdevs[1].nparity, 1, "draid nparity");
+    assert_eq!(spa.vdevs[1].nspares, 0, "draid nspares");
+    assert_eq!(spa.vdevs[1].ngroups, 1, "draid ngroups");
+
+    // The pool's address space is the **data capacity** (parity + spares
+    // excluded): for a 5-leg DRAID1 that is 4/5 of the top's asize
+    // (C `vdev_draid_asize_to_psize`: `(asize / groupwidth) * ndata`).
+    let leg = spa.vdevs[2].asize();
+    let top_asize = spa.vdevs[1].asize();
+    assert!(top_asize > 0, "top asize is set");
+    assert_eq!(
+        spa.data_region_size,
+        (top_asize / 5) * 4,
+        "data capacity = top_asize / 5 * 4"
+    );
+    assert!(
+        spa.data_region_size < top_asize,
+        "parity is excluded"
+    );
+
+    // The config (status) reports the draid top with the draid keys and
+    // 5 disk legs as children.
+    let status = spa.status();
+    let tree = status.get_nvlist("vdev_tree").unwrap();
+    assert_eq!(tree.get_string("type").unwrap(), "draid");
+    assert_eq!(tree.get_u64("nparity").unwrap(), 1);
+    assert_eq!(tree.get_u64("draid_ndata").unwrap(), 4);
+    assert_eq!(tree.get_u64("draid_nspares").unwrap(), 0);
+    assert_eq!(tree.get_u64("draid_ngroups").unwrap(), 1);
+    let children = tree.get_nvlist_array("children").unwrap();
+    assert_eq!(children.len(), 5);
+    assert!(children
+        .iter()
+        .all(|c| c.get_string("type") == Some("disk")));
+}
+
+#[test]
+pub(super) fn create_draid_import_round_trip() {
+    let d0 = dev_arc(MemDevice::new(PSIZE));
+    let d1 = dev_arc(MemDevice::new(PSIZE));
+    let d2 = dev_arc(MemDevice::new(PSIZE));
+    let d3 = dev_arc(MemDevice::new(PSIZE));
+    let d4 = dev_arc(MemDevice::new(PSIZE));
+    let spa = Spa::create_draid(
+        "dpool",
+        vec![
+            ("dleg0".to_string(), VdevKind::Disk, d0.clone(), PSIZE),
+            ("dleg1".to_string(), VdevKind::Disk, d1.clone(), PSIZE),
+            ("dleg2".to_string(), VdevKind::Disk, d2.clone(), PSIZE),
+            ("dleg3".to_string(), VdevKind::Disk, d3.clone(), PSIZE),
+            ("dleg4".to_string(), VdevKind::Disk, d4.clone(), PSIZE),
+        ],
+        4,
+        1,
+        0,
+        1,
+        &FixedTime(T0),
+        entropy(),
+    )
+    .unwrap();
+    let (name, guid, data_region_size) = (spa.name.clone(), spa.guid, spa.data_region_size);
+    drop(spa);
+
+    // Import from the same devices: the draid keys must survive the label
+    // round trip (C `vdev_draid_init` reads `draid_ndata` /
+    // `draid_nspares` / `draid_ngroups` back) and the allocator's data
+    // capacity must match the create-time value.
+    let imported = Spa::import(
+        vec![
+            ("dleg0".to_string(), d0, PSIZE),
+            ("dleg1".to_string(), d1, PSIZE),
+            ("dleg2".to_string(), d2, PSIZE),
+            ("dleg3".to_string(), d3, PSIZE),
+            ("dleg4".to_string(), d4, PSIZE),
+        ],
+        entropy(),
+    )
+    .unwrap();
+    assert_eq!(imported.state, SpaState::Open);
+    assert_eq!(imported.name, name);
+    assert_eq!(imported.guid, guid);
+    assert_eq!(imported.vdevs.len(), 7);
+    assert!(matches!(imported.vdevs[1].kind, VdevKind::Draid));
+    assert_eq!(imported.vdevs[1].ndata, 4, "ndata survives import");
+    assert_eq!(imported.vdevs[1].nparity, 1, "nparity survives import");
+    assert_eq!(imported.vdevs[1].nspares, 0, "nspares survives import");
+    assert_eq!(imported.vdevs[1].ngroups, 1, "ngroups survives import");
+    assert_eq!(imported.data_region_size, data_region_size);
+    assert_eq!(
+        imported.uberblock.unwrap().ub_guid_sum,
+        imported.vdevs[0].guid_sum
+    );
+}
+
+#[test]
+pub(super) fn create_draid_rejects_bad_geometry() {
+    // nparity == 4 exceeds VDEV_DRAID_MAXPARITY (3).
+    assert!(matches!(
+        Spa::create_draid("bad1", draid_leaves(8), 4, 4, 0, 1, &FixedTime(T0), entropy()),
+        Err(Error::InvalidArgument)
+    ));
+    // ndata == 0 is rejected.
+    assert!(matches!(
+        Spa::create_draid("bad2", draid_leaves(3), 0, 1, 0, 1, &FixedTime(T0), entropy()),
+        Err(Error::InvalidArgument)
+    ));
+    // children < ndata + nparity + nspares is rejected.
+    assert!(matches!(
+        Spa::create_draid("bad3", draid_leaves(3), 4, 1, 0, 1, &FixedTime(T0), entropy()),
+        Err(Error::InvalidArgument)
+    ));
+    // ngroups == 0 is rejected.
+    assert!(matches!(
+        Spa::create_draid("bad4", draid_leaves(5), 4, 1, 0, 0, &FixedTime(T0), entropy()),
+        Err(Error::InvalidArgument)
+    ));
+}
+
 #[test]
 pub(super) fn create_raidz_rejects_too_few_leaves() {
     // Parity 2 needs ≥ 3 legs; 2 legs is an "invalid vdev specification".

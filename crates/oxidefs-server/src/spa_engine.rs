@@ -441,6 +441,112 @@ impl SpaPool {
         Self::create_impl(root, name, devices, nparity, altroot)
     }
 
+    /// Create a new DRAID pool over `devices` (C `zpool create
+    /// draid[<parity>][:<data>] <name> <vdev>…`) and register it in `root`.
+    ///
+    /// `ndata` data legs + `nparity` parity legs form one redundancy group
+    /// (`1..=3` parity, `>= 1` data); `nspares` distributed spares are
+    /// additional legs (parsed + validated, not auto-activated in the MVP);
+    /// `ngroups` is the group count per slice (the MVP uses `1`). The pool
+    /// needs at least `ndata + nparity + nspares` devices and a fixed map
+    /// for the total child count (C `vdev_draid_lookup_map`).
+    ///
+    /// # Errors
+    ///
+    /// As in [`Self::create_raidz`] — the geometry additionally fails on a
+    /// child count with no fixed map or on `ngroups` misalignment (C
+    /// `vdev_draid_init`'s gates).
+    pub fn create_draid(
+        root: &Path,
+        name: &str,
+        devices: &[PathBuf],
+        ndata: u8,
+        nparity: u8,
+        nspares: u8,
+        ngroups: u8,
+    ) -> OxideResult<Self> {
+        Self::create_draid_impl(root, name, devices, ndata, nparity, nspares, ngroups, None)
+    }
+
+    /// Create a new DRAID pool over `devices` with an `altroot` (C
+    /// `zpool create -R <root> draid …`).
+    ///
+    /// # Errors
+    ///
+    /// As in [`Self::create_draid`].
+    pub fn create_draid_altroot(
+        root: &Path,
+        name: &str,
+        devices: &[PathBuf],
+        ndata: u8,
+        nparity: u8,
+        nspares: u8,
+        ngroups: u8,
+        altroot: Option<&str>,
+    ) -> OxideResult<Self> {
+        Self::create_draid_impl(root, name, devices, ndata, nparity, nspares, ngroups, altroot)
+    }
+
+    /// The DRAID create body.
+    fn create_draid_impl(
+        root: &Path,
+        name: &str,
+        devices: &[PathBuf],
+        ndata: u8,
+        nparity: u8,
+        nspares: u8,
+        ngroups: u8,
+        altroot: Option<&str>,
+    ) -> OxideResult<Self> {
+        if devices.is_empty() {
+            return Err(Error::InvalidArgument);
+        }
+        if load_registry(root).pools.contains_key(name) {
+            return Err(Error::AlreadyExists);
+        }
+
+        let mut leaves = Vec::with_capacity(devices.len());
+        for path in devices {
+            let kind = vdev_kind_of(path)?;
+            let io = FileBlockIo::open(path, BLOCK_SIZE).map_err(map_io)?;
+            let psize = device_size(path).map_err(map_io)?;
+            let dev = Arc::from_concrete(Arc::new(io));
+            leaves.push((path.display().to_string(), kind, dev, psize));
+        }
+
+        let spa = Spa::create_draid(
+            name,
+            leaves,
+            ndata,
+            nparity,
+            nspares,
+            ngroups,
+            &RealTime,
+            entropy_arc(StdEntropy),
+        )?;
+        let name = spa.name.clone();
+
+        fs::create_dir_all(root).map_err(map_io)?;
+        let mut reg = load_registry(root);
+        reg.pools.insert(
+            name.clone(),
+            SpaPoolEntry {
+                vdevs: devices.to_vec(),
+                altroot: altroot.map(|a| a.to_string()),
+                pending_resilver: None,
+            },
+        );
+        save_registry(root, &reg)?;
+
+        Ok(Self {
+            name,
+            leaves: devices.iter().map(|p| p.display().to_string()).collect(),
+            spa,
+            altroot: altroot.map(|a| a.to_string()),
+            root: root.to_path_buf(),
+        })
+    }
+
     /// The shared create body. `parity == 0` is the mirror/single surface;
     /// `parity > 0` builds a RAID-Z pool (see [`Self::create_raidz`]).
     fn create_impl(

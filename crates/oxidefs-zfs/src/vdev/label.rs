@@ -1034,8 +1034,18 @@ fn node_config(
     if matches!(vd.kind, super::VdevKind::Raidz | super::VdevKind::Draid) {
         // C `vdev_config` (vdev_raidz.c:5442 / vdev_draid.c:2214): the
         // parity column count, emitted on the composite node (a C
-        // `zpool import` reads it back in `vdev_raidz_init`).
+        // `zpool import` reads it back in `vdev_raidz_init` /
+        // `vdev_draid_init`).
         nv.set_u64("nparity", vd.nparity as u64);
+        if vd.kind == super::VdevKind::Draid {
+            // C `vdev_draid_config_generate` (vdev_draid.c:2209): the draid
+            // keys `draid_ndata` / `draid_nspares` / `draid_ngroups` —
+            // read back in `vdev_draid_init` (vdev_draid.c:2234). All three
+            // are emitted (a C `zpool import` requires all of them).
+            nv.set_u64("draid_ndata", vd.ndata as u64);
+            nv.set_u64("draid_nspares", vd.nspares as u64);
+            nv.set_u64("draid_ngroups", vd.ngroups as u64);
+        }
     }
 
     if let Some(top_id) = vd.top {

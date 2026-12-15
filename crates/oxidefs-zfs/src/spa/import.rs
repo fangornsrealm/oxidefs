@@ -495,12 +495,19 @@ impl Spa {
         let txg_number = txg.lock().open().lock().number;
         let top_idx = vdevs[0].children[0].get() as usize - 1;
         let is_raidz = vdevs[top_idx].kind == VdevKind::Raidz;
+        let is_draid = vdevs[top_idx].kind == VdevKind::Draid;
         let data_region_size = if is_raidz {
             crate::vdev::raidz::raidz_asize_to_psize(&vdevs[top_idx], vdevs[top_idx].asize())
+        } else if is_draid {
+            // A DRAID's pool address space is its data capacity (C
+            // `vdev_draid_asize_to_psize` over the top's `asize`) — the
+            // allocatable bytes, parity excluded (the same invariant as
+            // RAID-Z).
+            crate::vdev::draid::draid_asize_to_psize(&vdevs[top_idx], vdevs[top_idx].asize())
         } else {
             data_region_size_of(&psizes).unwrap_or(0)
         };
-        let mut space_asize = if is_raidz {
+        let mut space_asize = if is_raidz || is_draid {
             vdevs[top_idx].asize()
         } else {
             data_region_size
@@ -511,10 +518,19 @@ impl Spa {
         if space_asize < DATA_START {
             return Err(Error::PoolNotFound);
         }
-        let raidz_scale = is_raidz.then(|| crate::vdev::raidz::RaidzScale {
+        // A DRAID top reserves at its **DRAID** row stride (C
+        // `vdev_draid_psize_to_asize`): `draid = Some(ndata)` selects that form,
+        // keeping two adjacent blocks on disjoint physical rows (the RAID-Z
+        // `nparity+1`-rounding is too narrow for the DRAID row stride).
+        let raidz_scale = (is_raidz || is_draid).then(|| crate::vdev::raidz::RaidzScale {
             ashift: vdevs[top_idx].ashift() as u64,
             nparity: vdevs[top_idx].nparity as u64,
-            ncols: vdevs[top_idx].children.len() as u64,
+            ncols: if is_draid {
+                (vdevs[top_idx].ndata + vdevs[top_idx].nparity) as u64
+            } else {
+                vdevs[top_idx].children.len() as u64
+            },
+            draid: is_draid.then_some(vdevs[top_idx].ndata as u64),
         });
         let arc_target = default_arc_target(data_region_size);
         Ok(ImportSetup {
