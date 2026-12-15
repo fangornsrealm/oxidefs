@@ -614,7 +614,6 @@ impl DslPool {
     /// phase before its sync phase. The batch is atomic: the first failure
     /// stops the sync (the remaining jobs are dropped) and the txg is not
     /// recorded; on success the ZILs are synced + cleaned (C
-    /// synced txg are synced + cleaned (C
     /// `zil_sync` / `zil_clean`, from the objset's txg-sync path and
     /// `dsl_pool_sync_done`), the datasets whose ZIL header changed — or
     /// whose receive state changed (the `INCONSISTENT` flag / resume state,
@@ -637,13 +636,23 @@ impl DslPool {
     /// `// NO LOCK ACQUISITION (15.18-R4)` — this body works on `&mut self`
     /// only and must **never** re-acquire a lock the *blocked* caller holds
     /// (the pool `Mutex`, the `Spa` lock, or the pool-registry the caller's
-    /// lock protects). `DslPool` is not `Send` (its `sync_jobs`/`early_jobs`
-    /// closures are not), so this body cannot be boxed onto a *further*
-    /// kworker — it runs on the dispatcher kworker that owns the outer
-    /// create/open/sync seam — and the caller is blocked in
-    /// `wait_for_completion` for the whole dispatch, so any re-acquisition of
-    /// one of those locks by the worker would wedge it forever. A grep test
-    /// (`dsl::pool::tests::r4_no_lock_acquisition`, 15.18-R4) enforces this.
+    /// lock protects). In the kernel build the caller dispatches the *outer*
+    /// seam (create / open / a future sync dispatch) onto a kworker and is
+    /// blocked in `wait_for_completion` for the whole call, so any
+    /// re-acquisition of one of those locks by the worker would wedge it
+    /// forever. A grep test (`dsl::pool::tests::r4_no_lock_acquisition`,
+    /// 15.18-R4) enforces this.
+    ///
+    /// (Corrected 15.20: the earlier text claimed `DslPool` is not `Send`
+    /// because the `sync_jobs`/`early_jobs` closures are not — false. The
+    /// `SyncJob` closures are `Send + Sync`, and `DslPool` is auto-`Send`
+    /// (every field is `Arc` / `Mutex` / `Box` / `BTreeMap` over `Send`
+    /// types; `EntropySource: Send + Sync`). The
+    /// `dsl::pool::tests::dsl_pool_is_send_assert` guard proves it at
+    /// compile time. That means a real second-kworker sync dispatch *is*
+    /// implementable if ever needed — but `sync` is currently inline by
+    /// design, and `tools/stack-audit/stack_audit.py` must NOT list it as
+    /// a seam while it is.)
     #[inline(never)]
     fn sync_inner(&mut self, txg: Txg) -> OxideResult<()> {
         for job in core::mem::take(&mut self.early_jobs) {

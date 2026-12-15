@@ -39,15 +39,20 @@ not the caller's. The caller's stack only pays for the dispatch frame
 (``queue_work`` + ``wait_for_completion`` — a few hundred bytes) plus whatever
 control-flow it ran *before* the seam.
 
-The audit models this: a **seam symbol** (``DslPool::sync``,
-``DslPool::open_impl``, or a ``Zio::execute`` monomorphization) is a *stack
-cut*. When the DFS hits a seam, it records the max depth seen *up to and
-including* the seam as the **dispatcher** depth, and the depth *below* the
-seam as the **worker** depth. A chain is safe when BOTH the dispatcher
-segment and the worst worker segment are ``<= budget`` — the sum need not be.
+The audit models this: a **seam symbol** (``DslPool::open_impl``,
+``Zio::execute`` monomorphizations, the create dispatches — see
+``is_seam``) is a *stack cut*. When the DFS hits a seam, it records the max
+depth seen *up to and including* the seam as the **dispatcher** depth, and
+the depth *below* the seam as the **worker** depth. A chain is safe when
+BOTH the dispatcher segment and the worst worker segment are ``<= budget`` —
+the sum need not be.
 
-This is exactly what ZFS does: ``dsl_pool_sync`` runs its sync work on
-``dp->dp_sync_taskq`` and the zio transform on ``spa->spa_zio_taskq[t][q]``
+This is what the built code does: the create/open paths dispatch their deep
+bodies onto a second engine kworker (``oxidefs_run_deep``) and the zio leaf
+dispatches its body the same way. (C's ``dsl_pool_sync`` runs on
+``dp->dp_sync_taskq``; the Rust port currently runs sync *inline* —
+``DslPool::sync`` is NOT a seam here, and listing it as one was the 15.20
+bug: it hid the create/sync chain's true depth.)
 — each dispatched task gets its own full task stack, and the total depth at
 any instant is ``max(dispatcher, one worker)`` + kernel frames, *not the sum*.
 
@@ -78,14 +83,14 @@ import re, sys, collections, subprocess
 # the audit under-count the true stack, and a function that dispatches but
 # is not in this list would make it over-count):
 #
-#   * ``DslPool::sync``    — the sync engine (C ``dsl_pool_sync``); the
-#                            create path's deep work. ``sync`` dispatches
-#                            the body (``sync_inner``) onto the second
-#                            kworker (``sync_inner_dispatch`` →
-#                            ``run_deep_raw``). Matched as the exact method
-#                            ``sync`` on the ``DslPool`` type (so we do NOT
-#                            match ``destroy_inconsistent``, whose name
-#                            happens to share a ``sync`` substring).
+#   * ``DslPool::sync``    — NOT a seam (removed 2026-12-15). ``sync`` is
+#                            a 0-byte inline wrapper around ``sync_inner``;
+#                            the 15.18 §2.1-B "dispatch the sync body onto
+#                            the second kworker" was documented but never
+#                            implemented. Listing it as a cut hid the
+#                            create/sync chain's true depth and masked a
+#                            live stack overflow (bluescreen 2026-12-15).
+#                            Re-add only if a real dispatch trampoline lands.
 #   * ``DslPool::open_impl`` — the import path's deep work (open + the
 #                            inconsistent-dataset sweep + first sync).
 #                            ``open_impl`` dispatches the body
@@ -99,17 +104,22 @@ import re, sys, collections, subprocess
 #                            (``execute_leaf_dispatch`` → ``run_deep_raw``).
 #                            All ``ZioExecutor`` monomorphisms.
 #
-# This is the 2.1-A + 2.1-B cut of the 15.18 plan: the zio-leaf dispatch
-# (2.1-A) handles the create path (``create_with_config → Zio::execute``,
-# which does **not** go through ``DslPool::sync``) and every chain's AES
-# tail, and the sync/open dispatch (2.1-B) handles the import path's deep
-# body. Both are present in the built code, so both are in this seam list.
+# This is the cut as it actually exists in the built code (15.20,
+# corrected): the create dispatches (create_dsl_and_labels /
+# create_with_config, the 2026-12-13/14 fixes), the import-path open
+# dispatch, and the zio-leaf dispatch — all real ``run_deep_raw``
+# trampolines, all in this seam list. The 15.18 §2.1-B "sync dispatch" was
+# documented and grep-tested but **never implemented** (``DslPool::sync``
+# is a 0 B inline wrapper), so it is NOT in the list: the previous
+# version listed it, and that phantom cut is what masked the 2026-12-15
+# bluescreen.
 #
-# The matching rules are precise (a method named exactly ``sync``,
-# ``open_impl``, or ``execute`` on a type whose name ends in ``Zio``), NOT
-# loose suffixes — ``DslPool::destroy_inconsistent`` must not be a seam (it
-# is part of the worker segment, not a dispatch boundary), and so must
-# ``Objset::write`` etc.
+# The matching rules are precise (a method named exactly ``open_impl`` on
+# ``DslPool``, ``execute`` on a type whose name ends in ``Zio``, or one of
+# the create dispatch methods), NOT loose suffixes —
+# ``DslPool::destroy_inconsistent`` must not be a seam (it is part of the
+# worker segment, not a dispatch boundary), and so must ``Objset::write``
+# etc.
 def is_seam(sym):
     # DslPool::sync is NOT a seam: it is a thin wrapper (0 B frame) that
     # calls `sync_inner` inline — the 15.18 §2.1-B "dispatch the sync body
@@ -270,7 +280,9 @@ def main():
     print(f"module: {ko}")
     print(f"functions: {len(frames)}  | budget (kworker stack): {budget} B "
           f"(effective ~{eff} B)")
-    print(f"seam model: DslPool::sync / DslPool::open_impl / Zio::execute (15.18)")
+    print(f"seam model: DslPool::open_impl / Zio::execute / "
+          f"create_dsl_and_labels_dispatch / create_with_config_dispatch "
+          f"(15.18/15.20 — DslPool::sync is NOT a seam: it is inline, see is_seam)")
     print(f"\n== Functions whose *un-cut* chain reaches >= {threshold} B ==\n")
     seen = set()
     for d, s in ranked:

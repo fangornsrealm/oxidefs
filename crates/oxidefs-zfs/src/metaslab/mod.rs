@@ -1477,28 +1477,22 @@ impl MetaslabGroup {
                 (class, u64::MAX - weight, g.metaslabs[i].start, i)
             })
             .collect();
-        // Best→worst order: a stable sort-by-key would also work, but to
-        // stay recursion-free and allocation-light we use a single-pass
-        // selection: find the smallest key by index, remove it from a
-        // "considered" set, and continue. O(n²) worst-case; n is ≤ 512 so
-        // at most 512 iterations of an O(n) comparison — trivial against
-        // the I/O the allocation performs.
-        let mut considered: Vec<usize> = Vec::with_capacity(n);
-        for _ in 0..n {
-            let mut best_i: Option<usize> = None;
-            let mut best_key: Option<(u8, u64, u64, usize)> = None;
-            for i in 0..n {
-                if considered.contains(&i) {
-                    continue;
-                }
-                let k = keys[i];
-                if best_key.map_or(true, |bk| k < bk) {
-                    best_key = Some(k);
-                    best_i = Some(i);
+        // Best→worst order: walk the remaining candidates by repeatedly
+        // selecting the smallest key — flat on the stack (no sort, no
+        // recursion). Each iteration is O(n) (one min-scan + one retain);
+        // n is ≤ 512 (the 8 TiB leg worst case), so at most ~512 × 512
+        // comparisons — trivial against the I/O the allocation performs.
+        let mut remaining: Vec<usize> = (0..n).collect();
+        while let Some(i) = {
+            let mut best: Option<usize> = None;
+            for &i in &remaining {
+                if best.map_or(true, |b| keys[i] < keys[b]) {
+                    best = Some(i);
                 }
             }
-            let Some(i) = best_i else { break };
-            considered.push(i);
+            best
+        } {
+            remaining.retain(|&x| x != i); // considered now
             let region = g.metaslabs[i].region;
             if tried.contains(&region) {
                 continue;
