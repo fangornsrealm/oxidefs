@@ -491,6 +491,14 @@ lc_fp_topology() {
         raidz1) base=3;  total=6; tops=2 ;;   # add_same_layout: +raidz1
         raidz2) base=4;  total=8; tops=2 ;;
         raidz3) base=5;  total=10; tops=2 ;;
+        # draid1 (3-data + 1-parity over 4 legs) + spare (a mirror, 2 data
+        # legs + a spare device — the spare is not a data leg, so the
+        # topology is a 2-leg mirror): the redundant flow WITHOUT
+        # add_same_layout_vdev (the oxide `opool add` has no draid / spare
+        # verb — a documented VDEV-3/5 gap), so the base legs are the whole
+        # pool (tops=1) and total = base.
+        draid1) base=4;  total=4; tops=1 ;;
+        spare)  base=2;  total=2; tops=1 ;;
     esac
     printf 'tops=%s types=%s legs=%s (base=%s)\n' "$tops" "$LC_VDEV" "$total" "$base"
 }

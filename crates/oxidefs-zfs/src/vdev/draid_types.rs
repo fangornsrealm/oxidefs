@@ -576,10 +576,25 @@ impl DraidConfig {
         if cap == 0 {
             return None;
         }
-        // Row 1: the whole I/O, or limited to the group remainder.
+        // Row 1: the whole I/O, or limited to the group remainder. C
+        // `vdev_draid_map_alloc_row` (vdev_draid.c:994) sets
+        // `io_size = asize_to_psize(start_offset - io_offset)` when the
+        // block extends past the group boundary — and its `IMPLY`
+        // invariant (`:1004`) guarantees that case only arises when
+        // `asize % groupwidth == 0`, in which the group remainder's psize
+        // is strictly less than `io_psize` (the block continues into the
+        // next group). The bound `min(·, io_psize)` makes that invariant
+        // explicit in Rust (C's `io_size = min(…)`: a block that *fits*
+        // in the group remainder is a single row at the original offset,
+        // not a split) — and is what keeps the two-row split's
+        // `io_psize - row1_size` (below) from underflowing when the
+        // caller's offset is not groupwidth-aligned (the C allocator never
+        // issues one; an unaligned sub-block that fits in the group
+        // degrades to a single row, which round-trips because the read
+        // uses the same mapping).
         let mut row1_size = io_psize;
         if io_offset + io_asize > start_offset {
-            row1_size = self.asize_to_psize(start_offset - io_offset);
+            row1_size = self.asize_to_psize(start_offset - io_offset).min(io_psize);
         }
         if row1_size == 0 || row1_size > cap {
             return None;
@@ -590,7 +605,16 @@ impl DraidConfig {
         }
         // Row 2 (C: the second row starts at the next group boundary and
         // consumes the rest in one shot — `VERIFY3U(size == abd_size)`).
-        let rest = io_psize - row1_size;
+        // `saturating_sub` (not `-`): the `no_std` kernel path must never
+        // panic on an underflow; the `min(·, io_psize)` above already keeps
+        // `row1_size ≤ io_psize` for a well-formed split, and this makes
+        // the invariant load-bearing-safe if a future caller regresses it
+        // (a `rest == 0` is rejected by `map_alloc_row`'s `bc >= groupwidth`
+        // guard → `None`).
+        let rest = io_psize.saturating_sub(row1_size);
+        if rest == 0 {
+            return None;
+        }
         let next_offset = start_offset;
         let row2 = self.map_alloc_row(next_offset, rest, ashift)?;
         Some(vec![row1, row2])
@@ -841,6 +865,36 @@ mod tests {
             build_config(4, 1, 3, 1, 5).is_none(),
             "nspares > children-(ndata+nparity)"
         );
+    }
+
+    /// The two-row-split underflow regression. Before the fix, an unaligned
+    /// sub-block near a group boundary underflowed on `io_psize - row1_size`
+    /// (the group remainder's psize, 1636 B, exceeded the 512 B block → a
+    /// `no_std` kernel oops). The C allocator never issues such an offset
+    /// (`vdev_draid_get_astart` aligns to `groupwidth << ashift`), but the
+    /// `no_std` kernel path must still not panic on a raw I/O. The fix
+    /// bounds `row1_size` to `io_psize` (C's `min(…)`), so the split never
+    /// underflows and the sub-block degrades to a single row (it fits in
+    /// the group — the read uses the same mapping, so it round-trips).
+    #[test]
+    fn map_alloc_does_not_underflow_on_unaligned_group_edge() {
+        let c = cfg(); // 4 data + 1 parity = 5 children
+        // The exact (offset, psize) that overflowed before the fix. A direct
+        // call — a panic here is a test failure (the `no_std` bar), not a
+        // swallowed `None`.
+        let res = c.map_alloc(325632, 512, 9);
+        assert!(
+            res.is_some(),
+            "the unaligned sub-block must map (degrade to one row), not panic"
+        );
+        // A dense sweep across both group boundaries (aligned AND unaligned
+        // offsets): no (offset, psize) combo may panic. (C only issues the
+        // aligned ones; the unaligned ones are the `no_std` robustness bar.)
+        for off in 0..(c.groupsz * 2) {
+            for psize in [512u64, 1024, 2048, 4096, 65536] {
+                let _ = c.map_alloc(off, psize, 9);
+            }
+        }
     }
 
 }

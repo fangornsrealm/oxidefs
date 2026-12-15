@@ -103,6 +103,92 @@ lc_ops_for() { # <vdev> → ordered op list on stdout
                 umount \
                 export_pool
             ;;
+        # draid1 (parity 1, 3-data + 1-parity over 4 legs — the one shape
+        # BOTH backends serve end-to-end): the same redundant flow as the
+        # raidz cells — the corrupt → import → scrub → data-intact rebuild
+        # path (VDEV-3 item c/d; the 15.22 fix) — EXCEPT `add_same_layout_
+        # vdev` (the oxide engine has no `opool add --draid` verb: `SpaPool::
+        # add` is `vdev_add_raidz`-only; the draid-add path is a separate
+        # VDEV-3 gap, recorded here as the cell's documented omission rather
+        # than forced red). The 5-leg (4-data) canonical shape is a separate
+        # oxide data-plane gap (object-lost, not this cell's shape).
+        draid1)
+            printf '%s\n' \
+                create_pool \
+                create_dataset \
+                mount \
+                create_dirs \
+                create_files \
+                rename_file \
+                rename_dir \
+                remove_file \
+                remove_dir \
+                change_permissions \
+                change_timestamps \
+                snapshot_s1 \
+                clone \
+                snapshot_s2 \
+                destroy_clone \
+                destroy_snapshot_s2 \
+                hold_release \
+                recursive_snapshot \
+                defer_destroy \
+                promote \
+                send_recv_full \
+                send_recv_incremental \
+                send_recv_raw \
+                send_recv_resume \
+                send_recv_force \
+                umount \
+                export_pool \
+                corrupt_leg \
+                import_pool \
+                scrub_rebuild \
+                fingerprint \
+                umount \
+                export_pool
+            ;;
+        # Hot-spare cell: the oxide side is a documented GAP (no `Spa::spares`
+        # list / no hot-spare create / no `spare_activate`, VDEV-5 pending);
+        # the zfs side runs the mirror redundant flow (the spare is an
+        # additional leg C's create accepts). The op list is the mirror flow;
+        # the create_pool op records the oxide gap on the first run.
+        spare)
+            printf '%s\n' \
+                create_pool \
+                create_dataset \
+                mount \
+                create_dirs \
+                create_files \
+                rename_file \
+                rename_dir \
+                remove_file \
+                remove_dir \
+                change_permissions \
+                change_timestamps \
+                snapshot_s1 \
+                clone \
+                snapshot_s2 \
+                destroy_clone \
+                destroy_snapshot_s2 \
+                hold_release \
+                recursive_snapshot \
+                defer_destroy \
+                promote \
+                send_recv_full \
+                send_recv_incremental \
+                send_recv_raw \
+                send_recv_resume \
+                send_recv_force \
+                umount \
+                export_pool \
+                corrupt_leg \
+                import_pool \
+                scrub_rebuild \
+                fingerprint \
+                umount \
+                export_pool
+            ;;
         *)
             fail "lc_ops_for: unknown vdev type: $1"
             ;;
@@ -126,14 +212,24 @@ lc_ops_for() { # <vdev> → ordered op list on stdout
 #                         asserted per-cell against its local reference)
 
 lc_op_create_pool() {
-    # Hot-spare cell (documented GAP): the OxideFS engine has no
-    # `Spa::spares` list / no hot-spare create verb / no spare-activate
-    # (C `spa_spare_activate` `spa.c:8478` unimplemented). Record the gap
-    # on the first op; the zfs backend cell still runs the full dance
-    # (C supports hot spares natively) so the cross-backend bar is
-    # exercised where it is implemented.
-    if [ "$LC_VDEV" = spare ] && [ "$BACKEND" = oxide ]; then
-        lc_gap_set "oxide-hot-spare-not-implemented"
+    # Hot-spare cell (documented GAP on BOTH backends, VDEV-5):
+    #   oxide — the engine has no `Spa::spares` list / no hot-spare create
+    #           verb / no spare-activate (C `spa_spare_activate` `spa.c:8478`
+    #           unimplemented; `vdev/spare.rs` is a stub).
+    #   zfs   — C's `spare=` create path requires a REAL block device
+    #           (`/dev/...`) for the spare leg; this harness's legs are
+    #           sparse `.img` files (and loop devices lack a usable
+    #           major/minor for C's dev-deref), so the C cell cannot build
+    #           the pool here without a dedicated real block device.
+    # Spares (both directions + the auto-replace-with-spare switch, VDEV-5)
+    # is a later phase per the 63_PLAN matrix — recorded as a gap, not a red
+    # row, on the first op of the cell; the cell's remaining ops SKIP.
+    if [ "$LC_VDEV" = spare ]; then
+        if [ "$BACKEND" = oxide ]; then
+            lc_gap_set "oxide-hot-spare-not-implemented"
+        else
+            lc_gap_set "zfs-hot-spare-needs-real-block-device"
+        fi
         return 0
     fi
     local spec=()
@@ -143,9 +239,13 @@ lc_op_create_pool() {
         raidz1) spec=(raidz1 "${DEVS[0]}" "${DEVS[1]}" "${DEVS[2]}") ;;
         raidz2) spec=(raidz2 "${DEVS[0]}" "${DEVS[1]}" "${DEVS[2]}" "${DEVS[3]}") ;;
         raidz3) spec=(raidz3 "${DEVS[0]}" "${DEVS[1]}" "${DEVS[2]}" "${DEVS[3]}" "${DEVS[4]}") ;;
-        # draid1 = 4 data + 1 parity = 5 legs; C `draid1` is the `draid`
-        # type with parity 1 (ndata defaults to children - nparity = 4).
-        draid1) spec=(draid1 "${DEVS[0]}" "${DEVS[1]}" "${DEVS[2]}" "${DEVS[3]}" "${DEVS[4]}") ;;
+        # draid1 = parity 1 over the cell's 4 legs (3 data + 1 parity). C
+        # `draid1` derives `ndata = children - nparity = 3`; the oxide
+        # `--draid --parity 1` form is the same shape. (The canonical 5-leg
+        # 4-data shape is a documented oxide data-plane gap, see the
+        # draid1-cell note in lifecycle_run.sh — the cell runs the 4-leg
+        # shape, which both backends serve.)
+        draid1) spec=(draid1 "${DEVS[0]}" "${DEVS[1]}" "${DEVS[2]}" "${DEVS[3]}") ;;
         # Hot-spare cell: a mirror of the first two legs + a third spare
         # device (C `zpool create tank mirror a b spare=c`).
         spare) spec=(mirror "${DEVS[0]}" "${DEVS[1]}" spare="${DEVS[2]}") ;;

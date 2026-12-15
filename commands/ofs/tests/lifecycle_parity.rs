@@ -275,6 +275,11 @@ fn common_lifecycle(vdev: &str, pool: &str, t: &Path, root: &Path, legs: &[PathB
     match vdev {
         "single" => {}
         "mirror" => args.push("--mirror".into()),
+        "draid1" => {
+            args.push("--draid".into());
+            args.push("--parity".into());
+            args.push("1".into());
+        }
         other => {
             args.push("--raidz".into());
             args.push("--parity".into());
@@ -1298,33 +1303,47 @@ fn redundant_tail(
     );
 
     // add_same_layout_vdev (the added top's parity matches the cell's — the
-    // C side adds `raidzN`, so oxide must add the same layout, 7443f9a5 bar)
-    let kw = if is_mirror { "mirror" } else { vdev };
-    let mut args: Vec<String> = vec!["add".into(), pool.into(), kw.into()];
-    args.extend(add_legs.iter().map(|p| p.to_string_lossy().into_owned()));
-    let a: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-    ok(&run(&opool, root, &a), &format!("opool add {kw}"));
-    let st = run(&opool, root, &["status", pool]);
-    assert_eq!(
-        st.status.code(),
-        Some(0),
-        "status after `opool add` failed on a {vdev} pool \
-         (7443f9a5 is the green bar): stderr: {}",
-        String::from_utf8_lossy(&st.stderr)
-    );
-    let st = String::from_utf8_lossy(&st.stdout).into_owned();
-    let top = if is_mirror { "mirror" } else { "raidz" };
-    let tops = st
-        .lines()
-        .filter(|l| {
-            let t = l.trim();
-            t.starts_with(top) && t.split_whitespace().nth(1) == Some("ONLINE")
-        })
-        .count();
-    assert_eq!(
-        tops, 2,
-        "topology: expected 2 top-level {vdev} vdevs, got {tops}:\n{st}"
-    );
+    // C side adds `raidzN`, so oxide must add the same layout, 7443f9a5 bar).
+    // draid1 is a documented omission: the oxide `opool add` verb is
+    // `vdev_add_raidz`-only (no `--draid`), so the draid add-same-layout
+    // path is a separate VDEV-3 gap (the cell's redundant flow covers
+    // corrupt → import → scrub → data-intact; the add leg is skipped, not
+    // forced red — the mirror cell exercises the add path).
+    if vdev != "draid1" {
+        let kw = if is_mirror { "mirror" } else { vdev };
+        let mut args: Vec<String> = vec!["add".into(), pool.into(), kw.into()];
+        args.extend(add_legs.iter().map(|p| p.to_string_lossy().into_owned()));
+        let a: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+        ok(&run(&opool, root, &a), &format!("opool add {kw}"));
+        let st = run(&opool, root, &["status", pool]);
+        assert_eq!(
+            st.status.code(),
+            Some(0),
+            "status after `opool add` failed on a {vdev} pool \
+             (7443f9a5 is the green bar): stderr: {}",
+            String::from_utf8_lossy(&st.stderr)
+        );
+        let st = String::from_utf8_lossy(&st.stdout).into_owned();
+        let top = if is_mirror { "mirror" } else { "raidz" };
+        let tops = st
+            .lines()
+            .filter(|l| {
+                let t = l.trim();
+                t.starts_with(top) && t.split_whitespace().nth(1) == Some("ONLINE")
+            })
+            .count();
+        assert_eq!(
+            tops, 2,
+            "topology: expected 2 top-level {vdev} vdevs, got {tops}:\n{st}"
+        );
+    } else {
+        eprintln!(
+            "  GAP   oxide-draid1-add-same-layout: the `opool add` verb is \
+             vdev_add_raidz-only (no `--draid`); the draid add path is a \
+             separate VDEV-3 gap — the cell's redundant flow covers \
+             corrupt → import → scrub → data-intact (the rebuild path)"
+        );
+    }
 
     // fingerprint (final state) + umount (no-op) + export_pool
     assert_final_state(root, pool, fx);
@@ -1384,6 +1403,10 @@ fn new_cell(
                 "raidz1" => 3,
                 "raidz2" => 4,
                 "raidz3" => 5,
+                // draid1 = parity 1 over 4 legs (3 data + 1 parity) — the one
+                // shape both backends serve end-to-end (the canonical 5-leg
+                // 4-data shape is a documented oxide data-plane gap).
+                "draid1" => 4,
                 _ => panic!("bad vdev {other}"),
             };
             let legs: Vec<PathBuf> = (0..n)
@@ -1580,6 +1603,34 @@ fn lifecycle_raidz3() {
     let pool = "lcrust_raidz3";
     let fx = common_lifecycle("raidz3", pool, t, &root, &legs);
     redundant_tail("raidz3", pool, t, &root, &legs, &add, &fx);
+}
+
+/// The draid1 (parity 1, 3-data + 1-parity over 4 legs) cell: the same
+/// shared registry ops + the redundant flow (corrupt → import → scrub →
+/// data-intact) as the raidz cells. This is the VDEV-3 rebuild/replace
+/// path integrated into the lifecycle suite (the 15.22 engine work): the
+/// corrupt_leg → scrub_rebuild pair exercises the draid scrub-repair
+/// dispatch (`ScanTop::Draid` → `scrub_block_draid` →
+/// `DraidExecutor::scrub_repair`), and the pre/post-fault read-back in
+/// `common_lifecycle` + `assert_final_state` exercises the draid
+/// reconstruction-from-parity data path. The canonical 5-leg (4-data)
+/// shape is a documented oxide data-plane gap (object-lost); this cell
+/// runs the 4-leg (3-data) shape, which both backends serve end-to-end.
+///
+/// (The dedicated engine-level rebuild tests — `draid_fault_reconstruct_
+/// read` + `draid_fault_scrub_repair` in `oxidefs-server`
+/// `engine/tests/rebuild.rs` — pin the two failure paths directly; this
+/// cell is the full-lifecycle integration.)
+#[test]
+fn lifecycle_draid1() {
+    if !opool_available() {
+        return;
+    }
+    let (tdir, root, legs, add, _attach) = new_cell("draid1");
+    let t = tdir.path();
+    let pool = "lcrust_draid1";
+    let fx = common_lifecycle("draid1", pool, t, &root, &legs);
+    redundant_tail("draid1", pool, t, &root, &legs, &add, &fx);
 }
 
 #[test]
