@@ -111,12 +111,17 @@ import re, sys, collections, subprocess
 # is part of the worker segment, not a dispatch boundary), and so must
 # ``Objset::write`` etc.
 def is_seam(sym):
-    # DslPool::sync — the exact method `sync` (4 chars) on the `DslPool`
-    # type. The mangled `NtB4_7DslPool4sync` ends with `DslPool` + the
-    # 4-char method `sync`; a longer method ending in `sync` (like
-    # `destroy_inconsistent`, 20 chars) does not match the `4sync` boundary.
-    if sym.endswith("NtB4_7DslPool4sync"):
-        return True
+    # DslPool::sync is NOT a seam: it is a thin wrapper (0 B frame) that
+    # calls `sync_inner` inline — the 15.18 §2.1-B "dispatch the sync body
+    # onto the second kworker" was documented and grep-tested but never
+    # implemented. Treating it as a cut (as this list did until
+    # 2026-12-15) hid the true un-cut depth of the create/open/sync chain
+    # and masked a live 16 KiB kworker stack overflow (bluescreen
+    # 2026-12-15, `find_valid_locked` → sort → `quicksort`).
+    # The sort that caused the overflow has been removed (2026-12-15 fix:
+    # linear minimum-selection, matching C's `avl_find` + `AVL_NEXT` scan).
+    # If a future implementation actually dispatches `sync` (i.e. adds a
+    # `run_deep_raw` trampoline), re-add this entry and update the comment.
     # DslPool::open_impl — the exact method `open_impl` (9 chars) on the
     # `DslPool` type.
     if sym.endswith("NtB4_7DslPool9open_impl"):

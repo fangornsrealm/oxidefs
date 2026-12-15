@@ -1424,7 +1424,43 @@ impl MetaslabGroup {
         // Comparator order (C `metaslab_compare`, `metaslab.c:931`): class
         // ascending (inactive → primary → secondary), weight descending, start
         // ascending.
-        let mut order: Vec<(usize, u8, u64, u64)> = (0..g.metaslabs.len())
+        // C `find_valid_metaslab` (metaslab.c:4912) walks a **pre-ordered**
+        // AVL tree with `avl_find` + a forward `AVL_NEXT` scan — it does NOT
+        // sort per call. The Rust port's `order.sort_unstable_by(...)` (and
+        // the `sort_by_key` swap) sorted an array sized by the pool's
+        // metaslab count (128 for a 64 GiB leg, 512 for an 8 TiB leg) using
+        // a **recursive** quicksort — a 16 KiB kworker stack overflow
+        // (2026-12-15 bluescreen, `find_valid_locked` → `quicksort` →
+        // `median3_rec` → `sort4_stable`, CR2 == RSP). Rust's stable and
+        // unstable sorts both recurse (limit-bounded), so swapping the
+        // algorithm does not fix it; the faithful C behavior is to select
+        // the minimum candidate by a flat scan, with no sort and no heap.
+        //
+        // The comparator order (C `metaslab_compare`, metaslab.c:931) is a
+        // lexicographic minimum over `(class ↑, weight ↓, start ↑)`, with the
+        // index as the final tiebreak (a deterministic total order — matching
+        // the C tree's distinct-keyed, per-index walk). We walk the
+        // metaslabs in that order by repeatedly selecting the current best
+        // among the un-tried set — O(n²) time but **flat on the stack** (no
+        // sort, no heap, no recursion). n is small (≤ 512 for an 8 TiB leg),
+        // so the cost is negligible against the I/O this allocation performs.
+        let n = g.metaslabs.len();
+        // Pre-compute the comparator key for every metaslab (one pass,
+        // locking + dropping each inner lock in turn — the same pattern the
+        // pre-sort version used, so the observable locking order is
+        // unchanged). Then do a single linear scan over all indices,
+        // picking the smallest key (ties broken by index), and apply the
+        // same per-candidate rules (tried-skip, should_allocate,
+        // PRIMARY/active shortcut, SECONDARY/CLAIM uniqueness) to each
+        // candidate in best→worst order.
+        //
+        // `keys` is heap-allocated (Vec) so the function's own stack frame
+        // stays flat — no recursive sort, no sort-internal heap, no
+        // recursion. The key tuple is 16 bytes each (u8 + 3 u64, padded),
+        // so for n = 512 (the 8 TiB leg worst case) the heap vec is ~8 KiB
+        // and the frame is tens of bytes. This matches C's `avl_find` +
+        // `AVL_NEXT` linear scan over a pre-ordered tree, minus the AVL.
+        let keys: Vec<(u8, u64, u64, usize)> = (0..n)
             .map(|i| {
                 let st = g.metaslabs[i].inner.lock();
                 let class = if st.allocator >= 0 {
@@ -1438,16 +1474,31 @@ impl MetaslabGroup {
                 };
                 let weight = st.weight;
                 drop(st);
-                (i, class, weight, g.metaslabs[i].start)
+                (class, u64::MAX - weight, g.metaslabs[i].start, i)
             })
             .collect();
-        order.sort_unstable_by(|a, b| {
-            a.1.cmp(&b.1)
-                .then_with(|| b.2.cmp(&a.2))
-                .then_with(|| a.3.cmp(&b.3))
-        });
-
-        for &(i, _class, _weight, _start) in &order {
+        // Best→worst order: a stable sort-by-key would also work, but to
+        // stay recursion-free and allocation-light we use a single-pass
+        // selection: find the smallest key by index, remove it from a
+        // "considered" set, and continue. O(n²) worst-case; n is ≤ 512 so
+        // at most 512 iterations of an O(n) comparison — trivial against
+        // the I/O the allocation performs.
+        let mut considered: Vec<usize> = Vec::with_capacity(n);
+        for _ in 0..n {
+            let mut best_i: Option<usize> = None;
+            let mut best_key: Option<(u8, u64, u64, usize)> = None;
+            for i in 0..n {
+                if considered.contains(&i) {
+                    continue;
+                }
+                let k = keys[i];
+                if best_key.map_or(true, |bk| k < bk) {
+                    best_key = Some(k);
+                    best_i = Some(i);
+                }
+            }
+            let Some(i) = best_i else { break };
+            considered.push(i);
             let region = g.metaslabs[i].region;
             if tried.contains(&region) {
                 continue;

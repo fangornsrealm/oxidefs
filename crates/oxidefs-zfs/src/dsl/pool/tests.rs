@@ -135,6 +135,16 @@ pub(super) const LOG_POS_B: u64 = 6 << 20;
 /// on-disk entry encoding, independent of the metaslab's ashift).
 pub(super) const LOG_UNIT: u64 = 1 << 9;
 
+/// Compile-time Send assertion: `DslPool` must be `Send` so the kernel
+/// (`no_std`) build can box it and dispatch `sync_inner` onto the second
+/// engine kworker (the 15.18 §2.1-B sync seam — `oxidefs_run_deep`).
+/// Every field is `Arc` / `Mutex` / `Box` / `BTreeMap` over `Send` types,
+/// and `EntropySource: Send + Sync`, so `DslPool` is auto-`Send`.
+/// This assertion is the regression guard: if a future field breaks
+/// `Send`, the build fails here (not at the dispatch site).
+fn _dsl_pool_is_send_assert<T: Send>() {}
+const _: fn() = _dsl_pool_is_send_assert::<super::DslPool>;
+
 /// 15.18-R4 (the dispatch-seam no-lock-acquisition invariant): the deep
 /// work dispatch body (`DslPool::sync_inner` — the body the kernel build
 /// runs on the second kworker) must not acquire any lock the *blocked*
