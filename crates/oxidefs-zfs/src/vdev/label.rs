@@ -1175,6 +1175,9 @@ fn node_config(
 }
 
 fn min_alloc(vd: &Vdev) -> u64 {
+    if vd.kind == super::VdevKind::Draid {
+        return super::draid::draid_min_alloc(vd);
+    }
     let ashift = if vd.ashift() == 0 { 12 } else { vd.ashift() };
     1u64 << ashift.min(16)
 }
@@ -1183,6 +1186,17 @@ fn min_alloc(vd: &Vdev) -> u64 {
 /// stamps **both** with the leaf `min_asize` (oracle label: 512/512 for an
 /// ashift-9 leaf), so both derive from the leaves' minimum allocation.
 fn pool_alloc(vdevs: &[Vdev]) -> u64 {
+    // C (spa.c:1542 `vdev_spa_set_alloc`): the pool's `min_alloc`/`max_alloc`
+    // derive from the **top** vdev's `vdev_op_min_alloc` (vdev.c:429
+    // `vdev_get_min_alloc`), not the leaves. A draid top's min_alloc is
+    // `vdev_draid_min_alloc` (vdev_draid.c:1185) = `ndata << ashift`
+    // (C label: 1536 = 3<<9 for a 3-data/1-parity draid) — not the leaf's
+    // `1 << ashift` (512). A non-draid top has no `vdev_op_min_alloc`, so the
+    // pool's value is the leaf's minimum allocation (the 512 for an ashift-9
+    // leaf).
+    if let Some(top) = vdevs.iter().find(|v| v.kind == super::VdevKind::Draid) {
+        return super::draid::draid_min_alloc(top);
+    }
     let mut min = u64::MAX;
     for vd in vdevs.iter().filter(|v| is_leaf(v)) {
         let a = min_alloc(vd);
@@ -1707,6 +1721,63 @@ mod tests {
         assert!(disks[0].get_u64("metaslab_shift").is_none());
         assert!(disks[0].get_u64("rotational").is_none());
         assert_eq!(disks[0].get_u64("create_txg"), Some(1)); // C stamps create_txg on every node
+    }
+
+    // draid1, 3 data + 1 parity (4 legs), ashift 9 — the C 2.4.5 oracle label
+    // (zdb -l -v, 2 GiB × 4-leg shape) stamps, on BOTH the pool head and the
+    // draid top node: `min_alloc: 1536` / `max_alloc: 1536` (= `ndata << ashift`
+    // = 3<<9, C `vdev_draid_min_alloc`, vdev_draid.c:1185), and the
+    // `org.openzfs:draid` feature in `features_for_read`.
+    #[cfg(not(feature = "no_std"))]
+    #[test]
+    fn draid1_config_min_alloc_and_feature() {
+        use crate::vdev::Vdev;
+        use core::num::NonZeroU64;
+        let mut root = Vdev::new_root().unwrap();
+        root.guid = 1000;
+        let draid_id = NonZeroU64::new(2).unwrap();
+        root.children = vec![draid_id];
+
+        let mut draid = super::super::draid::draid_new(None, 2000).unwrap();
+        draid.top = NonZeroU64::new(2);
+        draid.parent = NonZeroU64::new(1);
+        draid.set_ashift(9);
+        draid.ndata = 3;
+        draid.nparity = 1;
+        draid.nspares = 0;
+        draid.ngroups = 1;
+        let children: Vec<NonZeroU64> = (3..7).map(|i| NonZeroU64::new(i).unwrap()).collect();
+        draid.children = children.clone();
+
+        let mut legs = Vec::new();
+        for (k, id) in children.iter().enumerate() {
+            let mut leg = Vdev::new_disk(&format!("/dev/leg{}", k), 3000 + k as u64).unwrap();
+            leg.top = NonZeroU64::new(2);
+            leg.parent = Some(draid_id);
+            leg.set_ashift(9);
+            legs.push(leg);
+        }
+        let vdevs: Vec<Vdev> = std::iter::once(root)
+            .chain(std::iter::once(draid))
+            .chain(legs)
+            .collect();
+
+        let config = vdev_config_generate(&vdevs, "mp", 1000, 3, POOL_STATE_ACTIVE, 1, None, 3000);
+        // The pool head: both the min and max allocation are the draid
+        // group's data sectors (C: 1536 = 3<<9), not the leaf's 512.
+        assert_eq!(config.get_u64("min_alloc"), Some(3 << 9), "pool min_alloc = ndata << ashift");
+        assert_eq!(config.get_u64("max_alloc"), Some(3 << 9), "pool max_alloc = ndata << ashift");
+
+        // The draid top node carries the same min_alloc.
+        let tree = config.get_nvlist("vdev_tree").unwrap();
+        assert_eq!(tree.get_string("type"), Some("draid"));
+        assert_eq!(tree.get_u64("min_alloc"), Some(3 << 9), "draid node min_alloc");
+
+        // The `org.openzfs:draid` feature is present (C requires it on import:
+        // vdev.c:906 `ENOTSUP` without it → "insufficient replicas").
+        let feats = config.get_nvlist("features_for_read").unwrap();
+        assert!(feats.get_bool("org.openzfs:draid").unwrap_or(false), "draid feature set");
+        assert!(feats.get_bool("com.delphix:hole_birth").unwrap_or(false), "hole_birth still set");
     }
 
     #[cfg(not(feature = "no_std"))]
