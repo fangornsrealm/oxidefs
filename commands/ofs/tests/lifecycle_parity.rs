@@ -275,10 +275,10 @@ fn common_lifecycle(vdev: &str, pool: &str, t: &Path, root: &Path, legs: &[PathB
     match vdev {
         "single" => {}
         "mirror" => args.push("--mirror".into()),
-        "draid1" => {
+        "draid1" | "draid2" | "draid3" => {
             args.push("--draid".into());
             args.push("--parity".into());
-            args.push("1".into());
+            args.push(vdev.strip_prefix("draid").unwrap().into());
         }
         other => {
             args.push("--raidz".into());
@@ -1304,12 +1304,12 @@ fn redundant_tail(
 
     // add_same_layout_vdev (the added top's parity matches the cell's — the
     // C side adds `raidzN`, so oxide must add the same layout, 7443f9a5 bar).
-    // draid1 is a documented omission: the oxide `opool add` verb is
+    // draid1/2/3 is a documented omission: the oxide `opool add` verb is
     // `vdev_add_raidz`-only (no `--draid`), so the draid add-same-layout
     // path is a separate VDEV-3 gap (the cell's redundant flow covers
     // corrupt → import → scrub → data-intact; the add leg is skipped, not
     // forced red — the mirror cell exercises the add path).
-    if vdev != "draid1" {
+    if !vdev.starts_with("draid") {
         let kw = if is_mirror { "mirror" } else { vdev };
         let mut args: Vec<String> = vec!["add".into(), pool.into(), kw.into()];
         args.extend(add_legs.iter().map(|p| p.to_string_lossy().into_owned()));
@@ -1338,7 +1338,7 @@ fn redundant_tail(
         );
     } else {
         eprintln!(
-            "  GAP   oxide-draid1-add-same-layout: the `opool add` verb is \
+            "  GAP   oxide-{vdev}-add-same-layout: the `opool add` verb is \
              vdev_add_raidz-only (no `--draid`); the draid add path is a \
              separate VDEV-3 gap — the cell's redundant flow covers \
              corrupt → import → scrub → data-intact (the rebuild path)"
@@ -1407,6 +1407,10 @@ fn new_cell(
                 // shape both backends serve end-to-end (the canonical 5-leg
                 // 4-data shape is a documented oxide data-plane gap).
                 "draid1" => 4,
+                // draid2/draid3 = parity 2/3 over 6 legs (4-data/2-parity and
+                // 3-data/3-parity) — the oxide engine round-trips data
+                // end-to-end on both (verified create/write/read md5-MATCH).
+                "draid2" | "draid3" => 6,
                 _ => panic!("bad vdev {other}"),
             };
             let legs: Vec<PathBuf> = (0..n)
@@ -1631,6 +1635,43 @@ fn lifecycle_draid1() {
     let pool = "lcrust_draid1";
     let fx = common_lifecycle("draid1", pool, t, &root, &legs);
     redundant_tail("draid1", pool, t, &root, &legs, &add, &fx);
+}
+
+/// The draid2 (parity 2, 4-data + 2-parity over 6 legs) cell: the same
+/// shared registry ops + the redundant flow (corrupt → import → scrub →
+/// data-intact) as the draid1/raidz cells. Losing ONE leg is well within
+/// draid2's 2-parity budget, so the corrupt_leg → scrub_rebuild pair is
+/// green. The data-plane (reconstruction from the two parity columns) is
+/// pinned by the engine test `draid2_reconstructs_two_failed_data_legs`;
+/// this cell is the full-lifecycle integration.
+#[test]
+fn lifecycle_draid2() {
+    if !opool_available() {
+        return;
+    }
+    let (tdir, root, legs, add, _attach) = new_cell("draid2");
+    let t = tdir.path();
+    let pool = "lcrust_draid2";
+    let fx = common_lifecycle("draid2", pool, t, &root, &legs);
+    redundant_tail("draid2", pool, t, &root, &legs, &add, &fx);
+}
+
+/// The draid3 (parity 3, 3-data + 3-parity over 6 legs) cell: the same
+/// shared registry ops + the redundant flow as the other draid cells.
+/// Losing ONE leg is within draid3's 3-parity budget → corrupt_leg →
+/// scrub_rebuild is green. The create/shape engine test
+/// `create_draid3_legs` pins the 6-leg 3-parity geometry; this cell is the
+/// full-lifecycle integration.
+#[test]
+fn lifecycle_draid3() {
+    if !opool_available() {
+        return;
+    }
+    let (tdir, root, legs, add, _attach) = new_cell("draid3");
+    let t = tdir.path();
+    let pool = "lcrust_draid3";
+    let fx = common_lifecycle("draid3", pool, t, &root, &legs);
+    redundant_tail("draid3", pool, t, &root, &legs, &add, &fx);
 }
 
 #[test]

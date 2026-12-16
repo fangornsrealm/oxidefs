@@ -83,9 +83,9 @@ case "$LC_REPEAT" in
     ''|*[!0-9]*|0) printf 'repeat must be a positive integer\n' >&2; exit 2 ;;
 esac
 case "$VDEV_FILTER" in
-    all) VDEV_TYPES=(single mirror raidz1 raidz2 raidz3 draid1 spare) ;;
-    single|mirror|raidz1|raidz2|raidz3|draid1|spare) VDEV_TYPES=("$VDEV_FILTER") ;;
-    *) printf 'VDEV must be single|mirror|raidz1|raidz2|raidz3|draid1|spare|all\n' >&2; exit 2 ;;
+    all) VDEV_TYPES=(single mirror raidz1 raidz2 raidz3 draid1 draid2 draid3 spare) ;;
+    single|mirror|raidz1|raidz2|raidz3|draid1|draid2|draid3|spare) VDEV_TYPES=("$VDEV_FILTER") ;;
+    *) printf 'VDEV must be single|mirror|raidz1|raidz2|raidz3|draid1|draid2|draid3|spare|all\n' >&2; exit 2 ;;
 esac
 
 # ── root (the zfs backend) ──────────────────────────────────────────────
@@ -288,8 +288,8 @@ lc_interop_z2ox() {
             return 20
         fi
         # A→B parity gate (63_PLAN §0: "A→B is gated on K9 G3 ... allows
-        # SKIPPED (K9-G3) for that half"): the zfs-built draid1 / spare pool
-        # is imported by OxideFS and fails with the Corrupt class (C's
+        # SKIPPED (K9-G3) for that half"): the zfs-built draid1/2/3 / spare
+        # pool is imported by OxideFS and fails with the Corrupt class (C's
         # draid/spare label layout — the `draid1:` section, the spares
         # array — is not yet round-tripped by the Rust import). The op
         # pass is GREEN on BOTH backends (the corrupt→import→scrub→
@@ -298,7 +298,7 @@ lc_interop_z2ox() {
         # gap. Record it (the cell's rebuild-path row stays PASS; the z2ox
         # row is the gap), not a hard FAIL. Flips to PASS when the Rust
         # import round-trips C's draid/spare label layout (VDEV-3/VDEV-5).
-        if { [ "$LC_VDEV" = draid1 ] || [ "$LC_VDEV" = spare ]; } \
+        if { [ "$LC_VDEV" = draid1 ] || [ "$LC_VDEV" = draid2 ] || [ "$LC_VDEV" = draid3 ] || [ "$LC_VDEV" = spare ]; } \
            && printf '%s\n' "$err_save" | grep -qF 'data corrupt or checksum mismatch'; then
             printf '  GAP   z2ox: `opool import` of the C-built %s pool (A→B parity, K9-G3 gated): %s\n' "$LC_VDEV" "$err_save"
             printf '        root cause: the Rust import does not yet round-trip C'"'"'s %s label layout (the draid section / spares array). The rebuild path is GREEN on both backends (op pass); only the A→B cross-backend import of the C-built pool is the gap. Recorded as gap oxide-import-c-%s; flips to PASS when the Rust import round-trips it (VDEV-3/VDEV-5).\n' "$LC_VDEV" "$LC_VDEV"
@@ -478,6 +478,14 @@ run_cell() {
         # the cell records `oxide-draid1-4data-object-lost` as a GAP on the
         # 5-leg shape when that defect is hit, and runs the 4-leg shape green.
         draid1) legs=4 ;;
+        # draid2/draid3 = parity 2/3 over 6 legs (4-data/2-parity and
+        # 3-data/3-parity). `--draid --parity 2|3` over 6 devices; `ndata =
+        # children - nparity`. The oxide engine round-trips data end-to-end
+        # on both (verified create/write/read md5-MATCH); the shell cell runs
+        # the 6-leg shape (the smallest draid2/3 geometry, the draid1
+        # 4-leg-equivalent).
+        draid2) legs=6 ;;
+        draid3) legs=6 ;;
         # A hot spare cell is a mirror (2 legs) + 1 spare device — the
         # cell's spare is on leg_2 (DEVS[2] is the spare, not a data leg).
         spare) legs=3 ;;
@@ -532,6 +540,7 @@ run_cell() {
     #           4-leg `--draid --parity 1` shape, the one geometry both
     #           backends serve; the canonical 5-leg (4-data) shape is a
     #           documented oxide data-plane gap, see the draid1 cell note)
+    #   draid2/3: 8T x 6 base + 8T x 6 add (the 6-leg parity-2/3 shape)
     #   spare:  8T x N (a mirror of the first two + a spare device)
     local GiB=$((1024 ** 3)) TiB=$((1024 ** 4)) sz
     for i in $(seq 0 $((legs - 1))); do
@@ -539,7 +548,7 @@ run_cell() {
             single)  sz=$((64 * GiB)) ;;
             mirror)  [ "$i" = 0 ] && sz=$((2 * TiB)) || sz=$((8 * TiB)) ;;
             raidz*)  sz=$((8 * TiB)) ;;
-            draid1)  sz=$((8 * TiB)) ;;
+            draid*)  sz=$((8 * TiB)) ;;
             spare)   sz=$((8 * TiB)) ;;
         esac
         lc_mkleg "$CELL_DIR/leg_${i}.img" "$sz"
@@ -553,7 +562,7 @@ run_cell() {
             lc_mkleg "$CELL_DIR/leg_add_${i}.img" "$(case "$vdev" in
                 mirror) [ "$i" = 0 ] && printf '%s' $((2 * TiB)) || printf '%s' $((8 * TiB)) ;;
                 raidz*) printf '%s' $((8 * TiB)) ;;
-                draid1) printf '%s' $((8 * TiB)) ;;
+                draid*) printf '%s' $((8 * TiB)) ;;
                 spare)  printf '%s' $((8 * TiB)) ;;
             esac)"
         done

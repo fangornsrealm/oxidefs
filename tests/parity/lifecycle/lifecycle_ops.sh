@@ -148,6 +148,48 @@ lc_ops_for() { # <vdev> → ordered op list on stdout
                 umount \
                 export_pool
             ;;
+        # draid2/draid3 (parity 2/3 over 6 legs): the same redundant flow as
+        # draid1 — corrupt → import → scrub → data-intact (VDEV-3 c/d) — the
+        # rebuild path exercises TWO- and THREE-fault-tolerant reconstruction
+        # (the engine tests `draid2_reconstructs_two_failed_data_legs` and the
+        # draid3 create/shape tests pass in the oxide engine). `add_same_
+        # layout_vdev` is omitted as for draid1 (no `opool add --draid` verb).
+        draid2|draid3)
+            printf '%s\n' \
+                create_pool \
+                create_dataset \
+                mount \
+                create_dirs \
+                create_files \
+                rename_file \
+                rename_dir \
+                remove_file \
+                remove_dir \
+                change_permissions \
+                change_timestamps \
+                snapshot_s1 \
+                clone \
+                snapshot_s2 \
+                destroy_clone \
+                destroy_snapshot_s2 \
+                hold_release \
+                recursive_snapshot \
+                defer_destroy \
+                promote \
+                send_recv_full \
+                send_recv_incremental \
+                send_recv_raw \
+                send_recv_resume \
+                send_recv_force \
+                umount \
+                export_pool \
+                corrupt_leg \
+                import_pool \
+                scrub_rebuild \
+                fingerprint \
+                umount \
+                export_pool
+            ;;
         # Hot-spare cell: the oxide side is a documented GAP (no `Spa::spares`
         # list / no hot-spare create / no `spare_activate`, VDEV-5 pending);
         # the zfs side runs the mirror redundant flow (the spare is an
@@ -246,6 +288,11 @@ lc_op_create_pool() {
         # draid1-cell note in lifecycle_run.sh — the cell runs the 4-leg
         # shape, which both backends serve.)
         draid1) spec=(draid1 "${DEVS[0]}" "${DEVS[1]}" "${DEVS[2]}" "${DEVS[3]}") ;;
+        # draid2/draid3 = parity 2/3 over the cell's 6 legs (C `draidN`:
+        # `ndata = children - nparity`). 6 legs = 4-data/2-parity (draid2)
+        # and 3-data/3-parity (draid3).
+        draid2) spec=(draid2 "${DEVS[0]}" "${DEVS[1]}" "${DEVS[2]}" "${DEVS[3]}" "${DEVS[4]}" "${DEVS[5]}") ;;
+        draid3) spec=(draid3 "${DEVS[0]}" "${DEVS[1]}" "${DEVS[2]}" "${DEVS[3]}" "${DEVS[4]}" "${DEVS[5]}") ;;
         # Hot-spare cell: a mirror of the first two legs + a third spare
         # device (C `zpool create tank mirror a b spare=c`).
         spare) spec=(mirror "${DEVS[0]}" "${DEVS[1]}" spare="${DEVS[2]}") ;;
@@ -268,6 +315,8 @@ lc_op_create_pool() {
             mirror) lc_opool create "$POOL" "${DEVS[0]}" "${DEVS[1]}" --mirror ;;
             raidz*) lc_opool create "$POOL" "${DEVS[@]}" --raidz --parity "$(( ${LC_VDEV#raidz} ))" ;;
             draid1) lc_opool create "$POOL" "${DEVS[@]}" --draid --parity 1 ;;
+            draid2) lc_opool create "$POOL" "${DEVS[@]}" --draid --parity 2 ;;
+            draid3) lc_opool create "$POOL" "${DEVS[@]}" --draid --parity 3 ;;
         esac
         assert_rc 0 "$RC" "create $LC_VDEV pool $POOL"
     fi
