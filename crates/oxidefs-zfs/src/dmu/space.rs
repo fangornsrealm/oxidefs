@@ -747,7 +747,7 @@ impl DmuSuperblock {
     /// (C `vdev_psize_to_asize`): the RAID-Z scale's reservation when set,
     /// the identity otherwise (C `vdev_default_asize`).
     #[must_use]
-    fn psize_to_asize(&self, psize: u64) -> u64 {
+    pub fn psize_to_asize(&self, psize: u64) -> u64 {
         match self.raidz {
             Some(scale) => scale.psize_to_asize(psize),
             None => psize,

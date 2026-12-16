@@ -31,26 +31,30 @@ use alloc::vec::Vec;
 pub const VDEV_DRAID_SEED: u64 = 0xd7a1d5eed;
 /// Max permutation maps (C `VDEV_DRAID_MAX_MAPS`).
 pub const VDEV_DRAID_MAX_MAPS: usize = 254;
-/// Row height in bytes (C `VDEV_DRAID_ROWHEIGHT` = `1 << SPA_MAXBLOCKSHIFT`).
-pub const VDEV_DRAID_ROWHEIGHT: u64 = 1 << 16; // 64 KiB
-/// Reflow scratch reserve (C `VDEV_DRAID_REFLOW_RESERVE`).
+/// Row height in bytes (C `VDEV_DRAID_ROWHEIGHT` = `1 << SPA_MAXBLOCKSHIFT`
+/// = `1 << 24` = 16 MiB).
 ///
-/// Klaras 2.4.5 (installed binary) reserves **45 613 056 bytes (43.5 MiB)** —
-/// `696 × 64 KiB` row heights. The 2.4.4 source (and upstream OpenZFS) use
-/// `2 × VDEV_DRAID_ROWHEIGHT` (131 072 bytes). Klaras's larger value reserves
-/// more per-leg scratch for dRAID expansion/reallocation.
+/// Klaras 2.4.5 binary (`vdev_draid_min_asize` disassembly, `zfs.ko`):
+/// `add $0xffffff` / `and $0xffffffffff000000` → ROWHEIGHT = 0x1000000 = 16 MiB.
 ///
-/// Verified against the running Klaras 2.4.5 binary across 6 pool sizes
-/// (64 MiB → 1 TiB) × 5 specs (draid1 2d/3d/4d, draid2 2d, draid3 1d):
-/// `top_asize = round_down(leaf_asize − 45613056, 256 KiB) × ndisks /
-/// groupwidth × groupwidth` matches C exactly in all 15 observed cases.
+/// The value is critical for data-plane geometry: the draid asize→psize
+/// physical mapping (row stride, `vdev_draid_logical_to_physical`,
+/// `vdev_draid_map_alloc_row`) uses ROWHEIGHT. If OX and C use different
+/// ROWHEIGHT values, the same DVA offset maps to different physical leg
+/// locations, and C reads garbage on import → MOS ZIL NULL-deref (kernel oops).
 ///
-/// The constant is a pure tuning knob (not part of the on-disk format): it
-/// shifts `vdev_asize` and therefore `metaslab_shift`, but the label layout,
-/// `min_alloc`, `vdev_ndata`, and data-plane geometry are unchanged. C
-/// re-computes nothing on import — it reads the stored values — so this is
-/// only observable if the value differs between oxide and C at create time.
-pub const VDEV_DRAID_REFLOW_RESERVE: u64 = 45_613_056;
+/// `VDEV_DRAID_ROWHEIGHT = 1 << SPA_MAXBLOCKSHIFT = 1 << 24 = 16 MiB`
+/// (upstream OpenZFS 2.4.5, Klaras 2.4.5 binary).
+pub const VDEV_DRAID_ROWHEIGHT: u64 = 1 << 24; // 16 MiB
+
+/// Reflow scratch reserve (C `VDEV_DRAID_REFLOW_RESERVE` = `2 * ROWHEIGHT`).
+///
+/// Klaras 2.4.5 binary (`vdev_draid_min_asize` disassembly, `zfs.ko`):
+/// `add $0x2000000` → REFLOW_RESERVE = 0x2000000 = 32 MiB.
+///
+/// Upstream OpenZFS: `VDEV_DRAID_REFLOW_RESERVE = 2 * VDEV_DRAID_ROWHEIGHT
+/// = 2 * 16 MiB = 32 MiB`. Klaras matches upstream.
+pub const VDEV_DRAID_REFLOW_RESERVE: u64 = 32 * 1024 * 1024; // 32 MiB
 /// Min/max parity columns (C `VDEV_DRAID_MAXPARITY` / zfs.h).
 pub const VDEV_DRAID_MAXPARITY: usize = 3;
 /// Min/max permutation columns (C `VDEV_DRAID_MIN/MAX_CHILDREN`).

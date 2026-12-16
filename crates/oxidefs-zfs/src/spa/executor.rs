@@ -2241,7 +2241,12 @@ mod tests {
         let mut legs = Vec::new();
         let mut dev = Vec::new();
         for _ in 0..n {
-            let d = Arc::new(MemDev::new(BASE + (1u64 << 20) + 4096));
+            // A dRAID row is `VDEV_DRAID_ROWHEIGHT` (16 MiB, Klaras 2.4.5)
+            // tall per leg, so each leg must hold at least a full row plus
+            // the test data.
+            let d = Arc::new(MemDev::new(
+                BASE + crate::vdev::draid_types::VDEV_DRAID_ROWHEIGHT + (1u64 << 20),
+            ));
             dev.push(Arc::clone(&d));
             legs.push(Arc::from_concrete(d));
         }

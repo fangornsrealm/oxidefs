@@ -120,13 +120,23 @@ impl DslPool {
         txg: Txg,
     ) -> OxideResult<BlkPtr> {
         // C `DVA_SET_ASIZE` (metaslab.c:5459) = the reservation:
-        // `reserved_bytes(stored)`, where `stored` is the LZ4-compressed size
-        // (or `size` under the 12.5% fallback) — the same resolution
-        // `arc_write_replicas` applies at write time.
+        // `vdev_psize_to_asize(vd, stored)`, where `stored` is the
+        // LZ4-compressed size (or `size` under the 12.5% fallback).
+        // For a draid top this applies the draid 4/3 scale
+        // (e.g. psize 512 → asize 2048 for ndata=3, groupwidth=4);
+        // for a single/mirror top it is the identity.
+        // The old code used `reserved_bytes(stored)` which only rounds to
+        // the alloc unit and does not apply the draid scale — writing a
+        // 1:1 asize into the blkptr DVA. C reads that asize to determine
+        // how many bytes to pull from each leg on import, so a 1:1 asize
+        // makes C read a different physical location than OX wrote →
+        // garbage MOS root → `dmu_objset_ds(MOS) = NULL` → NULL-deref
+        // in `zil_sync` → kernel oops.
         let stored = match compress {
             ZioCompress::Lz4 => lz4_stored_size(data).unwrap_or(size as usize) as u64,
             _ => size,
         };
+        let asize = self.sb.psize_to_asize(stored);
         let bp = arc_write_replicas(
             zb,
             size,
@@ -139,7 +149,7 @@ impl DslPool {
             txg,
             &self.arc,
             &self.exec,
-            self.sb.reserved_bytes(stored),
+            asize,
         )?;
         Ok(*bp)
     }

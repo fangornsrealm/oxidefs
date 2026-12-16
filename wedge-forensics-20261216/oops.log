@@ -1,0 +1,41 @@
+Dez 16 10:36:42 archlinux kernel: BUG: kernel NULL pointer dereference, address: 00000000000006b0
+Dez 16 10:36:42 archlinux kernel: #PF: supervisor read access in kernel mode
+Dez 16 10:36:42 archlinux kernel: #PF: error_code(0x0000) - not-present page
+Dez 16 10:36:42 archlinux kernel: PGD 0 P4D 0 
+Dez 16 10:36:42 archlinux kernel: Oops: Oops: 0000 [#1] SMP NOPTI
+Dez 16 10:36:42 archlinux kernel: CPU: 4 UID: 0 PID: 2103 Comm: dp_sync_taskq Tainted: P           OE       6.18.67-1-lts #1 PREEMPT(voluntary)  c2840b90b49fe7efdb1ed83ffc6a50b425a39b1e
+Dez 16 10:36:42 archlinux kernel: Tainted: [P]=PROPRIETARY_MODULE, [O]=OOT_MODULE, [E]=UNSIGNED_MODULE
+Dez 16 10:36:42 archlinux kernel: Hardware name: QEMU Standard PC (Q35 + ICH9, 2009), BIOS 1.16.3-20240910_120124-localhost 04/01/2014
+Dez 16 10:36:42 archlinux kernel: RIP: 0010:dsl_dataset_feature_is_active+0xc/0x40 [zfs]
+Dez 16 10:36:42 archlinux kernel: Code: e5 7b d4 66 66 2e 0f 1f 84 00 00 00 00 00 90 90 90 90 90 90 90 90 90 90 90 90 90 90 90 90 0f 1f 40 d6 0f 1f 44 00 00 48 63 f6 <48> 8b 94 f7 a0 05 00 00 48 6b f6 38 89 d0 8b b6 08 9a 82 c0 85 f6
+Dez 16 10:36:42 archlinux kernel: RSP: 0018:ffffcf7c4863fc88 EFLAGS: 00010246
+Dez 16 10:36:42 archlinux kernel: RAX: 00000000000000a0 RBX: 0000000000000003 RCX: 0000635c67a856f4
+Dez 16 10:36:42 archlinux kernel: RDX: 0000000000000080 RSI: 0000000000000022 RDI: 0000000000000000
+Dez 16 10:36:42 archlinux kernel: RBP: 0000000000000000 R08: 0000000000000002 R09: 000000003fffffff
+Dez 16 10:36:42 archlinux kernel: R10: 0000000000000001 R11: 0000000000000001 R12: ffff8c1d147c9428
+Dez 16 10:36:42 archlinux kernel: R13: ffff8c1d147c9000 R14: ffff8c1847e9ba00 R15: ffff8c18435612d8
+Dez 16 10:36:42 archlinux kernel: FS:  0000000000000000(0000) GS:ffff8c1fd82aa000(0000) knlGS:0000000000000000
+Dez 16 10:36:42 archlinux kernel: CS:  0010 DS: 0000 ES: 0000 CR0: 0000000080050033
+Dez 16 10:36:42 archlinux kernel: CR2: 00000000000006b0 CR3: 00000003543a7000 CR4: 0000000000750ef0
+Dez 16 10:36:42 archlinux kernel: PKRU: 55555554
+Dez 16 10:36:42 archlinux kernel: Call Trace:
+Dez 16 10:36:42 archlinux kernel:  <TASK>
+Dez 16 10:36:42 archlinux kernel:  zil_sync+0x618/0x660 [zfs 092f88c7c6aff7d55245ab81173cd686a636d9a0]
+Dez 16 10:36:42 archlinux kernel:  sync_meta_dnode_task+0x103/0x1b0 [zfs 092f88c7c6aff7d55245ab81173cd686a636d9a0]
+Dez 16 10:36:42 archlinux kernel:  taskq_thread+0x39f/0x7d0 [spl b749fcb0635b2ce1e39f54cfba91c5c40af5146e]
+Dez 16 10:36:42 archlinux kernel:  ? __pfx_default_wake_function+0x10/0x10
+Dez 16 10:36:42 archlinux kernel:  ? __pfx_sync_meta_dnode_task+0x10/0x10 [zfs 092f88c7c6aff7d55245ab81173cd686a636d9a0]
+Dez 16 10:36:42 archlinux kernel:  ? __pfx_taskq_thread+0x10/0x10 [spl b749fcb0635b2ce1e39f54cfba91c5c40af5146e]
+Dez 16 10:36:42 archlinux kernel:  kthread+0xfd/0x240
+Dez 16 10:36:42 archlinux kernel:  ? __pfx_kthread+0x10/0x10
+Dez 16 10:36:42 archlinux kernel:  ret_from_fork+0x22a/0x260
+Dez 16 10:36:42 archlinux kernel:  ? __pfx_kthread+0x10/0x10
+Dez 16 10:36:42 archlinux kernel:  ret_from_fork_asm+0x1a/0x30
+Dez 16 10:36:42 archlinux kernel:  </TASK>
+Dez 16 10:36:42 archlinux kernel: Modules linked in: snd_seq_dummy snd_hrtimer snd_seq snd_seq_device vfat fat intel_rapl_msr intel_rapl_common snd_hda_codec_generic snd_hda_intel snd_hda_codec kvm_amd snd_hda_core ccp snd_intel_dspcfg snd_intel_sdw_acpi snd_hwdep kvm snd_pcm irqbypass snd_timer i2c_i801 polyval_clmulni ghash_clmulni_intel aesni_intel psmouse pcspkr snd i2c_smbus i2c_mux soundcore nfnetlink joydev mousedev cfg80211 mac_hid rfkill zfs(POE) crypto_user i2c_dev spl(OE) zram 842_decompress 842_compress lz4hc_compress lz4_compress bpf_preload qemu_fw_cfg vsock_loopback vmw_vsock_virtio_transport vmw_vsock_virtio_transport_common vsock serio_raw sr_mod cdrom virtio_rng virtio_net lpc_ich virtio_gpu virtio_balloon net_failover intel_agp failover virtio_dma_buf intel_gtt
+Dez 16 10:36:42 archlinux kernel: CR2: 00000000000006b0
+Dez 16 10:36:42 archlinux kernel: ---[ end trace 0000000000000000 ]---
+Dez 16 10:36:42 archlinux kernel: RIP: 0010:dsl_dataset_feature_is_active+0xc/0x40 [zfs]
+Dez 16 10:36:42 archlinux kernel: Code: e5 7b d4 66 66 2e 0f 1f 84 00 00 00 00 00 90 90 90 90 90 90 90 90 90 90 90 90 90 90 90 90 0f 1f 40 d6 0f 1f 44 00 00 48 63 f6 <48> 8b 94 f7 a0 05 00 00 48 6b f6 38 89 d0 8b b6 08 9a 82 c0 85 f6
+Dez 16 10:36:42 archlinux kernel: RSP: 0018:ffffcf7c4863fc88 EFLAGS: 00010246
+Dez 16 10:36:42 archlinux kernel: RAX: 00000000000000a0 RBX: 0000000000000003 RCX: 0000635c67a856f4
