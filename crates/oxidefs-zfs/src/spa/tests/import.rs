@@ -63,7 +63,12 @@ pub(super) fn import_continues_the_txg_counter_from_the_loaded_uberblock() {
     spa.txg.lock().open();
     spa.sync(&FixedTime(T1)).unwrap();
     let loaded_ub_txg = spa.uberblock.as_ref().unwrap().ub_txg;
-    assert_eq!(loaded_ub_txg, 2, "pre-import uberblock is at txg 2");
+    // create @ TXG_INITIAL (4) + one more sync @ 5
+    assert_eq!(
+        loaded_ub_txg,
+        crate::txg::TXG_INITIAL + 1,
+        "pre-import uberblock is at txg TXG_INITIAL+1"
+    );
     drop(spa);
 
     // Reopen + create + sync (the CLI `ofs create pool/data` path).
@@ -153,7 +158,8 @@ pub(super) fn file_pool_survives_reopen() {
         imported.vdevs[1].meta_size(),
         PSIZE - crate::vdev::VDEV_LABEL_START_SIZE
     );
-    assert_eq!(imported.uberblock.unwrap().ub_txg, 2);
+    // create @ TXG_INITIAL (4) + the reopen's export sync @ TXG_INITIAL+1 (5)
+    assert_eq!(imported.uberblock.unwrap().ub_txg, crate::txg::TXG_INITIAL + 1);
 
     let _ = std::fs::remove_file(&path);
 }
@@ -558,7 +564,11 @@ pub(super) fn import_selects_the_best_uberblock_across_leaves() {
     spa.txg.lock().open();
     spa.sync(&FixedTime(T1)).unwrap();
     let cur = spa.uberblock.clone().unwrap();
-    assert_eq!(cur.ub_txg, 2, "create @ txg 1 + one more sync @ txg 2");
+    assert_eq!(
+        cur.ub_txg,
+        crate::txg::TXG_INITIAL + 1,
+        "create @ TXG_INITIAL (4) + one more sync @ TXG_INITIAL+1 (5)"
+    );
     drop(spa);
 
     // Diverge leg1: wipe its uberblock ring, then stamp a single stale
@@ -583,7 +593,7 @@ pub(super) fn import_selects_the_best_uberblock_across_leaves() {
     let imported = Spa::import_opts(leaves, None, None, true, entropy()).unwrap();
     assert_eq!(
         imported.uberblock.as_ref().unwrap().ub_txg,
-        2,
+        crate::txg::TXG_INITIAL + 1,
         "the best uberblock across the legs must win"
     );
 }

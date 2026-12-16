@@ -78,6 +78,21 @@ impl TransactionGroup {
     }
 }
 
+/// `TXG_INITIAL` (`include/sys/txg.h`) — the first txg a *new* pool takes.
+///
+/// C `spa_create` (spa.c) sets `txg = TXG_INITIAL` (4) as `spa_first_txg`, so
+/// a pool C creates is first synced at txg 4 and publishes `ub_txg >= 4`.
+///
+/// This matters beyond cosmetics: C `zil_alloc` initialises *every* zilog's
+/// `zl_destroy_txg` to `TXG_INITIAL - 1` (3) as a "never destroyed" sentinel
+/// (zil.c:4399), and `zil_sync`'s ZIL-destroy branch fires on the bare
+/// equality `zl_destroy_txg == txg` — no `zil_destroy()` call required. A pool
+/// whose import first syncs at txg 3 (a pool whose `last_synced_txg` is 2,
+/// i.e. `ub_txg == 1`) would therefore enter the MOS ZIL-destroy path and
+/// NULL-deref in `dsl_dataset_feature_is_active(NULL, …)`. Starting a new
+/// pool at txg 4 keeps every import's first txg at 5 or higher.
+pub const TXG_INITIAL: u64 = 4;
+
 /// Transaction group manager for a pool.
 ///
 /// Wired into the SPA path: [`Spa::sync`](crate::spa::Spa::sync) drives the
@@ -102,11 +117,21 @@ pub struct TxgManager {
 }
 
 impl TxgManager {
-    /// Create a new txg manager
+    /// Create a new txg manager. The first `open()` returns 1.
     pub fn new(pool_name: &str) -> Self {
+        Self::new_seeded(pool_name, 0)
+    }
+
+    /// Create a txg manager whose first `open()` returns `seed + 1`.
+    ///
+    /// The create path seeds this at [`TXG_INITIAL`] − 1 so the first synced
+    /// txg is `TXG_INITIAL` (4), byte-for-byte matching C `spa_create` (see
+    /// the [`TXG_INITIAL`] note — the sentinel-collision hazard of a lower
+    /// first txg).
+    pub fn new_seeded(pool_name: &str, seed: u64) -> Self {
         TxgManager {
             pool_name: pool_name.to_string(),
-            current_txg: AtomicU64::new(0),
+            current_txg: AtomicU64::new(seed),
             open_txg: None,
             sync_txg: None,
             wait_txg: None,

@@ -2,6 +2,7 @@
 //! Pool creation (C `spa_create` / `vdev_create`).
 
 use super::*;
+use crate::txg::TXG_INITIAL;
 
 use alloc::boxed::Box;
 
@@ -293,8 +294,13 @@ impl Spa {
         propagate_ashift(&vdevs);
         propagate_asize(&vdevs);
 
-        // ── txg 1 ────────────────────────────────
-        let txg = Arc::new(Mutex::new(TxgManager::new(name)));
+        // ── the first txg (C `spa_create` starts a new pool at `TXG_INITIAL`) ─
+        // Seeding at `TXG_INITIAL - 1` makes the first `open()` return
+        // `TXG_INITIAL` (4), matching C `spa_create` (spa.c:7143,7233) and —
+        // critically — keeping every import's first txg above 3 so the C ZIL
+        // "never destroyed" sentinel (`zl_destroy_txg = TXG_INITIAL - 1 = 3`)
+        // can never collide with a synced txg (see `TXG_INITIAL`).
+        let txg = Arc::new(Mutex::new(TxgManager::new_seeded(name, TXG_INITIAL - 1)));
         let txg_number = txg.lock().open().lock().number;
 
         // ── uberblock (the first `spa_sync`'s payload) ──────────────────
@@ -528,7 +534,11 @@ impl Spa {
         propagate_ashift(&vdevs);
         propagate_asize(&vdevs);
 
-        let txg = Arc::new(Mutex::new(TxgManager::new(name)));
+        // The first txg: seed at `TXG_INITIAL - 1` so the first `open()`
+        // returns `TXG_INITIAL` (4), matching C `spa_create` and keeping every
+        // import's first txg above 3 (the C ZIL `zl_destroy_txg` sentinel — see
+        // `TXG_INITIAL`).
+        let txg = Arc::new(Mutex::new(TxgManager::new_seeded(name, TXG_INITIAL - 1)));
         let txg_number = txg.lock().open().lock().number;
 
         let mut ub = Uberblock::new();

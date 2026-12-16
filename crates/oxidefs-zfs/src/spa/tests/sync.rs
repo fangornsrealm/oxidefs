@@ -26,7 +26,7 @@ pub(super) fn sync_retains_the_mos_rootbp() {
     let disk2 = vdev_uberblock_load(dev.as_ref(), PSIZE, 9)
         .unwrap()
         .unwrap();
-    assert_eq!(disk2.ub_txg, 2, "the txg advanced");
+    assert_eq!(disk2.ub_txg, crate::txg::TXG_INITIAL + 1, "the txg advanced");
     assert_eq!(disk2.ub_rootbp, before, "the on-disk rootbp is retained");
 }
 
@@ -66,11 +66,12 @@ pub(super) fn freeze_stops_the_pool_and_is_idempotent() {
     assert_eq!(spa.state, SpaState::Closed);
 
     // The last correct state is held: the on-disk identity (create txg
-    // 1) is intact — freezing stops the pool, it does not destroy it.
+    // TXG_INITIAL = 4) is intact — freezing stops the pool, it does not
+    // destroy it.
     let ub = vdev_uberblock_load(dev.as_ref(), PSIZE, 9)
         .unwrap()
         .unwrap();
-    assert_eq!(ub.ub_txg, 1);
+    assert_eq!(ub.ub_txg, crate::txg::TXG_INITIAL);
 }
 
 /// C parity: a synced txg is retired, so a second `sync` under one import
@@ -137,21 +138,21 @@ pub(super) fn sync_writes_current_txg() {
     )
     .unwrap();
 
-    // Rotate to txg 2, then sync at a later wall clock.
+    // Rotate to txg TXG_INITIAL+1 (5), then sync at a later wall clock.
     spa.txg.lock().open();
     spa.sync(&FixedTime(T1)).unwrap();
 
     let ub = vdev_uberblock_load(dev.as_ref(), PSIZE, 9)
         .unwrap()
         .unwrap();
-    assert_eq!(ub.ub_txg, 2);
+    assert_eq!(ub.ub_txg, crate::txg::TXG_INITIAL + 1);
     assert_eq!(ub.ub_timestamp, T1 / NANOS_PER_SEC);
     assert_eq!(ub.ub_guid_sum, spa.vdevs[0].guid_sum);
 
     let cfg = vdev_label_read_best_config(dev.as_ref(), PSIZE)
         .unwrap()
         .unwrap();
-    assert_eq!(cfg.get_u64("txg").unwrap(), 2);
+    assert_eq!(cfg.get_u64("txg").unwrap(), crate::txg::TXG_INITIAL + 1);
     assert_eq!(cfg.get_string("name").unwrap(), "synctank");
 }
 

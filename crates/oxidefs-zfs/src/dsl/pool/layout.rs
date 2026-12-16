@@ -262,7 +262,8 @@ pub(super) fn dsl_dataset_bonus(
         ds_snapnames_zapobj: snapmap,
         ds_num_children: num_children,
         ds_creation_time: creation_time,
-        ds_creation_txg: creation_txg,
+        // C dsl_dataset.c:1209 — a dataset born at TXG_INITIAL is stored as 1.
+        ds_creation_txg: crate::dsl::dataset::ondisk_txg(creation_txg),
         ds_deadlist_obj: deadlist,
         ds_fsid_guid: fsid,
         ds_guid: guid,

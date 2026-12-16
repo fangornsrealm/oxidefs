@@ -161,6 +161,20 @@ pub struct DslDataset {
     blocks_remapped: u64,
 }
 
+/// C `dsl_dataset.c:1209`: a dataset born in the initial txg (`TXG_INITIAL`,
+/// 4) is stored with `ds_creation_txg = 1` on disk. The in-memory txg
+/// numbering reserves `1..=TXG_INITIAL` (the ZIL "never destroyed" sentinel is
+/// `TXG_INITIAL - 1 = 3`), so the on-disk field must carry the mapped value —
+/// storing the raw in-memory number would be a byte mismatch with C.
+#[must_use]
+pub fn ondisk_txg(inmem_txg: u64) -> u64 {
+    if inmem_txg == crate::txg::TXG_INITIAL {
+        1
+    } else {
+        inmem_txg
+    }
+}
+
 impl DslDataset {
     // -- construction (C `dsl_dataset_create_sync_dd` initial state) ------
 
@@ -184,7 +198,7 @@ impl DslDataset {
         let mut ds = DslDatasetPhys::zeroed();
         ds.ds_guid = guid;
         ds.ds_creation_time = creation_time;
-        ds.ds_creation_txg = creation_txg.to_u64();
+        ds.ds_creation_txg = ondisk_txg(creation_txg.to_u64());
         let mut dd = DslDirPhys::zeroed();
         dd.dd_head_dataset_obj = dsobj;
         Box::new(Self {

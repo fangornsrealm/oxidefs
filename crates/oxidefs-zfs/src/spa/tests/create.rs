@@ -43,20 +43,25 @@ pub(super) fn create_single_disk_pool() {
     let ub = vdev_uberblock_load(dev.as_ref(), PSIZE, 9)
         .unwrap()
         .unwrap();
-    assert_eq!(ub.ub_txg, 1);
+    // C `spa_create` starts a new pool at `TXG_INITIAL` (4); the first
+    // published uberblock is at txg 4 (measured: a fresh C pool publishes
+    // ub_txg slots [4, 5]). See `crate::txg::TXG_INITIAL` for why the first
+    // txg must be 4, not 1 (the C ZIL `zl_destroy_txg` sentinel is 3).
+    assert_eq!(ub.ub_txg, crate::txg::TXG_INITIAL);
     assert_eq!(ub.ub_guid_sum, spa.vdevs[0].guid_sum);
     assert_eq!(ub.ub_software_version, crate::vdev::label::SPA_VERSION);
 
-    // Config label: txg 1, top-leaf-shaped tree (the fork's oracle form);
+    // Config label: txg `TXG_INITIAL` (4, C `spa_create`'s starting txg),
+    // top-leaf-shaped tree (the fork's oracle form);
     // `create_txg` is stamped on the top vdev, not the top level.
     let cfg = vdev_label_read_best_config(dev.as_ref(), PSIZE)
         .unwrap()
         .unwrap();
-    assert_eq!(cfg.get_u64("txg").unwrap(), 1);
+    assert_eq!(cfg.get_u64("txg").unwrap(), crate::txg::TXG_INITIAL);
     assert!(cfg.get_u64("create_txg").is_none());
     let tree = cfg.get_nvlist("vdev_tree").unwrap();
     assert_eq!(tree.get_string("type").unwrap(), "disk");
-    assert_eq!(tree.get_u64("create_txg").unwrap(), 1);
+    assert_eq!(tree.get_u64("create_txg").unwrap(), crate::txg::TXG_INITIAL);
     assert_eq!(
         cfg.get_u64("version").unwrap(),
         crate::vdev::label::SPA_VERSION
@@ -206,9 +211,9 @@ pub(super) fn create_mirror_pool_and_import() {
     assert_eq!(imported.name, "mirror");
     assert_eq!(imported.guid, spa.guid);
     assert_eq!(imported.vdevs.len(), 4);
-    assert_eq!(imported.create_txg, 1);
+    assert_eq!(imported.create_txg, crate::txg::TXG_INITIAL);
     let ub = imported.uberblock.unwrap();
-    assert_eq!(ub.ub_txg, 1);
+    assert_eq!(ub.ub_txg, crate::txg::TXG_INITIAL);
     assert_eq!(ub.ub_guid_sum, imported.vdevs[0].guid_sum);
 }
 
@@ -629,9 +634,9 @@ pub(super) fn create_file_pool_and_import() {
     );
     assert_eq!(imported.vdevs[1].path, Some(path_str.clone()));
     assert_eq!(imported.vdevs[1].state(), crate::vdev::VdevState::Healthy);
-    assert_eq!(imported.create_txg, 1);
+    assert_eq!(imported.create_txg, crate::txg::TXG_INITIAL);
     let ub = imported.uberblock.as_ref().unwrap();
-    assert_eq!(ub.ub_txg, 1);
+    assert_eq!(ub.ub_txg, crate::txg::TXG_INITIAL);
     assert_eq!(ub.ub_guid_sum, imported.vdevs[0].guid_sum);
 
     // The config re-emits the top leaf directly (no root wrapper):

@@ -122,7 +122,7 @@ pub(super) fn export_marks_labels_exported_and_refuses_reexport() {
         .unwrap()
         .unwrap();
     assert_eq!(cfg.get_u64("state"), Some(POOL_STATE_EXPORTED));
-    assert_eq!(cfg.get_u64("txg"), Some(1));
+    assert_eq!(cfg.get_u64("txg"), Some(crate::txg::TXG_INITIAL));
 
     // ...and the pool still imports (the plain fast path is check-free).
     let imported = Spa::import(vec![("exp2".to_string(), dev, PSIZE)], entropy()).unwrap();

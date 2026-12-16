@@ -1179,12 +1179,17 @@ impl DslPool {
         // mirror stays coherent).
         let mut datasets = BTreeMap::new();
         let mut root = DslDataset::new(root_ds, name.to_string(), now, txg, root_guid);
+        // C on-disk txg fields (`dsl_dataset.c:1209,1218`): a dataset born
+        // at `TXG_INITIAL` (4) is stored with `ds_creation_txg = 1`, and the
+        // clone's `ds_prev_snap_txg` copies the origin's on-disk creation txg
+        // (which is 1 for an origin created at the initial txg).
+        let ondisk = crate::dsl::dataset::ondisk_txg(txg.to_u64());
         root.ds = Box::new(DslDatasetPhys {
             ds_dir_obj: root_dir,
             ds_prev_snap_obj: origin_snap,
-            ds_prev_snap_txg: txg.to_u64(),
+            ds_prev_snap_txg: ondisk,
             ds_snapnames_zapobj: root_snapmap,
-            ds_creation_txg: txg.to_u64(),
+            ds_creation_txg: ondisk,
             ds_deadlist_obj: root_deadlist,
             ds_fsid_guid: root_fsid,
             ds_guid: root_guid,
@@ -1206,9 +1211,9 @@ impl DslPool {
         head.ds = Box::new(DslDatasetPhys {
             ds_dir_obj: origin_dir,
             ds_prev_snap_obj: origin_snap,
-            ds_prev_snap_txg: txg.to_u64(),
+            ds_prev_snap_txg: ondisk, // C dsl_dataset.c:1218: origin's on-disk creation txg
             ds_snapnames_zapobj: head_snapmap,
-            ds_creation_txg: txg.to_u64(),
+            ds_creation_txg: ondisk, // C dsl_dataset.c:1209
             ds_deadlist_obj: head_deadlist,
             ds_fsid_guid: head_fsid,
             ds_guid: head_guid,
@@ -1244,7 +1249,7 @@ impl DslPool {
             ds_next_snap_obj: origin_head,
             ds_next_clones_obj: next_clones, // the origin snap's NEXT_CLONES ZAP (D5)
             ds_num_children: 2,
-            ds_creation_txg: txg.to_u64(),
+            ds_creation_txg: ondisk, // C dsl_dataset.c:1775 (crtxg, initial txg → 1)
             ds_deadlist_obj: head_pre_deadlist,
             ds_fsid_guid: snap_fsid,
             ds_guid: snap_guid,
