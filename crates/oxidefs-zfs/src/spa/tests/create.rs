@@ -351,15 +351,22 @@ pub(super) fn create_raidz_import_round_trip() {
 
 // -- DRAID (VDEV-3) acceptance ---------------------------------------
 
-/// `n` fresh disk legs for a DRAID create (each a full [`PSIZE`]).
+/// Leg size for DRAID create tests. DRAID's reflow scratch reserve
+/// (Klaras 2.4.5: 43.5 MiB) plus the 4.5 MiB label reservation require a
+/// leg of at least 48 MiB, so these tests use 64 MiB legs (C enforces the
+/// same 64 MiB minimum — a 32 MiB leg is rejected with "less than the
+/// minimum size (64M)").
+const DRAID_PSIZE: u64 = 64 * 1024 * 1024;
+
+/// `n` fresh disk legs for a DRAID create (each a full [`DRAID_PSIZE`]).
 fn draid_leaves(n: usize) -> Vec<(String, VdevKind, Arc<dyn BlockIo>, u64)> {
     (0..n)
         .map(|i| {
             (
                 format!("dleg{i}"),
                 VdevKind::Disk,
-                dev_arc(MemDevice::new(PSIZE)),
-                PSIZE,
+                dev_arc(MemDevice::new(DRAID_PSIZE)),
+                DRAID_PSIZE,
             )
         })
         .collect()
@@ -445,19 +452,19 @@ pub(super) fn create_draid_pool_shape_and_config() {
 
 #[test]
 pub(super) fn create_draid_import_round_trip() {
-    let d0 = dev_arc(MemDevice::new(PSIZE));
-    let d1 = dev_arc(MemDevice::new(PSIZE));
-    let d2 = dev_arc(MemDevice::new(PSIZE));
-    let d3 = dev_arc(MemDevice::new(PSIZE));
-    let d4 = dev_arc(MemDevice::new(PSIZE));
+    let d0 = dev_arc(MemDevice::new(DRAID_PSIZE));
+    let d1 = dev_arc(MemDevice::new(DRAID_PSIZE));
+    let d2 = dev_arc(MemDevice::new(DRAID_PSIZE));
+    let d3 = dev_arc(MemDevice::new(DRAID_PSIZE));
+    let d4 = dev_arc(MemDevice::new(DRAID_PSIZE));
     let spa = Spa::create_draid(
         "dpool",
         vec![
-            ("dleg0".to_string(), VdevKind::Disk, d0.clone(), PSIZE),
-            ("dleg1".to_string(), VdevKind::Disk, d1.clone(), PSIZE),
-            ("dleg2".to_string(), VdevKind::Disk, d2.clone(), PSIZE),
-            ("dleg3".to_string(), VdevKind::Disk, d3.clone(), PSIZE),
-            ("dleg4".to_string(), VdevKind::Disk, d4.clone(), PSIZE),
+            ("dleg0".to_string(), VdevKind::Disk, d0.clone(), DRAID_PSIZE),
+            ("dleg1".to_string(), VdevKind::Disk, d1.clone(), DRAID_PSIZE),
+            ("dleg2".to_string(), VdevKind::Disk, d2.clone(), DRAID_PSIZE),
+            ("dleg3".to_string(), VdevKind::Disk, d3.clone(), DRAID_PSIZE),
+            ("dleg4".to_string(), VdevKind::Disk, d4.clone(), DRAID_PSIZE),
         ],
         4,
         1,
@@ -476,11 +483,11 @@ pub(super) fn create_draid_import_round_trip() {
     // capacity must match the create-time value.
     let imported = Spa::import(
         vec![
-            ("dleg0".to_string(), d0, PSIZE),
-            ("dleg1".to_string(), d1, PSIZE),
-            ("dleg2".to_string(), d2, PSIZE),
-            ("dleg3".to_string(), d3, PSIZE),
-            ("dleg4".to_string(), d4, PSIZE),
+            ("dleg0".to_string(), d0, DRAID_PSIZE),
+            ("dleg1".to_string(), d1, DRAID_PSIZE),
+            ("dleg2".to_string(), d2, DRAID_PSIZE),
+            ("dleg3".to_string(), d3, DRAID_PSIZE),
+            ("dleg4".to_string(), d4, DRAID_PSIZE),
         ],
         entropy(),
     )

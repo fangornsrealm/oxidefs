@@ -478,7 +478,7 @@ mod tests {
     fn min_asize_has_reflow_reserve() {
         let v = sized_draid1(12);
         // 100 MiB per leg, 5 legs: per = 20 MiB, rounded to ROWHEIGHT
-        // (already 20 MiB), + REFLOW_RESERVE (128 KiB).
+        // (already 20 MiB), + REFLOW_RESERVE (43.5 MiB, Klaras 2.4.5).
         v.set_min_asize(100 * (1 << 20));
         let expect = (100 * (1 << 20)) / 5 + VDEV_DRAID_REFLOW_RESERVE;
         assert_eq!(draid_min_asize(&v), expect);

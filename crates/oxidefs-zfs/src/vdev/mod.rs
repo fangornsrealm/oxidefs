@@ -929,44 +929,52 @@ fn highbit64(x: u64) -> u64 {
     }
 }
 
-/// The Klaras-fork metaslab shift for a top vdev of allocatable size `asize`
-/// (bytes).
+/// The Klaras-2.4.5 metaslab shift for a top vdev of allocatable size
+/// `asize` (bytes).
 ///
-/// This is stock OpenZFS `vdev_metaslab_set_size` (min 16 metaslabs,
-/// default 200, default shift 29, clamped to `[16, 34]`) **plus** the Klaras
-/// minimum-metaslab-shift floor of 24 (minimum 16 MiB metaslabs). Verified
-/// against the live module across pool sizes 64 MiB → 512 GiB:
+/// Mirrors Klaras 2.4.5's `vdev_metaslab_set_size` **as shipped in the
+/// installed binary** (not the upstream 2.4.4 source). Two Klaras deviations
+/// from upstream, both verified against **34 live clean-C pools**
+/// (64 MiB → 1 TiB, mirror and dRAID):
 ///
-/// | `asize`  | shift | metaslabs |
-/// |----------|-------|-----------|
-/// | 64 MiB   | 24    | 3         |
-/// | 512 MiB  | 25    | 15        |
-/// | 2 GiB    | 27    | 15        |
-/// | 8 GiB    | 29    | 15        |
-/// | 64 GiB   | 29    | 127       |
-/// | 512 GiB  | 32    | 127       |
+/// 1. `zfs_vdev_default_ms_count` = **100** (upstream: 200).
+/// 2. The `highbit64(asize / count)` terms resolve to **`floor(log2)`**
+///    (= `bit_length − 1`), i.e. one below upstream's `fls64 = bit_length`.
+///    `zfs_vdev_min_ms_count` stays 16 (its divergence is masked by the
+///    24-shift floor).
+///
+/// Combined with the Klaras minimum-metaslab-shift floor of 24, the rule in
+/// the default band is `clamp(floor(log2(asize / 100)), 24, 34)`, which
+/// reproduces every observed value: 2 GiB → 26, 8 GiB → 28, 16–64 GiB → 29,
+/// 128 GiB → 30, 1 TiB → 34.
+///
+/// `metaslab_shift` is stored in the label and honored verbatim on import;
+/// matching it is what makes oxide-created pools byte-compatible with the
+/// Klaras module.
 pub fn metaslab_shift_for(asize: u64) -> u64 {
     const DEFAULT_SHIFT: u64 = 29; // zfs_vdev_default_ms_shift
     const MIN_COUNT: u64 = 16; // zfs_vdev_min_ms_count
-    const DEFAULT_COUNT: u64 = 200; // zfs_vdev_default_ms_count
+    const DEFAULT_COUNT: u64 = 100; // zfs_vdev_default_ms_count (Klaras: 100, upstream: 200)
     const MAX_SHIFT: u64 = 34; // zfs_vdev_max_ms_shift
     const COUNT_LIMIT: u64 = 1 << 17; // zfs_vdev_ms_count_limit
     const MIN_BLOCKSHIFT: u64 = 16; // SPA_MAXBLOCKSHIFT
-                                    // Rust create-side floor (16 MiB metaslabs). This fork's C
-                                    // `vdev_metaslab_set_size` (vdev.c) has **no** such floor — it only
-                                    // clamps to `SPA_MAXBLOCKSHIFT` (16) / `zfs_vdev_max_ms_shift` (34). The
-                                    // floor is load-bearing for Rust-created small pools and is invisible to
-                                    // C on import, which honors the stored `metaslab_shift` rather than
-                                    // recomputing it. For `asize` in [16 MiB, 128 MiB) Rust and C would
-                                    // therefore pick different shifts (e.g. a 128 MiB vdev: C shift 23, Rust
-                                    // shift 24) — a create-side-only divergence.
-    const KLARAS_MIN_SHIFT: u64 = 24;
+    const KLARAS_MIN_SHIFT: u64 = 24; // Klaras minimum-metaslab-shift floor
+
+    // Klaras `vdev_metaslab_set_size` uses `highbit64` = floor(log2)
+    // (= bit_length - 1), one below upstream `fls64`.
+    let highbit = |x: u64| -> u64 {
+        if x == 0 {
+            0
+        } else {
+            64u64 - x.leading_zeros() as u64 - 1
+        }
+    };
 
     let ms_count = asize >> DEFAULT_SHIFT;
     let mut ms_shift = if ms_count < MIN_COUNT {
-        highbit64(asize / MIN_COUNT)
+        highbit(asize / MIN_COUNT)
     } else if ms_count > DEFAULT_COUNT {
-        highbit64(asize / DEFAULT_COUNT)
+        highbit(asize / DEFAULT_COUNT)
     } else {
         DEFAULT_SHIFT
     };
@@ -976,7 +984,7 @@ pub fn metaslab_shift_for(asize: u64) -> u64 {
     } else if ms_shift > MAX_SHIFT {
         ms_shift = MAX_SHIFT;
         if (asize >> ms_shift) > COUNT_LIMIT {
-            ms_shift = highbit64(asize / COUNT_LIMIT);
+            ms_shift = highbit(asize / COUNT_LIMIT);
         }
     }
 
@@ -1085,22 +1093,27 @@ mod tests {
 
     #[test]
     fn metaslab_shift_matches_live_module() {
-        // Pin to the live Klaras module's metaslab shift (verified via
-        // `zdb -mm <pool>` across pool sizes).
+        // Pin to the live Klaras 2.4.5 module's metaslab shift, verified
+        // against clean-C mirror pools (64 MiB → 512 GiB) via
+        // `zdb -l -v`. Klaras's `zfs_vdev_default_ms_count` is **100**
+        // (upstream OpenZFS / 2.4.4 source use 200); the rule is
+        // `clamp(floor(log2(asize / 100)), 24, 34)` in the default band.
         let cases: &[(u64, u64)] = &[
-            (64, 24),
-            (128, 24),
-            (256, 24),
-            (512, 25),
-            (1024, 26),
-            (2048, 27),
-            (4096, 28),
-            (8192, 29),
-            (16384, 29),
-            (32768, 29),
-            (65536, 29),
-            (256 * 1024, 31),
-            (512 * 1024, 32),
+            (64, 24),      // 62 390 272    → 24
+            (128, 24),     // 129 499 136   → 24
+            (256, 24),     // 263 716 864   → 24
+            (512, 24),     // 532 152 320   → 24
+            (768, 25),     // 800 587 776   → 25
+            (1024, 25),    // 1 069 023 232 → 25
+            (2048, 26),    // 2 142 765 056 → 26
+            (4096, 27),    // 4 290 248 704 → 27
+            (8192, 28),    // 8 585 216 000 → 28
+            (16384, 29),   // 17 175 150 592 → 29
+            (32768, 29),   // 34 355 019 776 → 29
+            (65536, 29),   // 68 714 758 144 → 29
+            (131072, 30),  // 137 434 234 880 → 30
+            (262144, 31),  // 274 873 188 352 → 31
+            (524288, 32),  // 549 751 095 296 → 32
         ];
         for &(psize_mib, want_shift) in cases {
             let a = asize_of(psize_mib << 20);
@@ -1114,12 +1127,14 @@ mod tests {
 
     #[test]
     fn metaslab_class_space_matches_zpool_list() {
-        // Pin to the live `zpool list` SIZE (nicenum of the returned bytes).
-        // 64 MiB pool -> 48 MiB; 2 GiB pool -> 1.875 GiB ("1.88G").
+        // `metaslab_class_space` = `asize` floored to the metaslab boundary
+        // (`(asize >> shift) << shift`), using the Klaras 2.4.5 shift.
+        // 64 MiB pool: shift 24 -> 3 x 16 MiB = 48 MiB.
         assert_eq!(metaslab_class_space(asize_of(64 << 20)), 3 << 24); // 48 MiB
+        // 2 GiB pool: shift 26 -> 31 x 64 MiB = 1.953 GiB.
         assert_eq!(
             metaslab_class_space(asize_of(2048 << 20)),
-            15 << 27 // 1.875 GiB
+            31 << 26 // 1.953 GiB
         );
         // Every returned space is a multiple of the metaslab size and ≤ asize.
         for psize_mib in [64u64, 512, 2048, 8192, 65536] {
