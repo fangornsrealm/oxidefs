@@ -889,9 +889,51 @@ const SYNC_BLOCK_START: u64 = 128;
 /// both derive from this layout (the ids themselves are allocation-class —
 /// a C `zpool import` looks every object up by name / by entry, never by
 /// number).
+/// One allocating top's per-vdev ZAP + space-map object set (C `vdev_t`'s
+/// per-vdev ZAP surface, one `vdev_top_zap` per top). A pool with a special
+/// (or log / dedup) vdev has **two** of these: the data top (top index 0)
+/// and the special top (top index 1). Each top owns its own `top_zap`,
+/// `leaf_zap`(s), `root_zap`, `ms_array`, `log_spacemap_zap`, `log_sm`,
+/// `sm_first`, `ms_unflushed`, and `sm_rest` — C allocates them
+/// independently (`vdev_create_link_zap` per top, the metaslab array + space
+/// maps per top's metaslab count) and `node_config` stamps the per-node
+/// `com.delphix:vdev_zap_top` / `com.delphix:vdev_zap_leaf` keys from it.
+///
+/// The numeric ids are **not** the byte-parity target: C `zpool import`
+/// looks every object up by its config key / the `vdev_zap_map` entry, never
+/// by number (vdev.c:1025-1026 reads `vdev_top_zap` by key). The ids only
+/// have to be *distinct across the pool* and consistent between the MOS
+/// config (what `node_config` stamps) and the `VdevZapLayout` (what the
+/// create sync materializes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TopZapBlock {
+    /// The top vdev's ZAP (type 196) — carries the `ms_unflushed` pointer and
+    /// (for a special top) the `org.zfsonlinux:allocation_bias` entry.
+    pub top_zap: u64,
+    /// One ZAP (type 196) per leaf of this top, in pre-order leaf index.
+    pub leaf_zaps: alloc::vec::Vec<u64>,
+    /// The root vdev's ZAP (type 196) — present because
+    /// `com.klarasystems:vdev_zaps_v2` is active.
+    pub root_zap: u64,
+    /// The metaslab array object (type 2) — one entry per metaslab of this
+    /// top naming its space-map object id.
+    pub ms_array: u64,
+    /// The `com.delphix:log_spacemap_zap` ZAP (type 196) for this top.
+    pub log_spacemap_zap: u64,
+    /// This top's first sync's log space map (type 8).
+    pub log_sm: u64,
+    /// This top's metaslab 0's space map (type 8).
+    pub sm_first: u64,
+    /// This top's `ms_unflushed` object (type 195, 128K block).
+    pub ms_unflushed: u64,
+    /// This top's metaslabs 1..`ms_count`'s space maps (type 8).
+    pub sm_rest: alloc::vec::Vec<u64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VdevZapLayout {
     /// The `com.delphix:vdev_zap_map` ZAP (type 196) — the set of vdev ZAPs.
+    /// One per pool (C `spa_all_vdev_zaps`), shared by every top.
     pub vdev_zap_map: u64,
     /// The top vdev's ZAP (type 196) — carries the `ms_unflushed` pointer.
     pub top_zap: u64,
@@ -921,6 +963,21 @@ pub struct VdevZapLayout {
     /// Metaslabs 1..`ms_count`'s space maps (type 8) — `ms_count - 1` ids
     /// following `ms_unflushed`.
     pub sm_rest: alloc::vec::Vec<u64>,
+    /// The special top's ZAP / space-map block — the **second** allocating
+    /// top, present only when the pool carries a special vdev
+    /// (`alloc_bias = "special"`). The flat fields above are **always** the
+    /// data top (top 0); the special top's block follows the data top's in
+    /// the C create order (the special top's ZAPs + space maps are allocated
+    /// **after** the data top's — C `vdev_create_link_zap` per top, the
+    /// special objects' ids sit beyond the data top's block). `None` for a
+    /// pool without a special vdev — the common case, where the layout is
+    /// byte-identical to the pre-special single-top shape.
+    ///
+    /// **Boxed** (kernel stack budget — `Spa` carries the layout by value and
+    /// the stack-budget guard bounds it to 1024 B): `TopZapBlock` is ~89 B
+    /// and exists only on the rare special-pool path, so `Option<Box<_>>`
+    /// keeps the layout pointer-sized in the common case.
+    pub special: Option<alloc::boxed::Box<TopZapBlock>>,
 }
 
 impl VdevZapLayout {
@@ -936,7 +993,9 @@ impl VdevZapLayout {
         let vdev_zap_map = SYNC_BLOCK_START;
         let top_zap = vdev_zap_map + 1;
         let leaf_base = top_zap + 1;
-        let leaf_zaps = (0..nleaf).map(|i| leaf_base + i as u64).collect();
+        let leaf_zaps: alloc::vec::Vec<u64> = (0..nleaf)
+            .map(|i| leaf_base + i as u64)
+            .collect();
         let root_zap = leaf_base + nleaf as u64;
         let ms_array = root_zap + 1;
         let log_spacemap_zap = ms_array + 1;
@@ -944,7 +1003,7 @@ impl VdevZapLayout {
         let sm_first = log_sm + 1;
         let ms_unflushed = sm_first + 1;
         let sm_rest_base = ms_unflushed + 1;
-        let sm_rest = (0..ms_count.saturating_sub(1))
+        let sm_rest: alloc::vec::Vec<u64> = (0..ms_count.saturating_sub(1))
             .map(|i| sm_rest_base + i as u64)
             .collect();
         Self {
@@ -958,6 +1017,7 @@ impl VdevZapLayout {
             sm_first,
             ms_unflushed,
             sm_rest,
+            special: None,
         }
     }
 
@@ -966,6 +1026,57 @@ impl VdevZapLayout {
     /// metaslabs on the allocating top.
     pub fn for_vdevs(vdevs: &[Vdev], ms_count: usize) -> Self {
         Self::new(vdevs.iter().filter(|v| is_leaf(v)).count(), ms_count)
+    }
+
+    /// Set the special top's ZAP / space-map block (a special vdev): `nleaf`
+    /// leaves and `ms_count` metaslabs, starting at the object id `base`
+    /// (the first free id after the data top's block). The flat fields
+    /// (the data top) are untouched. Mirrors the C create order where the
+    /// special top's ZAPs + space maps are allocated after the data top's.
+    pub fn set_special(&mut self, nleaf: usize, ms_count: usize, base: u64) {
+        let top_zap = base;
+        let leaf_base = base + 1;
+        let leaf_zaps: alloc::vec::Vec<u64> =
+            (0..nleaf).map(|i| leaf_base + i as u64).collect();
+        let root_zap = leaf_base + nleaf as u64;
+        let ms_array = root_zap + 1;
+        let log_spacemap_zap = ms_array + 1;
+        let log_sm = log_spacemap_zap + 1;
+        let sm_first = log_sm + 1;
+        let ms_unflushed = sm_first + 1;
+        let sm_rest_base = ms_unflushed + 1;
+        let sm_rest: alloc::vec::Vec<u64> = (0..ms_count.saturating_sub(1))
+            .map(|i| sm_rest_base + i as u64)
+            .collect();
+        self.special = Some(alloc::boxed::Box::new(TopZapBlock {
+            top_zap,
+            leaf_zaps,
+            root_zap,
+            ms_array,
+            log_spacemap_zap,
+            log_sm,
+            sm_first,
+            ms_unflushed,
+            sm_rest,
+        }));
+    }
+
+    /// The end of the allocation sequence (the data top's block, or the
+    /// special top's block when present) — the next free object id to append
+    /// to.
+    pub fn next_free(&self) -> u64 {
+        let mut last = self.sm_first.max(self.ms_unflushed);
+        if let Some(s) = self.sm_rest.last() {
+            last = *s;
+        }
+        if let Some(sp) = &self.special {
+            let mut sl = sp.sm_first.max(sp.ms_unflushed);
+            if let Some(s) = sp.sm_rest.last() {
+                sl = *s;
+            }
+            last = last.max(sl);
+        }
+        last + 1
     }
 }
 
@@ -1092,6 +1203,11 @@ fn node_config(
             nv.set_u64("metaslab_shift", 0);
             nv.set_u64("nonallocating", 1);
         } else {
+            // The top's own metaslab-array object id (C `vd->vdev_ms_array`,
+            // per top): `vd.ms_array` when the caller knows it (import reads
+            // it from the label; the special-top create path stamps the
+            // special top's own id here), else the pool-wide `metaslab_array`
+            // param (the data top's — a single-top pool, the old behavior).
             nv.set_u64(
                 "metaslab_array",
                 vd.ms_array.or(metaslab_array).unwrap_or(0),
@@ -1137,7 +1253,33 @@ fn node_config(
         // that owns the `top_zap`). C reads a per-vdev zap key only when
         // present, so the added top's vdevs carry none — tolerated by the
         // import gate (the sentinel + `vdev_zap_map` stay present).
-        if is_leaf(vd) {
+        // Per-node ZAP keys — **two independent** `if`s (C
+        // `vdev_config_generate`, vdev_label.c:589-612): a single-disk top
+        // (top == leaf) carries both `vdev_zap_leaf` and `vdev_zap_top`,
+        // each naming a distinct object. Resolved against the owning top:
+        //  - data top (top 0): the **flat fields** (`top_zap` / `leaf_zaps`),
+        //    the canonical source that import / `vdev_add` rewrite to a
+        //    C-created pool's real ids — always byte-identical to the old
+        //    single-top behavior.
+        //  - special top (top 1): `zaps.special` (its own `top_zap` /
+        //    `leaf_zaps`), a second allocating top.
+        // A top added later (K7-4) has no block → no key (C reads a per-vdev
+        // zap key only when present — tolerated by the import gate).
+        //
+        // The special top is the table's **last** top (appended after the
+        // data top at create, `create_setup`), and it is single-disk (one
+        // leaf). A leaf is the special top's leaf when it is the table's
+        // last leaf AND the pool has a special top; otherwise it is a
+        // data-top leaf.
+        let has_special = zaps.special.is_some();
+        let n_leaf = vdevs.iter().filter(|v| is_leaf(v)).count();
+        let is_special_leaf = has_special && is_leaf(vd) && leaf_index(vdevs, idx) + 1 == n_leaf;
+        let is_added_top = is_top(vdevs, idx) && top_index(vdevs, idx) >= 2;
+        if is_special_leaf {
+            if let Some(tb) = zaps.special.as_deref() {
+                nv.set_u64("com.delphix:vdev_zap_leaf", tb.leaf_zaps[0]);
+            }
+        } else if is_leaf(vd) && !is_added_top {
             let li = leaf_index(vdevs, idx);
             if li < zaps.leaf_zaps.len() {
                 nv.set_u64("com.delphix:vdev_zap_leaf", zaps.leaf_zaps[li]);
@@ -1145,6 +1287,10 @@ fn node_config(
         }
         if is_top(vdevs, idx) && top_index(vdevs, idx) == 0 {
             nv.set_u64("com.delphix:vdev_zap_top", zaps.top_zap);
+        } else if is_top(vdevs, idx) && has_special && top_index(vdevs, idx) == 1 {
+            if let Some(tb) = zaps.special.as_deref() {
+                nv.set_u64("com.delphix:vdev_zap_top", tb.top_zap);
+            }
         }
         if matches!(vd.kind, super::VdevKind::Root) {
             nv.set_u64("com.klarasystems:vdev_zap_root", zaps.root_zap);
