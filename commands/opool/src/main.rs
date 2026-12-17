@@ -169,6 +169,15 @@ enum Command {
         #[arg(long, value_name = "DEV", action = clap::ArgAction::Append)]
         spare: Vec<String>,
 
+        /// Attach a special vdev (C `zpool create <name> <vdev>… special
+        /// <dev>`): the device becomes a second, real allocating top
+        /// dedicated to metadata / small-block allocations
+        /// (`alloc_bias = special`). Single device, single / mirror pool
+        /// only (raidz + special is C-supported but not yet exposed by the
+        /// engine).
+        #[arg(long = "special", value_name = "DEV")]
+        special: Option<String>,
+
         /// Force creation even if disks have existing data.
         #[arg(short, long)]
         force: bool,
@@ -704,6 +713,7 @@ fn run(cli: &Cli) -> Result<()> {
             log,
             cache,
             spare,
+            special,
             force,
             properties,
             altroot,
@@ -722,6 +732,7 @@ fn run(cli: &Cli) -> Result<()> {
             log: *log,
             cache: *cache,
             spare,
+            special: special.clone(),
             force: *force,
             properties,
             altroot: altroot.as_deref(),

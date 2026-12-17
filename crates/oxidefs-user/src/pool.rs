@@ -474,7 +474,14 @@ fn push_vdev_row(
             {
                 continue;
             }
-            if child.contains("allocation_bias") {
+            // C `print_status_config` (zpool_main.c:1533-1568): top-level
+            // children carrying an allocation-class `alloc_bias`
+            // (`ZPOOL_CONFIG_ALLOCATION_BIAS = "alloc_bias"`, zfs.h:880) are
+            // **not** printed in the main vdev tree — they are rendered in
+            // the class sections below (`dedup` / `special` / `logs`),
+            // `print_class_vdevs`. `is_log` children are the `log` class
+            // (VDEV-6: parity-refused — the engine does not create SLOG).
+            if child.get_string("alloc_bias").is_some() {
                 continue;
             }
             push_vdev_row(out, pool_name, child, depth + 2, namewidth, scan);
@@ -743,6 +750,30 @@ pub fn render_pool_status(status: &PoolStatus) -> String {
     out.push('\n');
     push_vdev_row(&mut out, &pool_name, nvroot, 0, namewidth, scan);
 
+    // C `zpool status` `special` section (zpool_main.c:1562-1568:
+    // `zfs_special_devs(nvroot, VDEV_ALLOC_BIAS_SPECIAL)` →
+    // `print_class_vdevs(zhp, "special", nvroot, 0, ...)`): the top-level
+    // children whose `alloc_bias` is `"special"` are excluded from the main
+    // vdev tree (above) and printed under a `special` heading at the same
+    // indent, with their children recursed (a single leaf in the MVP shape).
+    // C order: main tree → `special` → `spares`.
+    if let Some(children) = nvroot.get_nvlist_array("children") {
+        let special: Vec<&Nvlist> = children
+            .iter()
+            .filter(|c| {
+                c.get_string("alloc_bias").map_or(false, |b| b == "special")
+                    && c.get_u64("is_log").unwrap_or(0) == 0
+            })
+            .collect();
+        if !special.is_empty() {
+            out.push('\n');
+            out.push_str("\tspecial\n");
+            for sp in special {
+                push_vdev_row(&mut out, &pool_name, sp, 2, namewidth, scan);
+            }
+        }
+    }
+
     // C `zpool status` `spares:` section (zpool_main.c:1615-1630): the
     // `spares` nvlist array on the `vdev_tree` root. Each entry renders at
     // depth 2 with the C spare-state rule (zpool_main.c:2904-2910: `INUSE`
@@ -996,6 +1027,72 @@ mod tests {
         assert!(
             out.contains("da1"),
             "the inner leg must render; got:\n{out}"
+        );
+    }
+
+    /// A pool with a `special` top (C `zpool status` `special` section,
+    /// zpool_main.c:1562-1568): the special top is a root child whose
+    /// `alloc_bias` is `"special"`, excluded from the main vdev tree and
+    /// rendered under the `special` heading, before the `spares` section.
+    #[test]
+    fn render_pool_status_special_section() {
+        let mut datatop = Nvlist::new();
+        datatop.set_string("type", "disk");
+        datatop.set_string("path", "/dev/da1");
+        datatop.set_u64("id", 0);
+        datatop.set_u64_array("vdev_stats", &healthy_stats());
+        // The data top is a single-disk pool (its own top) — no children.
+
+        let mut spec = Nvlist::new();
+        spec.set_string("type", "disk");
+        spec.set_string("path", "/dev/da2");
+        spec.set_string("alloc_bias", "special");
+        spec.set_u64("id", 1);
+        spec.set_u64_array("vdev_stats", &healthy_stats());
+        // The special top is a single leaf (its own top, the MVP shape).
+
+        let mut root = Nvlist::new();
+        root.set_string("type", "root");
+        root.set_u64_array("vdev_stats", &healthy_stats());
+        root.set_nvlist_array("children", vec![datatop, spec]);
+
+        let mut config = Nvlist::new();
+        config.set_string("name", "tank");
+        config.set_nvlist("vdev_tree", root);
+        config.set_u64("error_count", 0);
+        let status = PoolStatus {
+            name: "tank".to_string(),
+            config,
+            props: Nvlist::new(),
+            cookie: 0,
+        };
+
+        let out = render_pool_status(&status);
+        assert!(
+            out.contains("special"),
+            "the `special` heading must render; got:\n{out}"
+        );
+        assert!(
+            out.contains("da2"),
+            "the special leg must render; got:\n{out}"
+        );
+        assert!(
+            out.contains("da1"),
+            "the data leg must render in the main tree; got:\n{out}"
+        );
+        // C order: the `special` section precedes the `errors:` line.
+        let special_at = out.find("special").unwrap();
+        let errors_at = out.find("errors:").unwrap();
+        assert!(
+            special_at < errors_at,
+            "the `special` section must precede the `errors:` line; got:\n{out}"
+        );
+        // The special top must NOT also appear in the main tree (the skip in
+        // `push_vdev_row`): the leg path `da2` appears exactly once.
+        assert_eq!(
+            out.matches("da2").count(),
+            1,
+            "the special leg must appear exactly once (the `special` section); got:\n{out}"
         );
     }
 

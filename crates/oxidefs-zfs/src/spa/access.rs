@@ -31,6 +31,7 @@ impl Spa {
             self.create_txg,
             self.dsl.metaslab_array_obj(),
             self.vdevs[top_idx].guid,
+            true,
         );
         nv.set_u64("size", self.data_region_size);
         nv.set_u64("allocated", self.dsl.used_space());

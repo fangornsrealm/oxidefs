@@ -1059,6 +1059,105 @@ impl DslPool {
         Some((top, leaves, root))
     }
 
+    /// Per-top **allocation-bias** entries, read from each top's top ZAP (C
+    /// `vdev_load`, vdev.c:3888: `zap_lookup(spa_meta_objset, vd->vdev_top_zap,
+    /// VDEV_TOP_ZAP_ALLOCATION_BIAS, ...)`). This is the import's source of
+    /// `vdev_alloc_bias` — C reads it from the top ZAP, **never** from the
+    /// config (the label / MOS config are both `getstats=false` and carry no
+    /// `alloc_bias`, vdev_label.c:532 + zfs.h:880 `/* not stored on disk */`).
+    ///
+    /// C reads **each** top's ZAP independently and applies whatever bias
+    /// entry it finds (the data top's ZAP has none → `ENOENT` → stays
+    /// `VDEV_BIAS_NONE`; the special top's ZAP carries `"special"`). The
+    /// engine mirrors that: walk the MOS config's top nodes, and for each
+    /// that carries `com.delphix:vdev_zap_top` + a readable bias entry,
+    /// return `(top guid, bias)` so the caller applies it to the matching
+    /// vdev (matched by guid — the config node and the vdev table share the
+    /// same guids, both from `node_config`).
+    ///
+    /// Returns an empty vec when the pool has no top with a bias entry
+    /// (a single-top pool), or the config is unreadable. Read-only: no dnode
+    /// is allocated or freed.
+    #[must_use]
+    pub fn read_top_biases(
+        &self,
+        txg: Txg,
+    ) -> Option<alloc::vec::Vec<(u64, alloc::string::String)>> {
+        use alloc::vec::Vec;
+        // Collect the (zap id, guid) of every top node in the config tree,
+        // then read each one's bias entry (the data top has none → skipped).
+        let io = ZapIo::new(txg, &self.arc, &self.exec);
+        let cfg_obj = {
+            let mut dir = Zap::open((*self.sb).clone(), MOS_OBJSET_ID, 1, &io).ok()?;
+            dir.lookup(b"config", &io).ok()?
+        };
+        let buf = {
+            let mut mos = Objset::open(
+                (*self.sb).clone(),
+                &self.arc,
+                MOS_OBJSET_ID,
+                txg,
+                &self.exec,
+            )
+            .ok()?;
+            let dn = mos.dnode(cfg_obj)?;
+            let maxblkid = dn.phys().dn_maxblkid;
+            let mut buf = Vec::new();
+            for blkid in 0..=maxblkid {
+                buf.extend_from_slice(&mos.read(cfg_obj, blkid, txg, &self.arc, &self.exec).ok()?);
+            }
+            buf
+        };
+        let cfg = Nvlist::unpack(&buf)
+            .or_else(|_| Nvlist::unpack_xdr(&buf))
+            .ok()?;
+        if cfg.get_bool("com.delphix:has_per_vdev_zaps") != Some(true) {
+            return Some(Vec::new());
+        }
+        let tree = cfg.get_nvlist("vdev_tree")?;
+        // (top guid, top ZAP id) for every node carrying both.
+        let mut tops = Vec::new();
+        fn walk(vd: &Nvlist, acc: &mut Vec<(u64, u64)>) {
+            if let (Some(g), Some(z)) = (vd.get_u64("guid"), vd.get_u64("com.delphix:vdev_zap_top")) {
+                acc.push((g, z));
+            }
+            if let Some(kids) = vd.get_nvlist_array("children") {
+                for k in kids {
+                    walk(k, acc);
+                }
+            }
+        }
+        walk(tree, &mut tops);
+        // Read each top's bias entry (C `vdev_load`, per-top, vdev.c:3888).
+        let mut out = Vec::new();
+        for (guid, zap_id) in tops {
+            let bias = (|| {
+                let mut mos = Objset::open(
+                    (*self.sb).clone(),
+                    &self.arc,
+                    MOS_OBJSET_ID,
+                    txg,
+                    &self.exec,
+                )
+                .ok()?;
+                let mut z = Zap::open((*self.sb).clone(), MOS_OBJSET_ID, zap_id, &io).ok()?;
+                z.lookup_bytes(b"org.zfsonlinux:allocation_bias", &io).ok()
+            })();
+            if let Some(bias) = bias {
+                // C stores the bias NUL-terminated (`zap_add(..., 1,
+                // strlen + 1, "special")`, vdev.c:3587); strip a trailing
+                // NUL if present.
+                let b = if bias.last() == Some(&0) {
+                    &bias[..bias.len() - 1]
+                } else {
+                    &bias[..]
+                };
+                out.push((guid, alloc::string::String::from_utf8_lossy(b).into_owned()));
+            }
+        }
+        Some(out)
+    }
+
     /// Recover the last-assembled C-visible MOS block offsets (K4):
     /// [`Self::open`] resets the offset tracking, so without this the first
     /// re-assembly at [`Self::sync`] would allocate **fresh** blocks and

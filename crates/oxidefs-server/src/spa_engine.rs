@@ -377,7 +377,7 @@ impl SpaPool {
     ///   (C "pool or one of the devices is too small");
     /// - [`Error::Io`] — a device I/O failure.
     pub fn create(root: &Path, name: &str, devices: &[PathBuf]) -> OxideResult<Self> {
-        Self::create_impl(root, name, devices, 0, None)
+        Self::create_special_impl(root, name, devices, None, 0, None)
     }
 
     /// Create a new pool over `devices` with an `altroot` (C
@@ -395,7 +395,7 @@ impl SpaPool {
         devices: &[PathBuf],
         altroot: Option<&str>,
     ) -> OxideResult<Self> {
-        Self::create_impl(root, name, devices, 0, altroot)
+        Self::create_special_impl(root, name, devices, None, 0, altroot)
     }
 
     /// Create a new RAID-Z pool over `devices` (C `zpool create raidz -n
@@ -422,7 +422,7 @@ impl SpaPool {
         devices: &[PathBuf],
         nparity: u8,
     ) -> OxideResult<Self> {
-        Self::create_impl(root, name, devices, nparity, None)
+        Self::create_special_impl(root, name, devices, None, nparity, None)
     }
 
     /// Create a new RAID-Z pool over `devices` with an `altroot` (C
@@ -438,7 +438,7 @@ impl SpaPool {
         nparity: u8,
         altroot: Option<&str>,
     ) -> OxideResult<Self> {
-        Self::create_impl(root, name, devices, nparity, altroot)
+        Self::create_special_impl(root, name, devices, None, nparity, altroot)
     }
 
     /// Create a new DRAID pool over `devices` (C `zpool create
@@ -549,10 +549,17 @@ impl SpaPool {
 
     /// The shared create body. `parity == 0` is the mirror/single surface;
     /// `parity > 0` builds a RAID-Z pool (see [`Self::create_raidz`]).
-    fn create_impl(
+    /// The shared create body. `special_device == None` is the plain create
+    /// (single / mirror / raidz); `Some(dev)` builds a special top over `dev`
+    /// (C `zpool create … special <dev>`; `parity` is `0` for the MVP
+    /// special surface — a raidz + special combination is the
+    /// `zpool create raidz … special …` shape C supports, which the engine
+    /// does not yet expose on the special path).
+    fn create_special_impl(
         root: &Path,
         name: &str,
         devices: &[PathBuf],
+        special_device: Option<&Path>,
         parity: u8,
         altroot: Option<&str>,
     ) -> OxideResult<Self> {
@@ -563,6 +570,14 @@ impl SpaPool {
             // `Spa::create_raidz` rejects this too, but fail here for the
             // engine-level error contract (no half-opened device files).
             return Err(Error::InvalidArgument);
+        }
+        if special_device.is_some() && parity > 0 {
+            // The MVP special surface is the single/mirror pool + special
+            // (`Spa::create_special`); a raidz + special pool would need the
+            // raidz create threaded with the special top, which the create
+            // path does not yet expose (C `zpool create raidz … special …`
+            // is supported by C — a future surface, not a deviation).
+            return Err(Error::NotSupported);
         }
         if load_registry(root).pools.contains_key(name) {
             return Err(Error::AlreadyExists);
@@ -577,22 +592,47 @@ impl SpaPool {
             leaves.push((path.display().to_string(), kind, dev, psize));
         }
 
+        // The special top's leaf (C `make_special_vdev`, zpool_vdev.c: a
+        // single disk/file leaf, `vdev_alloc_bias = special`).
+        let special = match special_device {
+            Some(path) => {
+                let kind = vdev_kind_of(path)?;
+                let io = FileBlockIo::open(path, BLOCK_SIZE).map_err(map_io)?;
+                let psize = device_size(path).map_err(map_io)?;
+                let dev = Arc::from_concrete(Arc::new(io));
+                Some((path.display().to_string(), kind, dev, psize))
+            }
+            None => None,
+        };
+
         // The pool / top / leg GUIDs and the pool-dir `checksum_salt` are
         // real random draws (C `spa_generate_guid` / `random_get_pseudo_bytes`
         // → `/dev/urandom`) — the `StdEntropy` backend (Component 4).
-        let spa = if parity > 0 {
-            Spa::create_raidz(name, leaves, parity, &RealTime, entropy_arc(StdEntropy))?
-        } else {
-            Spa::create(name, leaves, &RealTime, entropy_arc(StdEntropy))?
+        let spa = match special {
+            Some(s) => Spa::create_special(name, leaves, s, &RealTime, entropy_arc(StdEntropy))?,
+            None if parity > 0 => {
+                Spa::create_raidz(name, leaves, parity, &RealTime, entropy_arc(StdEntropy))?
+            }
+            None => Spa::create(name, leaves, &RealTime, entropy_arc(StdEntropy))?,
         };
         let name = spa.name.clone();
+
+        // The registry's `vdevs` carries the data legs **and** the special
+        // leg (an `open` re-import must cover both — the special top is a
+        // real root child; C `zpool create … special` registers the special
+        // device in the pool's device list, and the import's leaf list must
+        // match the label's tree).
+        let mut reg_devices = devices.to_vec();
+        if let Some(sd) = special_device {
+            reg_devices.push(sd.to_path_buf());
+        }
 
         fs::create_dir_all(root).map_err(map_io)?;
         let mut reg = load_registry(root);
         reg.pools.insert(
             name.clone(),
             SpaPoolEntry {
-                vdevs: devices.to_vec(),
+                vdevs: reg_devices,
                 altroot: altroot.map(|a| a.to_string()),
                 pending_resilver: None,
             },
@@ -601,11 +641,33 @@ impl SpaPool {
 
         Ok(Self {
             name,
-            leaves: devices.iter().map(|p| p.display().to_string()).collect(),
+            leaves: devices.iter().map(|p| p.display().to_string()).chain(
+                special_device.map(|d| d.display().to_string()),
+            ).collect(),
             spa,
             altroot: altroot.map(|a| a.to_string()),
             root: root.to_path_buf(),
         })
+    }
+
+    /// Create a new pool with a **special vdev** (C `zpool create
+    /// <name> <vdev>… special <dev>`): the data `devices` become the pool
+    /// (single / mirror), and `special_device` becomes a second, real
+    /// allocating top (C `spa_create` builds it as a new root child,
+    /// `alloc_bias = special`). See [`oxidefs_zfs::Spa::create_special`]
+    /// for the durable-shape and routing caveats.
+    ///
+    /// # Errors
+    ///
+    /// As in [`Self::create`].
+    pub fn create_special(
+        root: &Path,
+        name: &str,
+        devices: &[PathBuf],
+        special_device: &Path,
+        altroot: Option<&str>,
+    ) -> OxideResult<Self> {
+        Self::create_special_impl(root, name, devices, Some(special_device), 0, altroot)
     }
 
     /// Open a registered pool: locate the leaf devices in the registry and

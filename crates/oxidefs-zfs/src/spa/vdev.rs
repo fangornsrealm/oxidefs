@@ -249,6 +249,7 @@ impl Spa {
                     self.create_txg,
                     self.dsl.metaslab_array_obj(),
                     self.vdevs[i].guid,
+                    false,
                 );
                 vdev_label_init(dev.as_ref(), self.psizes[i], &config, &template)
                     .map_err(zio_err)?;
@@ -627,6 +628,7 @@ impl Spa {
             self.create_txg,
             self.dsl.metaslab_array_obj(),
             self.vdevs[new_child_idx].guid,
+            false,
         );
         vdev_label_init(dev.as_ref(), psize, &config, &template).map_err(zio_err)?;
 
@@ -972,6 +974,7 @@ impl Spa {
                     self.create_txg,
                     self.dsl.metaslab_array_obj(),
                     self.vdevs[3].guid,
+                    false,
                 );
                 vdev_label_init(dev.as_ref(), psize, &config, &template).map_err(zio_err)?;
                 self.commit_mos_config(txg_number)?;
@@ -1165,6 +1168,7 @@ impl Spa {
             self.create_txg,
             self.dsl.metaslab_array_obj(),
             self.vdevs[new_idx].guid,
+            false,
         );
         vdev_label_init(dev.as_ref(), psize, &config, &template).map_err(zio_err)?;
         self.commit_mos_config(txg_number)?;
@@ -1463,6 +1467,7 @@ impl Spa {
             self.create_txg,
             self.dsl.metaslab_array_obj(),
             new_leaf_guid,
+            false,
         );
 
         // The label writes — the C `vdev_label_init` + `vdev_config_sync`

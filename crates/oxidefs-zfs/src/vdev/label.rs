@@ -1120,6 +1120,7 @@ fn node_config(
     create_txg: u64,
     metaslab_array: Option<u64>,
     vdev_zaps: Option<&VdevZapLayout>,
+    getstats: bool,
 ) -> Nvlist {
     let vd = &vdevs[idx];
     // Pre-reserve the `pairs` Vec (20 slots covers every `set_*` in this
@@ -1228,6 +1229,28 @@ fn node_config(
         nv.set_u64("asize", vd.asize());
         nv.set_u64("min_alloc", min_alloc(vd));
         nv.set_u64("is_log", 0);
+        // The allocation-class bias (C `vdev_config_generate`, vdev_label.c:532-
+        // 552: `if (getstats && vd->vdev_alloc_bias != VDEV_BIAS_NONE) { ...
+        // fnvlist_add_string(nv, ZPOOL_CONFIG_ALLOCATION_BIAS, bias) }`).
+        // C emits the key **only on the `getstats` path** (`spa_get_stats`,
+        // `B_TRUE`); the on-disk label (`vdev_label_write` →
+        // `spa_config_generate(..., B_FALSE)`, vdev_label.c:1188) and the MOS
+        // config (`spa_sync` → `spa_config_generate(..., B_FALSE)`,
+        // spa.c:5116) are both `getstats=false` and carry **no** `alloc_bias`
+        // (`ZPOOL_CONFIG_ALLOCATION_BIAS = "alloc_bias" /* not stored on
+        // disk */`, zfs.h:880). The bias lives in the special top's **top
+        // ZAP** (`org.zfsonlinux:allocation_bias`, C `vdev_zap_allocation_`
+        // `data` vdev.c:3572; read back at import by `vdev_load`,
+        // vdev.c:3888). `zpool status` reads the `getstats` config and prints
+        // the `special` section from this key (`zfs_special_devs` /
+        // `print_class_vdevs`, zpool_main.c:1562-1568); the engine's renderer
+        // (`oxidefs-user/src/pool.rs`) does the same. So: emitted **only**
+        // when `getstats` is set — never in the label or MOS config.
+        if getstats {
+            if let Some(bias) = vd.alloc_bias.as_str() {
+                nv.set_string("alloc_bias", bias);
+            }
+        }
     }
 
     // `create_txg` is stamped on **every** node (C `vdev_config_generate`,
@@ -1318,6 +1341,7 @@ fn node_config(
                 create_txg,
                 metaslab_array,
                 vdev_zaps,
+                getstats,
             ));
         }
         nv.set_nvlist_array("children", children);
@@ -1425,6 +1449,7 @@ pub fn vdev_config_generate(
     create_txg: u64,
     metaslab_array: Option<u64>,
     leg_guid: u64,
+    getstats: bool,
 ) -> Nvlist {
     assert!(!vdevs.is_empty(), "vdev table must not be empty");
     let root = &vdevs[0];
@@ -1453,7 +1478,11 @@ pub fn vdev_config_generate(
 
     // The vdev-label config (`vd != rvd`) omits the `VDEV_CONFIG_MOS`-only
     // keys — no `vdev_zaps` layout — and starts at the leg's own top.
-    let tree = node_config(vdevs, top_idx, id, create_txg, metaslab_array, None);
+    // `getstats` is threaded to `node_config`: C emits `alloc_bias` on a vdev
+    // nvlist only when `getstats == true` (vdev_label.c:532), so the label /
+    // MOS callers (both `false`) never carry the key, and only the status
+    // path (`true`) does.
+    let tree = node_config(vdevs, top_idx, id, create_txg, metaslab_array, None, getstats);
 
     let mut config = config_head(name, pool_guid, txg, state, vdevs);
     config.set_u64("top_guid", vdevs[top_idx].guid);
@@ -1505,9 +1534,14 @@ pub fn vdev_mos_config_generate(
     // branch, before `vdev_top_config_generate` contributes `vdev_children`.
     config.set_bool("com.delphix:has_per_vdev_zaps", true);
     config.set_u64("vdev_children", root.children.len() as u64);
+    // C MOS config (`spa_sync` → `spa_config_generate(spa, NULL, txg,
+    // B_FALSE)`, spa.c:5116) is `getstats=false` — it carries **no**
+    // `alloc_bias` (the key is a stats-only surface, vdev_label.c:532). The
+    // bias lives in the special top's top ZAP, read back at import
+    // (vdev.c:3888).
     config.set_nvlist(
         "vdev_tree",
-        node_config(vdevs, 0, 0, create_txg, metaslab_array, Some(vdev_zaps)),
+        node_config(vdevs, 0, 0, create_txg, metaslab_array, Some(vdev_zaps), false),
     );
     config.set_nvlist("features_for_read", label_features(vdevs.iter().any(|v| v.kind == super::VdevKind::Draid)));
 
@@ -1841,7 +1875,7 @@ mod tests {
 
         let vdevs = vec![root, mirror, disk0, disk1];
         // The label is leg `disk0`'s: the head `guid` is the leg's own guid.
-        let config = vdev_config_generate(&vdevs, "mp", 1000, 3, POOL_STATE_ACTIVE, 1, None, 3000);
+        let config = vdev_config_generate(&vdevs, "mp", 1000, 3, POOL_STATE_ACTIVE, 1, None, 3000, false);
         assert_eq!(config.get_u64("version"), Some(SPA_VERSION));
         assert_eq!(config.get_string("name"), Some("mp"));
         assert_eq!(config.get_u64("pool_guid"), Some(1000));
@@ -1914,7 +1948,7 @@ mod tests {
             .chain(legs)
             .collect();
 
-        let config = vdev_config_generate(&vdevs, "mp", 1000, 3, POOL_STATE_ACTIVE, 1, None, 3000);
+        let config = vdev_config_generate(&vdevs, "mp", 1000, 3, POOL_STATE_ACTIVE, 1, None, 3000, false);
         // The pool head: both the min and max allocation are the draid
         // group's data sectors (C: 1536 = 3<<9), not the leaf's 512.
         assert_eq!(config.get_u64("min_alloc"), Some(3 << 9), "pool min_alloc = ndata << ashift");

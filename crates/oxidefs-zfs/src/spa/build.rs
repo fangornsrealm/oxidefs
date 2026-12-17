@@ -397,6 +397,17 @@ pub(super) fn build_node(
     vd.noalloc = node.get_u64("nonallocating").unwrap_or(0) != 0;
     vd.ms_array = node.get_u64("metaslab_array").filter(|&v| v != 0);
     vd.ms_shift = node.get_u64("metaslab_shift").filter(|&v| v != 0);
+    // The allocation-class bias is **not** read from the config node — C
+    // reads it from the top ZAP at load (`vdev_load`, vdev.c:3888:
+    // `zap_lookup(spa_meta_objset, vd->vdev_top_zap,
+    // VDEV_TOP_ZAP_ALLOCATION_BIAS, ...)`). The label / MOS config carry no
+    // `alloc_bias` key (both are `getstats=false`, vdev_label.c:532 +
+    // zfs.h:880 `/* not stored on disk */`). The engine sets
+    // `vd.alloc_bias` from the top-ZAP read in `import` (after `build_node`),
+    // mirroring C's `vdev_load`. The default is `NONE`; a non-`special`
+    // value (a future `log` / `dedup` top) maps through `AllocBias::from_str`
+    // (unknown → `NONE`, never a misparse into a special top).
+    vd.alloc_bias = AllocBias::None;
 
     let own_id = NonZeroU64::try_from(vdevs.len() as u64 + 1).map_err(|_| Error::Internal)?;
     // `top` semantics (C `vdev_top_update`): the root has no top, the

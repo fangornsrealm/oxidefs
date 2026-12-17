@@ -594,7 +594,7 @@ impl Spa {
             name,
             pool_guid,
             label_name,
-            vdevs,
+            mut vdevs,
             devices,
             psizes,
             txg,
@@ -789,6 +789,30 @@ impl Spa {
             vdev_zaps.top_zap = top;
             vdev_zaps.leaf_zaps = leaves;
             vdev_zaps.root_zap = root;
+        }
+
+        // The allocation-class bias (C `vdev_load`, vdev.c:3888): read from
+        // each top's **top ZAP**, not the config (the label / MOS config are
+        // both `getstats=false` and carry no `alloc_bias` — vdev_label.c:532
+        // + zfs.h:880 `/* not stored on disk */`). C reads each top's ZAP
+        // independently and applies whatever bias entry it finds: the data
+        // top's ZAP has none (`ENOENT` → stays `VDEV_BIAS_NONE`), the
+        // special top's ZAP carries `"special"` (→ `VDEV_BIAS_SPECIAL`).
+        // `build_node` leaves `alloc_bias` at `NONE` (C-faithful: the config
+        // node carries no `alloc_bias`); this read is the import's source,
+        // exactly as C's `vdev_load` is. The bias is applied by **guid**
+        // (the config node's `guid` and the vdev table's `guid` are the
+        // same value — both from `node_config`), never by position.
+        if let Some(biases) = dsl.read_top_biases(Txg::from_u64(txg_number)) {
+            for (guid, bias) in biases {
+                if let Some(b) = AllocBias::from_str(&bias) {
+                    for v in vdevs.iter_mut() {
+                        if v.guid == guid && v.alloc_bias == AllocBias::None {
+                            v.alloc_bias = b;
+                        }
+                    }
+                }
+            }
         }
 
         // The executor's leg list is frozen here (see `Spa::fanout_legs`):

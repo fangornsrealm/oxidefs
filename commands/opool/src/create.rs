@@ -33,6 +33,12 @@ pub(crate) struct CreateArgs<'a> {
     /// as `AVAIL` in the `spares:` section of `zpool status` until
     /// activated (C `spa_spare_activate`).
     pub(crate) spare: &'a [String],
+    /// A special vdev (C `zpool create <name> <vdev>… special <dev>`): a
+    /// second, real allocating top dedicated to metadata / small-block
+    /// allocations (`alloc_bias = special`). One device, single / mirror
+    /// pool only (raidz + special is C-supported but not yet exposed by the
+    /// engine).
+    pub(crate) special: Option<String>,
     pub(crate) force: bool,
     pub(crate) properties: &'a [String],
     pub(crate) altroot: Option<&'a str>,
@@ -83,6 +89,7 @@ pub(crate) fn cmd_create(args: CreateArgs<'_>) -> Result<()> {
         log,
         cache,
         spare,
+        special,
         force,
         properties,
         altroot,
@@ -98,6 +105,20 @@ pub(crate) fn cmd_create(args: CreateArgs<'_>) -> Result<()> {
     }
     if raidz && draid {
         bail!("--raidz and --draid are mutually exclusive");
+    }
+    // C `zpool create … special <dev>`: the special top is a single
+    // disk/file leaf (C `make_special_vdev`), added to a single / mirror
+    // pool. The MVP engine surface does not yet thread a special top onto a
+    // raidz / draid pool (C supports `zpool create raidz … special …`), so
+    // refuse the combination up front with a clean "not supported" rather
+    // than a half-opened device set.
+    if let Some(sp) = &special {
+        if sp.is_empty() {
+            bail!("invalid vdev specification: the special vdev path is empty");
+        }
+        if raidz || draid {
+            bail!("invalid vdev specification: a special vdev cannot be combined with raidz / draid (not yet supported)");
+        }
     }
     // C `zpool create draid` derives the data-column count from the device
     // count (children − nparity − nspares) when not given explicitly.
@@ -231,7 +252,14 @@ pub(crate) fn cmd_create(args: CreateArgs<'_>) -> Result<()> {
                     std::process::exit(1);
                 }
             }
-            let pool = if raidz {
+            let pool = if let Some(sp) = special {
+                // C `zpool create <name> <vdev>… special <dev>`: the data
+                // legs + a special top (C `spa_create` builds the special as
+                // a new root child, `alloc_bias = special`).
+                oxidefs_server::spa_engine::SpaPool::create_special(
+                    &root, name, &devices, Path::new(&sp), altroot,
+                )
+            } else if raidz {
                 oxidefs_server::spa_engine::SpaPool::create_raidz_altroot(
                     &root, name, &devices, parity, altroot,
                 )
@@ -468,6 +496,7 @@ mod tests {
             parity: 0,
             log,
             cache,
+            special: None,
             force: false,
             properties: props,
             altroot: None,

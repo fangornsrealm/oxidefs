@@ -88,6 +88,7 @@ impl Spa {
                         self.create_txg,
                         self.dsl.metaslab_array_obj(),
                         self.vdevs[i].guid,
+                        false,
                     );
                     vdev_config_sync(
                         dev.as_ref(),

@@ -1095,6 +1095,7 @@ impl Spa {
                     txg_number,
                     ms_array,
                     vdevs[i].guid,
+                    false,
                 );
                 vdev_label_init(dev.as_ref(), psizes[i], &config, &template).map_err(zio_err)?;
             }
@@ -1110,6 +1111,7 @@ impl Spa {
                     txg_number,
                     ms_array,
                     vdevs[i].guid,
+                    false,
                 );
                 vdev_config_sync(dev.as_ref(), psizes[i], vdevs[i].ashift(), &config, &ub)
                     .map_err(zio_err)?;
