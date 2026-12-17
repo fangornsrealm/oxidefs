@@ -772,6 +772,25 @@ pub fn render_pool_status(status: &PoolStatus) -> String {
                 push_vdev_row(&mut out, &pool_name, sp, 2, namewidth, scan);
             }
         }
+        // C `zpool status` `logs` section (zpool_main.c:1571-1580:
+        // `zfs_logs(nvroot, VDEV_ALLOC_BIAS_LOG)` →
+        // `print_class_vdevs(zhp, "logs", nvroot, 0, ...)`): the top-level
+        // children whose `is_log` is 1 (C `zfs_logs` filters on
+        // `ZPOOL_CONFIG_IS_LOG`) are excluded from the main vdev tree and
+        // printed under a `logs` heading at the same indent, with their
+        // children recursed (a single leaf in the MVP shape). C order: main
+        // tree → `special` → `logs` → `spares`.
+        let logs: Vec<&Nvlist> = children
+            .iter()
+            .filter(|c| c.get_u64("is_log").unwrap_or(0) != 0)
+            .collect();
+        if !logs.is_empty() {
+            out.push('\n');
+            out.push_str("\tlogs\n");
+            for lg in logs {
+                push_vdev_row(&mut out, &pool_name, lg, 2, namewidth, scan);
+            }
+        }
     }
 
     // C `zpool status` `spares:` section (zpool_main.c:1615-1630): the

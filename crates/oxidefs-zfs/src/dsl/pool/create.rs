@@ -1005,6 +1005,60 @@ impl DslPool {
             }
             mos.write(sp.ms_array, 0, sp_array_body, txg, &arc, &exec)?;
         }
+        // The log (SLOG) top's durable structure (C `zpool create … log
+        // <dev>` — the same `vdev_construct_zaps` + `vdev_zap_allocation_`
+        // `data` the special top gets): the log top is a **real allocating
+        // top** (its node is `type: disk|file`, `is_log: 1`,
+        // `alloc_bias: log`), so it needs its own per-vdev ZAPs (type 196),
+        // its own all-free `metaslab_array` (type 2), and the
+        // `org.zfsonlinux:allocation_bias = "log"` entry in its **top ZAP**
+        // (the C import gate — `vdev_load` reads it from the top ZAP and
+        // `vdev_derive_alloc_bias` sets `vdev_alloc_bias = LOG`, from which
+        // `vdev_islog` is derived). The log top's group is **not**
+        // installed in the engine's `c_space` rotor (the same reason the
+        // special top's isn't); C manages the log top's space maps and the
+        // engine's MOS + ZIL stay on the data top. A fresh C pool's log vdev
+        // is all-free, so this is C-importable.
+        if let Some(lg) = &vdev_zaps.log {
+            for fobj in [lg.top_zap, lg.leaf_zaps[0], lg.root_zap] {
+                mos.create_object(
+                    fobj,
+                    MIN_BLKSIZE,
+                    ot::ZAP_METADATA,
+                    ot::NONE,
+                    &[],
+                    txg,
+                    &exec,
+                )?;
+                mos.write(
+                    fobj,
+                    0,
+                    zap_block0(MIN_BLKSIZE, draw_zap_salt(&entropy)),
+                    txg,
+                    &arc,
+                    &exec,
+                )?;
+            }
+            mos.create_object(
+                lg.ms_array,
+                MIN_BLKSIZE,
+                ot::OBJECT_ARRAY,
+                ot::NONE,
+                &[],
+                txg,
+                &exec,
+            )?;
+            let lg_ms_count = lg.sm_rest.len() + 1; // the log top's metaslab count
+            let mut lg_array_body = array_to_bytes(&alloc::vec![0u64; lg_ms_count]);
+            let lg_blksz = MIN_BLKSIZE as usize;
+            if lg_array_body.len() % lg_blksz != 0 {
+                lg_array_body.resize(
+                    ((lg_array_body.len() + lg_blksz - 1) / lg_blksz) * lg_blksz,
+                    0,
+                );
+            }
+            mos.write(lg.ms_array, 0, lg_array_body, txg, &arc, &exec)?;
+        }
         // The `ms_unflushed` object (C `metaslab_update_ondisk_flush_data`:
         // type 195, `SPA_OLD_MAXBLOCKSIZE` block, `DMU_OT_NONE` bonus). A fresh
         // pool has no unflushed txgs, so block 0 is all-zero (C writes the
@@ -1167,6 +1221,13 @@ impl DslPool {
                 zap.update(&zap_map_key(z), z, &io)?;
             }
         }
+        // The log (SLOG) top's ZAPs join the map (C `vdev_create_link_zap`
+        // on the log top's leaf + top).
+        if let Some(lg) = &vdev_zaps.log {
+            for z in [lg.top_zap, lg.leaf_zaps[0]] {
+                zap.update(&zap_map_key(z), z, &io)?;
+            }
+        }
         sb = zap.close();
         // The top vdev's ZAP carries the `ms_unflushed` object pointer (C
         // `metaslab_update_ondisk_flush_data`: `zap_add(vd->vdev_top_zap,
@@ -1184,9 +1245,29 @@ impl DslPool {
         // "special")`).
         if let Some(sp) = &vdev_zaps.special {
             let mut zap = Zap::open(*sb, MOS_OBJSET_ID, sp.top_zap, &io)?;
-            let mut bias = b"special".to_vec();
-            bias.push(0); // C stores the NUL (numints = strlen + 1)
-            zap.update_raw(b"org.zfsonlinux:allocation_bias", &bias, 1, 8, &io)?;
+            // C `vdev_zap_allocation_data` (vdev.c:3587) stores the bias as a
+            // **byte string** (`zap_add(..., intlen=1, numints=strlen+1,
+            // string)`) — the NUL is part of the stored value. The previous
+            // `intlen=8, numints=1` only worked by coincidence (8*1 == 8 ==
+            // "special\0".len()); for `"log\0"` (4 bytes) it is
+            // `8*1 != 4` → `InvalidArgument` (the C-parity bug the log top
+            // exposed).
+            let bias = b"special\0";
+            zap.update_raw(b"org.zfsonlinux:allocation_bias", bias, 1, bias.len() as u64, &io)?;
+            sb = zap.close();
+        }
+        // The log (SLOG) top's top ZAP carries the allocation-bias entry —
+        // the **decisive C import gate** for the log top (C `vdev_load`
+        // reads `org.zfsonlinux:allocation_bias` from the top ZAP and
+        // `vdev_derive_alloc_bias` sets `vdev_alloc_bias = VDEV_BIAS_LOG`,
+        // from which `vdev_islog` is derived — without it the log top
+        // imports as an unclassified allocating top and the ZIL is never
+        // routed to it). C stores the string NUL-terminated (byte-string
+        // encoding, `intlen=1, numints=strlen+1`).
+        if let Some(lg) = &vdev_zaps.log {
+            let mut zap = Zap::open(*sb, MOS_OBJSET_ID, lg.top_zap, &io)?;
+            let bias = b"log\0";
+            zap.update_raw(b"org.zfsonlinux:allocation_bias", bias, 1, bias.len() as u64, &io)?;
             sb = zap.close();
         }
 

@@ -25,8 +25,8 @@ pub(crate) struct CreateArgs<'a> {
     pub(crate) draid_data: Option<u8>,
     pub(crate) draid_spares: u8,
     pub(crate) draid_groups: u8,
-    pub(crate) log: bool,
-    pub(crate) cache: bool,
+    pub(crate) log: Option<&'a str>,
+    pub(crate) cache: Option<&'a str>,
     /// Registered hot spares (C `zpool create … spare <dev>`): devices kept
     /// in the pool's spare list (C `spa->spa_spares`), **not** members of
     /// the vdev tree. Persisted in the `DMU_POOL_SPARES` MOS object; shown
@@ -136,13 +136,27 @@ pub(crate) fn cmd_create(args: CreateArgs<'_>) -> Result<()> {
         }
     }
 
-    // VDEV-6 (a): C `zpool create` has **no** `--log`/`--cache` options
-    // (optstring `:fndR:m:o:O:t:`, zpool_main.c:1989); SLOG/L2ARC are not
-    // implemented. Hard-reject them rather than accepting-and-ignoring — the
-    // old behavior silently dropped the flags on the engine path.
-    if log || cache {
-        let flag = if log { "--log" } else { "--cache" };
-        bail!("invalid option: {flag} is not supported (zpool create has no log/cache vdevs; SLOG/L2ARC are not implemented)");
+    // C `zpool create … log <dev>`: the log (SLOG) top is a single disk/file
+    // leaf (C `make_log_vdev`), added to a single / mirror pool. The MVP
+    // engine surface does not yet thread a log top onto a raidz / draid pool
+    // (C supports `zpool create raidz … log …`), so refuse the combination
+    // up front with a clean "not supported".
+    if let Some(lg) = &log {
+        if lg.is_empty() {
+            bail!("invalid vdev specification: the log vdev path is empty");
+        }
+        if raidz || draid {
+            bail!("invalid vdev specification: a log vdev cannot be combined with raidz / draid (not yet supported)");
+        }
+    }
+    // C `zpool create` has **no** `cache` option — L2ARC is added after the
+    // pool exists, via `zpool add <name> cache <dev>` (C `zpool_add`,
+    // zpool_main.c:1413 + `make_l2cache_vdev`, zpool_vdev.c:1558). `opool
+    // create --cache` is a surface mismatch: refuse it rather than accepting
+    // a flag C's create would not recognize.
+    if cache.is_some() {
+        bail!(
+            "invalid option: --cache is not a valid create option (L2ARC is added after pool creation, via `opool add NAME cache <dev>`)");
     }
 
     PoolConfig::validate_name(name)
@@ -252,7 +266,20 @@ pub(crate) fn cmd_create(args: CreateArgs<'_>) -> Result<()> {
                     std::process::exit(1);
                 }
             }
-            let pool = if let Some(sp) = special {
+            let pool = if let Some(lg) = log {
+                // C `zpool create <name> <vdev>… log <dev>` (optionally with
+                // a special top: C `zpool create … special … log …` — special
+                // is root child 1, log root child 2): the data legs + a log
+                // (SLOG) top.
+                oxidefs_server::spa_engine::SpaPool::create_log(
+                    &root,
+                    name,
+                    &devices,
+                    special.as_deref().map(Path::new),
+                    Path::new(lg),
+                    altroot,
+                )
+            } else if let Some(sp) = special {
                 // C `zpool create <name> <vdev>… special <dev>`: the data
                 // legs + a special top (C `spa_create` builds the special as
                 // a new root child, `alloc_bias = special`).
@@ -360,8 +387,8 @@ pub(crate) fn cmd_create(args: CreateArgs<'_>) -> Result<()> {
         kind,
         paths: paths.to_vec(),
         parity: if kind == VdevKind::Raidz { parity } else { 0 },
-        is_log: log,
-        is_cache: cache,
+        is_log: log.is_some(),
+        is_cache: cache.is_some(),
     };
     spec.validate()
         .map_err(|e| anyhow::anyhow!("invalid vdev specification: {e}"))?;

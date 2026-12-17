@@ -31,7 +31,7 @@ impl Spa {
         if nparity < 1 || nparity > max || leaves.len() < nparity as usize + 1 {
             return Err(Error::InvalidArgument);
         }
-        Self::create_impl(name, leaves, nparity, None, time, entropy)
+        Self::create_impl(name, leaves, nparity, None, None, time, entropy)
     }
 
     /// Create a new DRAID pool over `leaves` with the given geometry
@@ -120,7 +120,7 @@ impl Spa {
         time: &dyn TimeSource,
         entropy: Arc<dyn EntropySource>,
     ) -> OxideResult<Box<Spa>> {
-        Self::create_impl(name, leaves, 0, None, time, entropy)
+        Self::create_impl(name, leaves, 0, None, None, time, entropy)
     }
 
     /// Create a pool with a **special vdev** (C `zpool create tank a special
@@ -156,7 +156,62 @@ impl Spa {
         time: &dyn TimeSource,
         entropy: Arc<dyn EntropySource>,
     ) -> OxideResult<Box<Spa>> {
-        Self::create_impl(name, leaves, 0, Some(special), time, entropy)
+        Self::create_impl(name, leaves, 0, Some(special), None, time, entropy)
+    }
+
+    /// Create a pool with a **log (SLOG) vdev** (C `zpool create tank a log
+    /// b`, zpool_vdev.c `make_log_vdev`). The data leaves become the pool
+    /// (single / mirror / RAID-Z) and the log leaf becomes a **second, real
+    /// allocating top** (C `spa_create` builds it as a new root child,
+    /// `alloc_bias = log`, `vdev_islog = true`, `noalloc = false`), exactly
+    /// like the special top in [`Self::create_special`]. The durable
+    /// structure (the per-vdev ZAPs, the all-free `metaslab_array`, the
+    /// `org.zfsonlinux:allocation_bias = "log"` entry in the top ZAP) is
+    /// materialized by `create_with_config` (via the `vdev_zaps.log`
+    /// block); a C `zpool import` reads the bias from the log top's top ZAP
+    /// (vdev.c:3888) and `is_log` from the config node (vdev_label.c:516),
+    /// and builds its metaslab group from the `metaslab_array` (the `log`
+    /// class, spa.c:1782).
+    ///
+    /// The log top's group is **not** installed in the engine's live
+    /// `c_space` rotor (see [`Self::create_special`]): C manages the log
+    /// top's space maps and the engine's MOS + ZIL stay on the data top.
+    /// A fresh C pool's log vdev is all-free, so this is C-importable.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidArgument`] — no data leaves;
+    /// - [`Error::NotSupported`] — a non-disk/file log leaf;
+    /// - as in [`Self::create`].
+    pub fn create_log(
+        name: &str,
+        leaves: Vec<(String, VdevKind, Arc<dyn BlockIo>, u64)>,
+        log: (String, VdevKind, Arc<dyn BlockIo>, u64),
+        time: &dyn TimeSource,
+        entropy: Arc<dyn EntropySource>,
+    ) -> OxideResult<Box<Spa>> {
+        Self::create_impl(name, leaves, 0, None, Some(log), time, entropy)
+    }
+
+    /// Create a pool with **both** a special and a log (SLOG) vdev (C
+    /// `zpool create tank a special b log c`): the special top is root
+    /// child 1 and the log top is root child 2 (the C create order). Both
+    /// are real allocating tops (see [`Self::create_special`] and
+    /// [`Self::create_log`]); the engine's MOS + ZIL stay on the data top.
+    ///
+    /// # Errors
+    ///
+    /// As in [`Self::create`]; [`Error::NotSupported`] for a non-disk/file
+    /// special or log leaf.
+    pub fn create_special_log(
+        name: &str,
+        leaves: Vec<(String, VdevKind, Arc<dyn BlockIo>, u64)>,
+        special: (String, VdevKind, Arc<dyn BlockIo>, u64),
+        log: (String, VdevKind, Arc<dyn BlockIo>, u64),
+        time: &dyn TimeSource,
+        entropy: Arc<dyn EntropySource>,
+    ) -> OxideResult<Box<Spa>> {
+        Self::create_impl(name, leaves, 0, Some(special), Some(log), time, entropy)
     }
 
     /// Create a pool with a hot spare (C `zpool create tank mirror a b
@@ -221,11 +276,13 @@ impl Spa {
         leaves: Vec<(String, VdevKind, Arc<dyn BlockIo>, u64)>,
         parity: u8,
         special: Option<(String, VdevKind, Arc<dyn BlockIo>, u64)>,
+        log: Option<(String, VdevKind, Arc<dyn BlockIo>, u64)>,
         time: &dyn TimeSource,
         entropy: Arc<dyn EntropySource>,
     ) -> OxideResult<Box<Spa>> {
         // ── Phase 1: setup (validate, vdev table, open, txg, uberblock) ──
-        let setup = Self::create_setup(name, leaves, parity, special, time, &entropy)?;
+        let setup =
+            Self::create_setup(name, leaves, parity, special, log, time, &entropy)?;
         // ── Phase 2: DSL + labels (the deep engine path) ──────────────
         Self::create_dsl_and_labels(setup, entropy)
     }
@@ -246,6 +303,7 @@ impl Spa {
         leaves: Vec<(String, VdevKind, Arc<dyn BlockIo>, u64)>,
         parity: u8,
         special: Option<(String, VdevKind, Arc<dyn BlockIo>, u64)>,
+        log: Option<(String, VdevKind, Arc<dyn BlockIo>, u64)>,
         time: &dyn TimeSource,
         entropy: &Arc<dyn EntropySource>,
     ) -> OxideResult<CreateSetup> {
@@ -264,6 +322,13 @@ impl Spa {
         // special <dev>` — `make_special_vdev`, zpool_vdev.c); reject the
         // non-disk/file kinds here.
         if let Some((_, kind, _, _)) = &special {
+            if !matches!(kind, VdevKind::Disk | VdevKind::File) {
+                return Err(Error::NotSupported);
+            }
+        }
+        // A log (SLOG) vdev is a single disk/file leaf (C `zpool create …
+        // log <dev>` — `make_log_vdev`); same restriction as special.
+        if let Some((_, kind, _, _)) = &log {
             if !matches!(kind, VdevKind::Disk | VdevKind::File) {
                 return Err(Error::NotSupported);
             }
@@ -407,6 +472,33 @@ impl Spa {
             special_vdev_id = 1;
         }
 
+        // ── The log (SLOG) top (C `zpool create … log <dev>`) ──────────
+        // A log vdev is a **real allocating top** — a sibling of the data
+        // top under the root. Its leaf is a single disk/file, `top`-
+        // pointing at itself. Appended **after** the special top when both
+        // are present (the C create order — special is root child 1, log
+        // root child 2), else after the data top. The log top's ZAPs /
+        // `metaslab_array` + the `org.zfsonlinux:allocation_bias = "log"`
+        // entry are materialized by `create_mos` (via the `vdev_zaps.log`
+        // block) — not here.
+        if let Some((path, kind, dev, psize)) = &log {
+            let log_top_idx = vdevs.len();
+            let Ok(log_top_id) = NonZeroU64::try_from(log_top_idx as u64 + 1) else {
+                return Err(Error::InvalidArgument);
+            };
+            let Ok(log_root_id) = NonZeroU64::try_from(1) else {
+                return Err(Error::InvalidArgument);
+            };
+            let mut log_leaf = new_leaf(*kind, path, random_guid(&entropy))?;
+            log_leaf.top = Some(log_top_id);
+            log_leaf.parent = Some(log_root_id);
+            log_leaf.alloc_bias = super::AllocBias::Log;
+            vdevs.push(log_leaf);
+            devices.push(Some(Arc::clone(dev)));
+            psizes.push(*psize);
+            vdevs[0].children.push(log_top_id);
+        }
+
         // ── guid sums, bottom-up (C `vdev->vdev_guid_sum`) ───────────
         for i in (0..vdevs.len()).rev() {
             let mut sum = vdevs[i].guid;
@@ -494,6 +586,7 @@ impl Spa {
             now,
             special,
             special_vdev_id,
+            log,
         })
     }
 
@@ -717,6 +810,7 @@ impl Spa {
             now,
             special: None,
             special_vdev_id: 0,
+            log: None,
         })
     }
 
@@ -882,11 +976,15 @@ impl Spa {
         // not a data-top leaf; counting it would inflate the data top's
         // `leaf_zaps` and shift the data top's layout ids, breaking the
         // byte-parity the single-disk data top pins).
-        let data_nleaf = if setup.special.is_some() {
-            vdevs.iter().filter(|v| v.alloc_bias != AllocBias::Special).filter(|v| v.kind == VdevKind::Disk || v.kind == VdevKind::File).count()
-        } else {
-            vdevs.iter().filter(|v| v.kind == VdevKind::Disk || v.kind == VdevKind::File).count()
-        };
+        // The data top's leaf count: the table's leaves **minus** any class
+        // top's leaf (a special / log leaf is its own top — not a data-top
+        // leaf; counting it would inflate the data top's `leaf_zaps` and
+        // break the byte-parity the single-disk data top pins).
+        let data_nleaf = vdevs
+            .iter()
+            .filter(|v| v.alloc_bias == AllocBias::None)
+            .filter(|v| v.kind == VdevKind::Disk || v.kind == VdevKind::File)
+            .count();
         let mut vdev_zaps = VdevZapLayout::new(data_nleaf, ms_count);
         // The special top's ZAP block (C `zpool create … special <dev>`): a
         // **second** top (the special leaf is the table's last leaf, a top
@@ -904,6 +1002,17 @@ impl Spa {
             let spec_ms_count =
                 (spec_asize >> crate::vdev::metaslab_shift_for(spec_asize)).max(1) as usize;
             vdev_zaps.set_special(1, spec_ms_count, vdev_zaps.next_free());
+        }
+        // The log (SLOG) top's ZAP block (C `zpool create … log <dev>`):
+        // exactly the special top's shape, `alloc_bias = log` instead of
+        // `special`. A root child appended after the special top when both
+        // are present — the C create order, so its block ids are allocated
+        // **after** the other tops' (`set_log` from `next_free`).
+        if let Some((_, _, _, log_psize)) = &setup.log {
+            let log_asize = *log_psize;
+            let log_ms_count =
+                (log_asize >> crate::vdev::metaslab_shift_for(log_asize)).max(1) as usize;
+            vdev_zaps.set_log(1, log_ms_count, vdev_zaps.next_free());
         }
         // `now` is carried in `CreateSetup` (computed in Phase 1, so the
         // history record and the `create` config use the same wall-clock
@@ -1056,6 +1165,7 @@ impl Spa {
             now: _now,
             special: _special,
             special_vdev_id: _special_vdev_id,
+            log: _log,
         } = setup;
         let MosPhase {
             dsl,
@@ -1188,6 +1298,9 @@ struct CreateSetup {
     /// C `vdev.c:9189` — the DVA vdev id C writes). Set when `special` is
     /// `Some`. The data top is always 0.
     special_vdev_id: u64,
+    /// The log (SLOG) vdev's leaf (C `zpool create … log <dev>`), present
+    /// when the pool carries a log top. `None` for the common case.
+    log: Option<(String, crate::vdev::VdevKind, Arc<dyn BlockIo>, u64)>,
 }
 
 /// The 15.18 `create_dsl_and_labels` dispatch hand-off (R6: a heap-resident

@@ -155,13 +155,19 @@ enum Command {
         #[arg(long, value_name = "N", default_value_t = 1)]
         draid_groups: u8,
 
-        /// Mark as log device (SLOG); only valid with a single path.
-        #[arg(long)]
-        log: bool,
+        /// Attach a log (SLOG) vdev (C `zpool create <name> <vdev>… log
+        /// <dev>`): the device becomes a second, real allocating top
+        /// dedicated to the ZIL / intent log (`alloc_bias = log`,
+        /// `vdev_islog = true`). Single device, single / mirror pool only
+        /// (raidz + log is C-supported but not yet exposed by the engine).
+        #[arg(long = "log", value_name = "DEV")]
+        log: Option<String>,
 
-        /// Mark as cache device (L2ARC); only valid with a single path.
-        #[arg(long)]
-        cache: bool,
+        /// Attach a cache (L2ARC) vdev (C `zpool add <name> cache <dev>`):
+        /// the device becomes a second, real allocating top dedicated to
+        /// read cache (`alloc_bias = l2cache`). Single device.
+        #[arg(long = "cache", value_name = "DEV")]
+        cache: Option<String>,
 
         /// Register a hot spare (C `zpool create … spare <dev>`): the device
         /// is kept in the pool's spare list (C `spa->spa_spares`), **not** a
@@ -729,8 +735,8 @@ fn run(cli: &Cli) -> Result<()> {
             draid_data: *draid_data,
             draid_spares: *draid_spares,
             draid_groups: *draid_groups,
-            log: *log,
-            cache: *cache,
+            log: log.as_ref().map(|s| s.as_str()),
+            cache: cache.as_ref().map(|s| s.as_str()),
             spare,
             special: special.clone(),
             force: *force,

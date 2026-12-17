@@ -139,43 +139,64 @@ impl VdevKind {
 /// class (metadata / DDT / small blocks) to that top's metaslabs instead of
 /// the pool's data top (C `spa_preferred_class`, spa_misc.c:2138).
 ///
-/// Only `Special` is implemented in this port: a C `zpool create … special
-/// <dev>` top carries `alloc_bias = "special"` (persisted in its per-vdev
-/// ZAP under `org.zfsonlinux:allocation_bias`, vdev.c:3572-3593) and
-/// activates the `org.zfsonlinux:allocation_classes` MOS feature
-/// (`spa_activate_allocation_classes`, spa.c:7205 / spa_misc.c:1757). The
-/// `log` and `dedup` classes are parity-refused in this port (C has no SLOG
-/// / L2ARC ops; DDT is out of scope — see 63_PLAN §2 / VDEV-6).
+/// `Special` and `Log` are implemented in this port. A C `zpool create …
+/// special <dev>` top carries `alloc_bias = "special"` and a C `zpool create
+/// … log <dev>` top carries `alloc_bias = "log"`; both are persisted in the
+/// top's per-vdev ZAP under `org.zfsonlinux:allocation_bias` (vdev.c:3572-3593)
+/// and activate the `org.zfsonlinux:allocation_classes` MOS feature
+/// (`spa_activate_allocation_classes`, spa.c:7205 / spa_misc.c:1757).
+///
+/// `Log` is the SLOG / intent-log class (C `VDEV_BIAS_LOG`): a dedicated
+/// root-child top whose metaslabs join the separate `log` class
+/// (`spa_log_class`, spa.c:1782), excluded from the normal / special classes
+/// (spa.c:5993 `if (vd->vdev_islog) continue;`). C keeps `vdev_islog` and
+/// `vdev_alloc_bias == VDEV_BIAS_LOG` in lock-step (vdev.c:1545-1556
+/// `ASSERT3U(vd->vdev_islog, ==, (vd->vdev_alloc_bias == VDEV_BIAS_LOG))`),
+/// so this port derives `is_log` from `alloc_bias == Log` rather than
+/// carrying a separate field. The `dedup` class is parity-refused (DDT is out
+/// of scope — see 63_PLAN §2 / VDEV-6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum AllocBias {
     /// No allocation bias — the top is a normal data top (C `VDEV_BIAS_NONE`).
     #[default]
     None,
     /// Dedicated to DDT / metadata / small-block allocations (C
-    /// `VDEV_BIAS_SPECIAL`, the `special:` vdev section in `zpool status`).
+    /// `VDEV_BIAS_SPECIAL`, the `special` vdev section in `zpool status`).
     Special,
+    /// The SLOG / intent-log class (C `VDEV_BIAS_LOG`, the `logs` vdev
+    /// section in `zpool status`). The top's metaslabs are the ZIL's
+    /// destination (`spa_log_class`); the top is a root child, a peer of the
+    /// data top, and is excluded from the normal / special classes.
+    Log,
 }
 
 impl AllocBias {
     /// The C config-string value (C `VDEV_ALLOC_BIAS_*`, zfs.h:964-966):
     /// the `alloc_bias` nvlist value on the top node in the **stats** config
-    /// (C `vdev_config_generate`, vdev_label.c:546-561), and the per-vdev ZAP
+    /// (C `vdev_config_generate`, vdev_label.c:532-552), and the per-vdev ZAP
     /// value under `org.zfsonlinux:allocation_bias` (vdev.c:3572-3593).
     pub fn as_str(self) -> Option<&'static str> {
         match self {
             AllocBias::None => None,
             AllocBias::Special => Some("special"),
+            AllocBias::Log => Some("log"),
         }
     }
 
-    /// Parse the C config-string (the inverse of [`Self::as_str`]). Only
-    /// `special` is implemented in this port; `log` / `dedup` are
-    /// parity-refused (C has no SLOG/L2ARC ops; DDT is out of scope).
+    /// Parse the C config-string (the inverse of [`Self::as_str`]). `special`
+    /// and `log` are implemented in this port; `dedup` is parity-refused (DDT
+    /// is out of scope).
     pub fn from_str(s: &str) -> Option<AllocBias> {
         match s {
             "special" => Some(AllocBias::Special),
+            "log" => Some(AllocBias::Log),
             _ => None,
         }
+    }
+
+    /// Whether this bias is the SLOG / intent-log class (C `vdev_islog`).
+    pub fn is_log(self) -> bool {
+        self == AllocBias::Log
     }
 }
 

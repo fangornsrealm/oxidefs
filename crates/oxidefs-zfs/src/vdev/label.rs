@@ -978,6 +978,17 @@ pub struct VdevZapLayout {
     /// and exists only on the rare special-pool path, so `Option<Box<_>>`
     /// keeps the layout pointer-sized in the common case.
     pub special: Option<alloc::boxed::Box<TopZapBlock>>,
+    /// The log (SLOG) top's ZAP / space-map block — the **second** (or
+    /// third, when a special top is also present) allocating top, present
+    /// only when the pool carries a log vdev (`alloc_bias = "log"`). It is
+    /// a root child exactly like the special top, a peer of the data top;
+    /// its `metaslab_array` + top ZAP (with `org.zfsonlinux:allocation_bias
+    /// = "log"`) are the C-import gate, and `is_log: 1` is derived from
+    /// `alloc_bias == Log` in the config (C `vdev_islog` ⟺
+    /// `vdev_alloc_bias == VDEV_BIAS_LOG`, vdev.c:1545-1556). `None` for the
+    /// common no-log case — the layout is byte-identical to the pre-log
+    /// shape.
+    pub log: Option<alloc::boxed::Box<TopZapBlock>>,
 }
 
 impl VdevZapLayout {
@@ -1018,6 +1029,7 @@ impl VdevZapLayout {
             ms_unflushed,
             sm_rest,
             special: None,
+            log: None,
         }
     }
 
@@ -1061,20 +1073,56 @@ impl VdevZapLayout {
         }));
     }
 
-    /// The end of the allocation sequence (the data top's block, or the
-    /// special top's block when present) — the next free object id to append
-    /// to.
+    /// Set the log (SLOG) top's ZAP / space-map block: `nleaf` leaves and
+    /// `ms_count` metaslabs, starting at the object id `base` (the first free
+    /// id after the data top's block and, when present, the special top's).
+    /// The flat fields (the data top) and the special block are untouched.
+    /// Mirrors the C create order where the log top's ZAPs + space maps are
+    /// allocated after the other tops'.
+    pub fn set_log(&mut self, nleaf: usize, ms_count: usize, base: u64) {
+        let top_zap = base;
+        let leaf_base = base + 1;
+        let leaf_zaps: alloc::vec::Vec<u64> =
+            (0..nleaf).map(|i| leaf_base + i as u64).collect();
+        let root_zap = leaf_base + nleaf as u64;
+        let ms_array = root_zap + 1;
+        let log_spacemap_zap = ms_array + 1;
+        let log_sm = log_spacemap_zap + 1;
+        let sm_first = log_sm + 1;
+        let ms_unflushed = sm_first + 1;
+        let sm_rest_base = ms_unflushed + 1;
+        let sm_rest: alloc::vec::Vec<u64> = (0..ms_count.saturating_sub(1))
+            .map(|i| sm_rest_base + i as u64)
+            .collect();
+        self.log = Some(alloc::boxed::Box::new(TopZapBlock {
+            top_zap,
+            leaf_zaps,
+            root_zap,
+            ms_array,
+            log_spacemap_zap,
+            log_sm,
+            sm_first,
+            ms_unflushed,
+            sm_rest,
+        }));
+    }
+
+    /// The end of the allocation sequence (the data top's block, the special
+    /// top's block when present, and the log top's block when present) — the
+    /// next free object id to append to.
     pub fn next_free(&self) -> u64 {
         let mut last = self.sm_first.max(self.ms_unflushed);
         if let Some(s) = self.sm_rest.last() {
             last = *s;
         }
-        if let Some(sp) = &self.special {
-            let mut sl = sp.sm_first.max(sp.ms_unflushed);
-            if let Some(s) = sp.sm_rest.last() {
-                sl = *s;
+        for sp in [&self.special, &self.log] {
+            if let Some(b) = sp {
+                let mut sl = b.sm_first.max(b.ms_unflushed);
+                if let Some(s) = b.sm_rest.last() {
+                    sl = *s;
+                }
+                last = last.max(sl);
             }
-            last = last.max(sl);
         }
         last + 1
     }
@@ -1205,18 +1253,24 @@ fn node_config(
             nv.set_u64("nonallocating", 1);
         } else {
             // The top's own metaslab-array object id (C `vd->vdev_ms_array`,
-            // per top): the special top carries **its own** array (from
-            // `vdev_zaps.special` — a C import opens the special top's space
-            // maps from its own array object, vdev.c:1015 + `vdev_metaslab_`
-            // `create`; sharing the data top's array would collide, as it did
-            // for the K7-4 added top), `vd.ms_array` when the caller knows it
-            // (import reads it from the label), else the pool-wide
-            // `metaslab_array` param (the data top's — a single-top pool, the
-            // old behavior).
-            let array_id = if vd.alloc_bias == super::AllocBias::Special {
-                vdev_zaps.and_then(|z| z.special.as_deref()).map_or(0, |tb| tb.ms_array)
-            } else {
-                vd.ms_array.or(metaslab_array).unwrap_or(0)
+            // per top): a class top (special or log) carries **its own**
+            // array (from `vdev_zaps.special` / `vdev_zaps.log` — a C import
+            // opens the top's space maps from its own array object, vdev.c:1015
+            // + `vdev_metaslab_create`; sharing the data top's array would
+            // collide, as it did for the K7-4 added top), `vd.ms_array` when
+            // the caller knows it (import reads it from the label), else the
+            // pool-wide `metaslab_array` param (the data top's — a
+            // single-top pool, the old behavior).
+            let array_id = match vd.alloc_bias {
+                super::AllocBias::Special => vdev_zaps
+                    .and_then(|z| z.special.as_deref())
+                    .map_or(0, |tb| tb.ms_array),
+                super::AllocBias::Log => vdev_zaps
+                    .and_then(|z| z.log.as_deref())
+                    .map_or(0, |tb| tb.ms_array),
+                super::AllocBias::None => {
+                    vd.ms_array.or(metaslab_array).unwrap_or(0)
+                }
             };
             nv.set_u64("metaslab_array", array_id);
             nv.set_u64(
@@ -1228,7 +1282,12 @@ fn node_config(
         nv.set_u64("ashift", vd.ashift() as u64);
         nv.set_u64("asize", vd.asize());
         nv.set_u64("min_alloc", min_alloc(vd));
-        nv.set_u64("is_log", 0);
+        // `is_log` (C `vdev_label.c:516`, `fnvlist_add_uint64(nv,
+        // ZPOOL_CONFIG_IS_LOG, vd->vdev_islog)`) is emitted on the top node
+        // **always** (on-disk label and the getstats config alike), 1 for the
+        // SLOG top, 0 otherwise. This port derives `vdev_islog` from
+        // `alloc_bias == Log` (C keeps them in lock-step, vdev.c:1545-1556).
+        nv.set_u64("is_log", if vd.alloc_bias.is_log() { 1 } else { 0 });
         // The allocation-class bias (C `vdev_config_generate`, vdev_label.c:532-
         // 552: `if (getstats && vd->vdev_alloc_bias != VDEV_BIAS_NONE) { ...
         // fnvlist_add_string(nv, ZPOOL_CONFIG_ALLOCATION_BIAS, bias) }`).
@@ -1300,25 +1359,36 @@ fn node_config(
         // leaf). A leaf is the special top's leaf when it is the table's
         // last leaf AND the pool has a special top; otherwise it is a
         // data-top leaf.
-        let has_special = zaps.special.is_some();
-        let n_leaf = vdevs.iter().filter(|v| is_leaf(v)).count();
-        let is_special_leaf = has_special && is_leaf(vd) && leaf_index(vdevs, idx) + 1 == n_leaf;
+        // A top with an allocation bias (special or log) is a single-disk,
+        // class top appended after the data top (and, for a pool carrying
+        // both, special precedes log — the C create order, `create_setup`).
+        // Resolve a node to the top block that owns it: the data top (top 0)
+        // is the **flat fields**; a class top is its own `zaps.special` /
+        // `zaps.log` block, selected by the node's `alloc_bias`. A top added
+        // later (K7-4, `top_index >= 2`, no bias) owns no block → no key.
+        let owning_block: Option<&TopZapBlock> = if vd.alloc_bias == super::AllocBias::Special {
+            zaps.special.as_deref()
+        } else if vd.alloc_bias == super::AllocBias::Log {
+            zaps.log.as_deref()
+        } else {
+            None
+        };
         let is_added_top = is_top(vdevs, idx) && top_index(vdevs, idx) >= 2;
-        if is_special_leaf {
-            if let Some(tb) = zaps.special.as_deref() {
+        if is_leaf(vd) {
+            if let Some(tb) = owning_block {
                 nv.set_u64("com.delphix:vdev_zap_leaf", tb.leaf_zaps[0]);
-            }
-        } else if is_leaf(vd) && !is_added_top {
-            let li = leaf_index(vdevs, idx);
-            if li < zaps.leaf_zaps.len() {
-                nv.set_u64("com.delphix:vdev_zap_leaf", zaps.leaf_zaps[li]);
+            } else if !is_added_top {
+                let li = leaf_index(vdevs, idx);
+                if li < zaps.leaf_zaps.len() {
+                    nv.set_u64("com.delphix:vdev_zap_leaf", zaps.leaf_zaps[li]);
+                }
             }
         }
-        if is_top(vdevs, idx) && top_index(vdevs, idx) == 0 {
-            nv.set_u64("com.delphix:vdev_zap_top", zaps.top_zap);
-        } else if is_top(vdevs, idx) && has_special && top_index(vdevs, idx) == 1 {
-            if let Some(tb) = zaps.special.as_deref() {
+        if is_top(vdevs, idx) {
+            if let Some(tb) = owning_block {
                 nv.set_u64("com.delphix:vdev_zap_top", tb.top_zap);
+            } else if top_index(vdevs, idx) == 0 {
+                nv.set_u64("com.delphix:vdev_zap_top", zaps.top_zap);
             }
         }
         if matches!(vd.kind, super::VdevKind::Root) {
