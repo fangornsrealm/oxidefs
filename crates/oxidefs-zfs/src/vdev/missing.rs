@@ -6,7 +6,7 @@
 //! to them fails with `ENOTSUP`** (C `vdev_missing.c:71-73`). A missing leg
 //! must never sink the import of the rest of the tree (semantics §1.10).
 
-use super::{vdev_set_state, Vdev, VdevAux, VdevKind, VdevState};
+use super::{vdev_set_state, Vdev, VdevAux, VdevKind, VdevState, AllocBias};
 use crate::io::Zio;
 use alloc::vec::Vec;
 use oxidefs_core::{Error, OxideResult};
@@ -34,6 +34,7 @@ pub fn missing_new(guid: u64) -> OxideResult<Vdev> {
         noalloc: false,
         ms_array: None,
         ms_shift: None,
+        alloc_bias: AllocBias::None,
         stats: oxidefs_kernel::sync::Mutex::new(super::VdevStats::default()),
         dtl: oxidefs_kernel::sync::Mutex::new(super::Dtl::default()),
     })
@@ -62,6 +63,7 @@ pub fn hole_new(guid: u64) -> OxideResult<Vdev> {
         noalloc: false,
         ms_array: None,
         ms_shift: None,
+        alloc_bias: AllocBias::None,
         stats: oxidefs_kernel::sync::Mutex::new(super::VdevStats::default()),
         dtl: oxidefs_kernel::sync::Mutex::new(super::Dtl::default()),
     })

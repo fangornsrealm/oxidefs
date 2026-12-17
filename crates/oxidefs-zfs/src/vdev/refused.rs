@@ -17,7 +17,7 @@
 //! The `CantOpen` + `UnsupportedFeature` aux is kept for `zpool status`
 //! display in all cases.
 
-use super::{vdev_set_state, Vdev, VdevAux, VdevKind, VdevState};
+use super::{vdev_set_state, Vdev, VdevAux, VdevKind, VdevState, AllocBias};
 use crate::io::Zio;
 use alloc::vec::Vec;
 use oxidefs_core::{Error, OxideResult};
@@ -41,6 +41,7 @@ pub fn refused_new(kind: VdevKind, guid: u64) -> OxideResult<Vdev> {
         noalloc: false,
         ms_array: None,
         ms_shift: None,
+        alloc_bias: AllocBias::None,
         stats: oxidefs_kernel::sync::Mutex::new(super::VdevStats::default()),
         dtl: oxidefs_kernel::sync::Mutex::new(super::Dtl::default()),
     })

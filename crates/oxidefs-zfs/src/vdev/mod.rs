@@ -133,6 +133,52 @@ impl VdevKind {
     }
 }
 
+/// The allocation-bias class a top-level vdev is dedicated to (C
+/// `vdev_alloc_bias_t`, include/sys/vdev_impl.h:160-165). This is **not** a
+/// vdev type — it is a property of a top vdev that routes allocations of a
+/// class (metadata / DDT / small blocks) to that top's metaslabs instead of
+/// the pool's data top (C `spa_preferred_class`, spa_misc.c:2138).
+///
+/// Only `Special` is implemented in this port: a C `zpool create … special
+/// <dev>` top carries `alloc_bias = "special"` (persisted in its per-vdev
+/// ZAP under `org.zfsonlinux:allocation_bias`, vdev.c:3572-3593) and
+/// activates the `org.zfsonlinux:allocation_classes` MOS feature
+/// (`spa_activate_allocation_classes`, spa.c:7205 / spa_misc.c:1757). The
+/// `log` and `dedup` classes are parity-refused in this port (C has no SLOG
+/// / L2ARC ops; DDT is out of scope — see 63_PLAN §2 / VDEV-6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum AllocBias {
+    /// No allocation bias — the top is a normal data top (C `VDEV_BIAS_NONE`).
+    #[default]
+    None,
+    /// Dedicated to DDT / metadata / small-block allocations (C
+    /// `VDEV_BIAS_SPECIAL`, the `special:` vdev section in `zpool status`).
+    Special,
+}
+
+impl AllocBias {
+    /// The C config-string value (C `VDEV_ALLOC_BIAS_*`, zfs.h:964-966):
+    /// the `alloc_bias` nvlist value on the top node in the **stats** config
+    /// (C `vdev_config_generate`, vdev_label.c:546-561), and the per-vdev ZAP
+    /// value under `org.zfsonlinux:allocation_bias` (vdev.c:3572-3593).
+    pub fn as_str(self) -> Option<&'static str> {
+        match self {
+            AllocBias::None => None,
+            AllocBias::Special => Some("special"),
+        }
+    }
+
+    /// Parse the C config-string (the inverse of [`Self::as_str`]). Only
+    /// `special` is implemented in this port; `log` / `dedup` are
+    /// parity-refused (C has no SLOG/L2ARC ops; DDT is out of scope).
+    pub fn from_str(s: &str) -> Option<AllocBias> {
+        match s {
+            "special" => Some(AllocBias::Special),
+            _ => None,
+        }
+    }
+}
+
 /// Vdev state, matching OpenZFS `vdev_state_t` (include/sys/fs/zfs.h:1143-1153).
 ///
 /// Values are ABI-stable: they must match the numeric values of the C enum
@@ -280,6 +326,13 @@ pub struct Vdev {
     /// `C vdev_ms_shift` — the metaslab shift on this top (`None` → compute
     /// from `asize` via [`metaslab_shift_for`]).
     pub ms_shift: Option<u64>,
+
+    /// `C vdev_alloc_bias` — the allocation-bias class this top is dedicated
+    /// to ([`AllocBias`]). Set from the per-vdev ZAP
+    /// (`org.zfsonlinux:allocation_bias`) on import (vdev.c:3882-3900) and
+    /// from the `special` keyword at create (vdev.c:928-929). `None` for a
+    /// normal data top. Only `Special` is implemented in this port.
+    pub alloc_bias: AllocBias,
 
     // Stats (mirrored to oxidefs-core::vdev::VdevStats for status)
     pub stats: Mutex<VdevStats>,
@@ -587,6 +640,7 @@ impl Vdev {
             noalloc: false,
             ms_array: None,
             ms_shift: None,
+            alloc_bias: AllocBias::None,
             stats: Mutex::new(VdevStats::default()),
             dtl: Mutex::new(Dtl::default()),
         })
@@ -611,6 +665,7 @@ impl Vdev {
             noalloc: false,
             ms_array: None,
             ms_shift: None,
+            alloc_bias: AllocBias::None,
             stats: Mutex::new(VdevStats::default()),
             dtl: Mutex::new(Dtl::default()),
         })
@@ -635,6 +690,7 @@ impl Vdev {
             noalloc: false,
             ms_array: None,
             ms_shift: None,
+            alloc_bias: AllocBias::None,
             stats: Mutex::new(VdevStats::default()),
             dtl: Mutex::new(Dtl::default()),
         })
@@ -659,6 +715,7 @@ impl Vdev {
             noalloc: false,
             ms_array: None,
             ms_shift: None,
+            alloc_bias: AllocBias::None,
             stats: Mutex::new(VdevStats::default()),
             dtl: Mutex::new(Dtl::default()),
         })

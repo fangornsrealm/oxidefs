@@ -46,7 +46,7 @@ use super::draid_types::{
     VDEV_DRAID_MAXPARITY, VDEV_DRAID_MIN_CHILDREN, VDEV_DRAID_REFLOW_RESERVE, VDEV_DRAID_ROWHEIGHT,
     DraidConfig,
 };
-use super::{vdev_set_state, Vdev, VdevAux, VdevState};
+use super::{vdev_set_state, Vdev, VdevAux, VdevState, AllocBias};
 use crate::io::Zio;
 use alloc::string::ToString;
 use alloc::vec::Vec;
@@ -77,6 +77,7 @@ pub fn draid_new(path: Option<&str>, guid: u64) -> OxideResult<Vdev> {
         noalloc: false,
         ms_array: None,
         ms_shift: None,
+        alloc_bias: AllocBias::None,
         stats: oxidefs_kernel::sync::Mutex::new(super::VdevStats::default()),
         dtl: oxidefs_kernel::sync::Mutex::new(super::Dtl::default()),
     })
@@ -255,6 +256,7 @@ pub fn draid_spare_new(path: Option<&str>, guid: u64) -> OxideResult<Vdev> {
         noalloc: false,
         ms_array: None,
         ms_shift: None,
+        alloc_bias: AllocBias::None,
         stats: oxidefs_kernel::sync::Mutex::new(super::VdevStats::default()),
         dtl: oxidefs_kernel::sync::Mutex::new(super::Dtl::default()),
     })

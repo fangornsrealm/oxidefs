@@ -27,7 +27,7 @@
 //! - `vdev_raidz_min_asize`       (vdev_raidz.c:2336)
 //! - `vdev_raidz_state_change`    (vdev_raidz.c:3974)
 
-use super::{raidz_math::VDEV_RAIDZ_MAXPARITY, vdev_set_state, Vdev, VdevAux, VdevState};
+use super::{raidz_math::VDEV_RAIDZ_MAXPARITY, vdev_set_state, Vdev, VdevAux, VdevState, AllocBias};
 use crate::io::Zio;
 use alloc::string::ToString;
 use alloc::vec::Vec;
@@ -56,6 +56,7 @@ pub fn raidz_new(path: Option<&str>, guid: u64) -> OxideResult<Vdev> {
         noalloc: false,
         ms_array: None,
         ms_shift: None,
+        alloc_bias: AllocBias::None,
         stats: oxidefs_kernel::sync::Mutex::new(super::VdevStats::default()),
         dtl: oxidefs_kernel::sync::Mutex::new(super::Dtl::default()),
     })
