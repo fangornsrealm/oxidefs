@@ -508,6 +508,294 @@ impl Drop for CreateRollback<'_> {
 }
 
 // ─────────────────────────────────────────────────────────────────────
+// Allocation classes (C `metaslab_class_t` — the `spa_normal_class` /
+// `spa_special_class` / `spa_dedup_class` of `spa_misc.c`)
+// ─────────────────────────────────────────────────────────────────────
+
+/// A block's destination class for a pool that may carry a special top — the
+/// C `metaslab_class_t` a zio's allocation lands in (C `zio.c:4439` calls
+/// [`Self::preferred`], which returns one of the pool's class handles). The
+/// engine models the three C classes; `Dedup` is present for C-faithful
+/// routing even though the engine has no DDT (a DDT block on a dedup-less
+/// pool with a special falls to `Special`, C `spa_preferred_class`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AllocClass {
+    /// The normal data class (C `spa_normal_class`) — the pool's data top(s).
+    Normal,
+    /// The special-vdev class (C `spa_special_class`) — the top whose label
+    /// carries `alloc_bias = "special"` (VDEV_BIAS_SPECIAL). Holds the pool's
+    /// **metadata** (and, when opted in, small data blocks) — the `special`
+    /// section of `zpool status`.
+    Special,
+    /// The DDT (dedup) class (C `spa_dedup_class`). Inert here (no DDT); a
+    /// DDT block on a dedup-less special pool routes to `Special` (C
+    /// `spa_special_has_ddt` — a special top holds the DDT when dedup is off).
+    Dedup,
+}
+
+/// The block-allocation routing predicate — a port of the fork's
+/// `spa_preferred_class` (`zfs-2.4.5/module/zfs/spa_misc.c:2138`), the C
+/// function that decides — for a zio allocating a block — which of the pool's
+/// allocation classes serves it:
+/// **metadata** goes to the special top, **data** to the normal top, and
+/// small data blocks to the special top only when the dataset opts in
+/// (`special_small_blocks` > 0). This is *the* "special function that routes
+/// data depending on the presence of a special and the feature flags".
+///
+/// C-faithful semantics (mirroring C's ordering exactly):
+/// 1. **DDT** (dedup) blocks: `Dedup` when dedup is on; else `Special` when
+///    the special top exists (C `spa_special_has_ddt`); else `Normal`. (The
+///    engine has no DDT — `dedup_on` is always false today — so a DDT block
+///    on a special pool lands on `Special`, as C does.)
+/// 2. **No special top** → `Normal` (C `!spa_has_special` — the
+///    all-single-top / all-mirrors / all-RAID-Z case).
+/// 3. **Metadata** object types (`DMU_OT_IS_METADATA(ot)`, `ot::is_metadata`)
+///    — dnodes, ZAPs, the objset, DSL dir / props / dataset, space maps,
+///    ZIL, … → `Special`. Plus the user-indirect levels
+///    (`zfs_user_indirect_is_special && level > 0`) → `Special`.
+/// 4. **Small data blocks**: `Special` only when the dataset's
+///    `special_small_blocks` threshold covers the block (`size <= threshold`,
+///    the C `zpl_smallblk`) **and** the special class is below its metadata
+///    reserve (`special_alloc < special_space * (100 - reserve_pct) / 100`,
+///    C `zfs_special_class_metadata_reserve_pct`, default **25**). This keeps
+///    the special class's headroom for metadata (C: "leave a reserve
+///    exclusively for metadata").
+/// 5. Otherwise → `Normal`.
+///
+/// The defaults are C's: `zfs_user_indirect_is_special = TRUE` (spa_misc.c:441),
+/// `zfs_special_class_metadata_reserve_pct = 25` (spa_misc.c:448), and
+/// `special_small_blocks = 0` (the ZPL property default, `zfs_prop.c` — small
+/// blocks do *not* go to the special top unless the dataset opts in).
+#[must_use]
+pub fn preferred_class(
+    has_special: bool,
+    dedup_on: bool,
+    already_special: bool,
+    ot: u8,
+    level: u32,
+    size: u64,
+    special_small_blocks: u64,
+    special_space: u64,
+    special_alloc: u64,
+) -> AllocClass {
+    use crate::dmu::dnode::ot as dm_ot;
+
+    // C `DMU_OT_IS_DDT(ot)` — the only DDT type (C `dmu.h:144`).
+    let is_ddt = ot == dm_ot::DDT_ZAP;
+    if is_ddt {
+        if dedup_on && !already_special {
+            return AllocClass::Dedup;
+        }
+        if has_special && !already_special {
+            return AllocClass::Special;
+        }
+        return AllocClass::Normal;
+    }
+
+    // C `if (!spa_has_special(spa) || tried_special) return (normal);`
+    if !has_special || already_special {
+        return AllocClass::Normal;
+    }
+
+    // C `if (DMU_OT_IS_METADATA(objtype) ||
+    //      (zfs_user_indirect_is_special && zp->zp_level > 0)) return (special);`
+    // `zfs_user_indirect_is_special` is `B_TRUE` by default (spa_misc.c:441).
+    if dm_ot::is_metadata(ot) || level > 0 {
+        return AllocClass::Special;
+    }
+
+    // C small-block leg with the metadata reserve (spa_misc.c:2184-2191):
+    //   if (zio->io_size <= zp->zp_zpl_smallblk) {
+    //       metaslab_class_t *special = spa_special_class(spa);
+    //       uint64_t limit = metaslab_class_get_space(special) *
+    //           (100 - zfs_special_class_metadata_reserve_pct) / 100;
+    //       if (metaslab_class_get_alloc(special) < limit) return (special);
+    //   }
+    // `zp->zp_zpl_smallblk` is the dataset's `special_small_blocks` property
+    // (0 = off by default). The reserve default is 25 (spa_misc.c:448).
+    if size <= special_small_blocks {
+        let reserve_pct: u64 = 25; // C `zfs_special_class_metadata_reserve_pct`
+        let limit = special_space.saturating_mul(100 - reserve_pct) / 100;
+        if special_alloc < limit {
+            return AllocClass::Special;
+        }
+    }
+
+    AllocClass::Normal
+}
+
+#[cfg(test)]
+#[cfg(not(feature = "no_std"))]
+mod preferred_class_tests {
+    use super::*;
+    use crate::dmu::dnode::ot;
+
+    /// A dataset data block (plain-file contents) at level 0, no opt-in.
+    fn data(size: u64, small: u64, sp_space: u64, sp_alloc: u64) -> AllocClass {
+        preferred_class(
+            true,
+            false,
+            false,
+            ot::PLAIN_FILE_CONTENTS,
+            0,
+            size,
+            small,
+            sp_space,
+            sp_alloc,
+        )
+    }
+
+    /// A metadata block (any of the `ot_metadata == TRUE` types) at level 0.
+    fn meta(o: u8) -> AllocClass {
+        preferred_class(true, false, false, o, 0, 512, 0, 1 << 20, 0)
+    }
+
+    /// A large plain data block with no `special_small_blocks` opt-in goes to
+    /// the normal top (C: the default routing — data → data leg).
+    #[test]
+    fn plain_data_default_is_normal() {
+        assert_eq!(data(1 << 20, 0, 1 << 20, 0), AllocClass::Normal);
+        assert_eq!(data(512, 0, 1 << 20, 0), AllocClass::Normal);
+    }
+
+    /// Every metadata object type routes to the special top, regardless of
+    /// block size (C `DMU_OT_IS_METADATA(ot)` → special).
+    #[test]
+    fn metadata_types_go_to_special() {
+        for o in [
+            ot::OBJSET, // 11 — the MOS / dataset objset root
+            ot::DNODE, // 10 — the dnode body
+            ot::OBJECT_DIRECTORY, // 1 — a ZAP
+            ot::DIRECTORY_CONTENTS, // 20 — a directory ZAP
+            ot::DSL_DIR, // 12 — a DSL dir
+            ot::DSL_PROPS, // 15
+            ot::DSL_DATASET, // 16
+            ot::ZNODE, // 17
+            ot::SPACE_MAP, // 8 — a space-map body
+            ot::BPOBJ, // 5 — the deferred-frees bpobj
+            ot::PACKED_NVLIST, // 3
+            ot::INTENT_LOG, // 9 — the ZIL
+            ot::OBJECT_ARRAY, // 2 — the metaslab array
+            ot::ZAP_METADATA, // 196 — a newtype metadata ZAP
+            ot::UINT64_METADATA, // 195 — a newtype metadata UINT64
+        ] {
+            assert_eq!(
+                meta(o),
+                AllocClass::Special,
+                "ot {o} must be a metadata type"
+            );
+        }
+    }
+
+    /// The data-block object types (C `ot_metadata == FALSE`) do **not** go to
+    /// the special top by type — even small — without the `special_small_blocks`
+    /// opt-in (the default is off).
+    #[test]
+    fn data_types_never_special_by_type() {
+        for o in [
+            ot::PLAIN_FILE_CONTENTS, // 19
+            ot::ZVOL, // 23
+            ot::PLAIN_OTHER, // 25
+            ot::UINT64_OTHER, // 26
+            ot::DEDUP, // 49
+        ] {
+            assert_eq!(
+                preferred_class(true, false, false, o, 0, 512, 0, 1 << 20, 0),
+                AllocClass::Normal
+            );
+        }
+    }
+
+    /// User-indirect levels (`zp->zp_level > 0`) route to the special top even
+    /// for data-block types (C `zfs_user_indirect_is_special && level > 0`).
+    #[test]
+    fn user_indirect_levels_go_to_special() {
+        let lvl = preferred_class(
+            true,
+            false,
+            false,
+            ot::PLAIN_FILE_CONTENTS,
+            1,
+            1 << 20,
+            0,
+            1 << 20,
+            0,
+        );
+        assert_eq!(lvl, AllocClass::Special);
+    }
+
+    /// A **pool with no special top** routes every block (metadata or data) to
+    /// the normal class — the single-top / mirror / RAID-Z case (C
+    /// `!spa_has_special`). This is the case the 1482 byte-parity net covers:
+    /// `preferred_class` must be a no-op (Normal) when there is no special.
+    #[test]
+    fn no_special_top_is_all_normal() {
+        assert_eq!(
+            preferred_class(false, false, false, ot::OBJSET, 0, 512, 0, 0, 0),
+            AllocClass::Normal
+        );
+        assert_eq!(
+            preferred_class(false, false, false, ot::PLAIN_FILE_CONTENTS, 0, 1 << 20, 1 << 20, 1 << 20, 0),
+            AllocClass::Normal
+        );
+    }
+
+    /// A DDT block: dedup on → Dedup; dedup off + special present → Special
+    /// (C `spa_special_has_ddt`); dedup off + no special → Normal.
+    #[test]
+    fn ddt_routing() {
+        assert_eq!(
+            preferred_class(true, true, false, ot::DDT_ZAP, 0, 512, 0, 1 << 20, 0),
+            AllocClass::Dedup
+        );
+        assert_eq!(
+            preferred_class(true, false, false, ot::DDT_ZAP, 0, 512, 0, 1 << 20, 0),
+            AllocClass::Special
+        );
+        assert_eq!(
+            preferred_class(false, false, false, ot::DDT_ZAP, 0, 512, 0, 0, 0),
+            AllocClass::Normal
+        );
+    }
+
+    /// A **small data block** goes to the special top only when the dataset's
+    /// `special_small_blocks` threshold covers it (C `size <= zpl_smallblk`).
+    #[test]
+    fn small_blocks_respect_the_property() {
+        // 512 B data, dataset opts in at 8 KiB, special has room → Special.
+        assert_eq!(data(512, 8 * 1024, 1 << 20, 0), AllocClass::Special);
+        // 1 MiB data exceeds the 8 KiB threshold → Normal even with the opt-in.
+        assert_eq!(data(1 << 20, 8 * 1024, 1 << 20, 0), AllocClass::Normal);
+    }
+
+    /// The **metadata reserve** (C `zfs_special_class_metadata_reserve_pct` =
+    /// 25): a small data block still goes to the special top only while the
+    /// special class is below `space * 75%`; once the special class is at or
+    /// past that reserve, the small block falls to the normal top (C: "leave a
+    /// reserve exclusively for metadata").
+    #[test]
+    fn metadata_reserve_gates_small_blocks() {
+        let space = 1 << 20; // 1 MiB special top
+        let limit = space * 75 / 100; // the C reserve boundary
+        // Below the reserve boundary → the small block may use the special.
+        assert_eq!(data(512, 8 * 1024, space, limit - 1), AllocClass::Special);
+        // At / past the reserve boundary → the small block falls to normal.
+        assert_eq!(data(512, 8 * 1024, space, limit), AllocClass::Normal);
+        assert_eq!(data(512, 8 * 1024, space, space), AllocClass::Normal);
+    }
+
+    /// Once a zio has already tried the special class (a demotion / retry),
+    /// C routes to the normal class (`tried_special`).
+    #[test]
+    fn tried_special_falls_to_normal() {
+        assert_eq!(
+            preferred_class(true, false, true, ot::OBJSET, 0, 512, 0, 1 << 20, 0),
+            AllocClass::Normal
+        );
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────
 // Submodules (split out of this file; the facade re-exports the shared
 // helpers so the public surface of `spa` is unchanged)
 // ─────────────────────────────────────────────────────────────────────
