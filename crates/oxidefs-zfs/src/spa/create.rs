@@ -405,6 +405,8 @@ impl Spa {
             txg_number,
             uberblock: ub,
             now,
+            special: None,
+            special_vdev_id: 0,
         })
     }
 
@@ -626,6 +628,8 @@ impl Spa {
             txg_number,
             uberblock: ub,
             now,
+            special: None,
+            special_vdev_id: 0,
         })
     }
 
@@ -936,6 +940,8 @@ impl Spa {
             txg_number,
             uberblock: _ub_original,
             now: _now,
+            special: _special,
+            special_vdev_id: _special_vdev_id,
         } = setup;
         let MosPhase {
             dsl,
@@ -1053,6 +1059,19 @@ struct CreateSetup {
     txg_number: u64,
     uberblock: Uberblock,
     now: u64,
+    /// The special vdev's leaf (C `zpool create … special <dev>`), present
+    /// when the pool carries a special top. The leaf is appended to the
+    /// vdev table as a **second top** (a new child of the root, after the
+    /// data top) in [`Self::create_setup`]; `create_mos` materializes the
+    /// special top's ZAPs + `metaslab_array` + `ms_unflushed` + the bias
+    /// entry (the C `vdev_zap_allocation_data` surface). `None` for a pool
+    /// without a special vdev (the common case — the create path is
+    /// byte-identical to the pre-special single-top shape).
+    special: Option<(String, crate::vdev::VdevKind, Arc<dyn BlockIo>, u64)>,
+    /// The special top's pool vdev id (the 0-based child index in the root,
+    /// C `vdev.c:9189` — the DVA vdev id C writes). Set when `special` is
+    /// `Some`. The data top is always 0.
+    special_vdev_id: u64,
 }
 
 /// The 15.18 `create_dsl_and_labels` dispatch hand-off (R6: a heap-resident
