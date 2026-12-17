@@ -107,6 +107,19 @@ pub trait BlockIo: Send + Sync {
     /// subsequent read or an acknowledgement to userspace (e.g. a
     /// ZIL/txg commit).
     fn flush(&self) -> Result<(), BlockIoError>;
+
+    /// Whether the device is a **raw block device** (vs a regular file).
+    ///
+    /// C distinguishes a spare / leaf's device class on load (`spa_load_spares`
+    /// opens the named device and reports `file` for a regular file, `disk`
+    /// for a block device — `vdev_config_generate` emits the node's `type`
+    /// accordingly). The engine's import re-derives a spare's leaf kind from
+    /// its device, so a file-backed spare is emitted as `type: 'file'` (not
+    /// `disk`) and re-imports cleanly. A `std` file backend overrides this to
+    /// `false`; kernel block-device backends keep the default `true`.
+    fn is_block_device(&self) -> bool {
+        true
+    }
 }
 
 /// Coerce a concrete `Arc<T: BlockIo>` into an `Arc<dyn BlockIo>`
@@ -251,6 +264,13 @@ impl BlockIo for FileBlockIo {
     fn flush(&self) -> Result<(), BlockIoError> {
         let mut f = self.file.lock().unwrap_or_else(|e| e.into_inner());
         f.flush().map_err(|_| BlockIoError::Io)
+    }
+    // A `std::fs::File` is a **regular file**, not a block device — the
+    // import's spare-kind derivation (`is_block_device`) must report `false`
+    // so a file-backed spare is emitted as `type: 'file'` (C `vdev_config_generate`),
+    // not `disk`.
+    fn is_block_device(&self) -> bool {
+        false
     }
 }
 

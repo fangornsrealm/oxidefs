@@ -163,6 +163,12 @@ enum Command {
         #[arg(long)]
         cache: bool,
 
+        /// Register a hot spare (C `zpool create … spare <dev>`): the device
+        /// is kept in the pool's spare list (C `spa->spa_spares`), **not** a
+        /// member of the vdev tree. Repeatable for multiple spares.
+        #[arg(long, value_name = "DEV", action = clap::ArgAction::Append)]
+        spare: Vec<String>,
+
         /// Force creation even if disks have existing data.
         #[arg(short, long)]
         force: bool,
@@ -697,6 +703,7 @@ fn run(cli: &Cli) -> Result<()> {
             draid_groups,
             log,
             cache,
+            spare,
             force,
             properties,
             altroot,
@@ -714,6 +721,7 @@ fn run(cli: &Cli) -> Result<()> {
             draid_groups: *draid_groups,
             log: *log,
             cache: *cache,
+            spare,
             force: *force,
             properties,
             altroot: altroot.as_deref(),

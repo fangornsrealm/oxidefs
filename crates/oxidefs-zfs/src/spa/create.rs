@@ -123,6 +123,50 @@ impl Spa {
         Self::create_impl(name, leaves, 0, time, entropy)
     }
 
+    /// Create a pool with a hot spare (C `zpool create tank mirror a b
+    /// spare c`, zpool_vdev.c:1541-1549): the data leaves become the pool
+    /// (single / mirror / RAID-Z), and the spare leaf is registered in
+    /// [`Spa::spares`] (C `spa->spa_spares`) — **not** added to the vdev
+    /// table. The pool's config carries the `spares` array (C
+    /// `spa_add_spares`), and C `zpool import` reads it back
+    /// (`spa_load_spares`). The spare takes no part in the pool's
+    /// `guid_sum` (C computes it over `spa->spa_vdev`'s children only).
+    ///
+    /// `spares` are the hot-spare leaves, in the order the caller lists
+    /// them (C `zpool create ... spare a [spare b]`). Each must be a
+    /// disk/file leaf (C `make_leaf_vdev`); C `zpool create` allows at
+    /// least one data vdev (C `zpool_vdev.c:1535` — `make_root_vdev()`
+    /// allows 0 toplevel children **if** there are spares, but the MVP
+    /// requires ≥ 1 data leaf).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidArgument`] — no data leaves, or `spares` is empty
+    ///   (use [`Self::create`]);
+    /// - [`Error::NotSupported`] — a non-disk/file spare leaf;
+    /// - as in [`Self::create`] and [`Self::register_spare`].
+    pub fn create_with_spares(
+        name: &str,
+        leaves: Vec<(String, VdevKind, Arc<dyn BlockIo>, u64)>,
+        spares: Vec<(String, VdevKind, Arc<dyn BlockIo>, u64)>,
+        time: &dyn TimeSource,
+        entropy: Arc<dyn EntropySource>,
+    ) -> OxideResult<Box<Spa>> {
+        if spares.is_empty() {
+            return Err(Error::InvalidArgument); // use `create`
+        }
+        for (_, kind, _, _) in &spares {
+            if !matches!(kind, VdevKind::Disk | VdevKind::File) {
+                return Err(Error::NotSupported);
+            }
+        }
+        let mut spa = Self::create(name, leaves, time, entropy.clone())?;
+        for (path, kind, dev, psize) in spares {
+            spa.register_spare((path, kind, dev, psize), time, &entropy)?;
+        }
+        Ok(spa)
+    }
+
     /// The shared create body. `parity == 0` is the mirror/single surface;
     /// `parity > 0` builds a RAID-Z pool (see [`Self::create_raidz`]).
     ///
@@ -987,6 +1031,7 @@ impl Spa {
             dsl: Box::new(dsl),
             fanout_legs,
             scan: None,
+            spares: Vec::new(),
         }))
     }
 }
@@ -1043,7 +1088,7 @@ struct MosPhase {
 /// `random_get_pseudo_bytes`, retry while zero — the pool / top / leaf
 /// guids). The fallback keeps the (effectively dead) entropy-error path
 /// panic-free (the no-panics kernel invariant).
-fn random_guid(entropy: &Arc<dyn EntropySource>) -> u64 {
+pub(crate) fn random_guid(entropy: &Arc<dyn EntropySource>) -> u64 {
     loop {
         let v = entropy.u64().unwrap_or(1);
         if v != 0 {

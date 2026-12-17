@@ -28,6 +28,15 @@ struct ImportSetup {
     c_asize_hint: Option<u64>,
     c_top_zap: Option<u64>,
     candidates: Vec<Nvlist>,
+    /// Registered hot spares (C `spa->spa_spares.sav_vdevs[]`, read from
+    /// the `spares` array on the `vdev_tree` root). These are **not** in
+    /// the vdev table — they are separate AVAIL spares (C `spa_load_spares`).
+    spares: Vec<SpareInfo>,
+    /// The **provided** device list (path + device + size): the spare
+    /// matching in phase 2 is against this (C `spa_load_spares` opens each
+    /// named spare among the caller's devices), **not** the vdev table
+    /// (a spare is not in the tree — the table only has the data legs).
+    provided_leaves: Vec<(String, Arc<dyn BlockIo>, u64)>,
 }
 
 impl Spa {
@@ -533,6 +542,21 @@ impl Spa {
             draid: is_draid.then_some(vdevs[top_idx].ndata as u64),
         });
         let arc_target = default_arc_target(data_region_size);
+
+        // ── Hot spares (C `spa_load_spares`, spa.c:2433-2554) ──────────
+        // C persists the spare list in the MOS `DMU_POOL_SPARES` object
+        // (a `PACKED_NVLIST` named `spares` in the pool dir, C
+        // `spa_sync_aux_dev` spa.c:10225-10266; read on import by
+        // `spa_ld_open_aux_vdevs` → `load_nvlist`, spa.c:5547-5580). It is
+        // **not** in the label config's `vdev_tree` (C's `spa_add_spares`
+        // operates on the in-memory `zpool_get_config` only,
+        // spa.c:6699-6736). The object is read in phase 2
+        // ([`Self::import_dsl_and_labels`]) after the `DslPool` is open
+        // (the MOS is the object's owner), and the spares are matched
+        // against the provided leaves (a spare not among them has no open
+        // device — C `vdev_open` fails and the spare is `UNAVAIL`, but the
+        // pool still imports). They never fold into `guid_sum` (C
+        // computes it over `spa->spa_vdev`'s children only).
         Ok(ImportSetup {
             name,
             pool_guid,
@@ -552,6 +576,8 @@ impl Spa {
             c_asize_hint,
             c_top_zap,
             candidates,
+            spares: Vec::new(),
+            provided_leaves: leaves.to_vec(),
         })
     }
 
@@ -583,6 +609,9 @@ impl Spa {
             c_asize_hint: _,
             c_top_zap,
             candidates,
+            spares: _, // the phase-1 placeholder; the real list is read from
+                       // the MOS spares object below (`read_aux_spares`).
+            provided_leaves,
         } = setup;
 
         let top_idx = vdevs[0].children[0].get() as usize - 1;
@@ -602,9 +631,6 @@ impl Spa {
             entropy.clone(),
         ) {
             Ok(dsl) => dsl,
-            // `e` is consumed only by `p07ab!` in the std build (the macro is
-            // inert under `no_std`, which would otherwise leave it unused).
-            #[allow(unused_variables)]
             Err(e) => {
                 // A→B import (K9 Work Item C): there is no OxideFS superblock
                 // at `SUPERBLOCK_OFFSET`, so the durable state is the C MOS —
@@ -679,6 +705,63 @@ impl Spa {
                 e
             })?;
 
+        // ── Hot spares (C `spa_ld_open_aux_vdevs` + `load_nvlist`,
+        // spa.c:5547-5580 / 2708-2737) ──────────────────────────────────
+        // Read the MOS `spares` object (the B→A source of truth — C
+        // persists the spare list in the MOS pool dir, not the label
+        // config) into `Spa::spares`. The spares are **outside** the
+        // vdev table (they never fold into `guid_sum`, C computes it over
+        // `spa->spa_vdev`'s children only). A spare entry whose device is
+        // not among the open leaves is skipped (C `vdev_open` fails → the
+        // spare is `UNAVAIL`, not added to `sav_vdevs`; the pool still
+        // imports). `setup.spares` is the pre-DslOpen empty placeholder
+        // (phase 1 cannot read the MOS); the real list is read here.
+        let spares: Vec<SpareInfo> = {
+            // C `spa_load_spares` (spa.c:2433-2554): each named spare is
+            // opened **among the caller's provided devices** (a spare is
+            // not in the vdev table — the table only has the data legs), so
+            // the match is against `provided_leaves`, not the vdev table.
+            match dsl.read_aux_spares(Txg::from_u64(txg_number)) {
+                Ok(Some(entries)) => entries
+                    .into_iter()
+                    .filter_map(|(path, guid)| {
+                        let (_, dev, psize) = provided_leaves
+                            .iter()
+                            .find(|(p, _, _)| p.as_str() == path)
+                            .or_else(|| {
+                                let base = path.rsplit('/').next();
+                                provided_leaves.iter().find(|(p, _, _)| {
+                                    p.as_str().rsplit('/').next() == base
+                                })
+                            })?
+                            .clone();
+                        // C `spa_load_spares` derives the spare's device
+                        // class from the opened device (a regular file is
+                        // `file`, a block device `disk`) — `vdev_replace`
+                        // emits the node with that `type`, so a file-backed
+                        // spare must be `File` or the re-emit is `disk` and
+                        // C/Rust refuse to open a file as a block device.
+                        let kind = if dev.is_block_device() {
+                            VdevKind::Disk
+                        } else {
+                            VdevKind::File
+                        };
+                        Some(SpareInfo {
+                            path,
+                            kind,
+                            dev,
+                            psize,
+                            guid,
+                        })
+                    })
+                    .collect(),
+                Ok(None) => Vec::new(),
+                // A corrupt spares object is a C `VDEV_AUX_CORRUPT_DATA`
+                // (spa.c:5571) — refuse the import.
+                Err(e) => return Err(e),
+            }
+        };
+
         // An imported pool's per-vdev ZAP ids are the MOS config's **real**
         // ids (C `vdev_alloc`'s VDEV_ALLOC_LOAD loads the same keys, vdev.c:
         // 1002-1047): C allocates the ZAPs wherever its own allocator places
@@ -730,6 +813,7 @@ impl Spa {
             dsl: Box::new(dsl),
             fanout_legs,
             scan: None,
+            spares,
         }))
         }
 

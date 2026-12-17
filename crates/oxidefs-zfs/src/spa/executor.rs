@@ -115,6 +115,9 @@ impl BlockIo for FaultedBlockIo {
         }
         self.inner.flush()
     }
+    fn is_block_device(&self) -> bool {
+        self.inner.is_block_device()
+    }
 }
 
 /// A [`ZioExecutor`] over the pool's leaf devices (C

@@ -229,6 +229,21 @@ pub struct Spa {
     /// the scan has reached a terminal state (the caller may query
     /// [`Self::scan_status`] until the next [`Self::start_scan`]).
     scan: Option<ActiveScan>,
+
+    /// Registered hot spares (C `spa->spa_spares.sav_vdevs[]`,
+    /// spa.c:2433-2554). These are **not** in the main vdev table
+    /// (`self.vdevs`): C keeps them in the separate `spa_aux` list, with
+    /// `vd->vdev_parent == NULL` and `vd->vdev_top == vd` (self). They do
+    /// **not** participate in the pool's `guid_sum` (C's `guid_sum` is
+    /// computed over `spa->spa_vdev`'s children only, `spa.c:6714-6735`).
+    /// The pool's config (C `spa_add_spares`, spa.c:6699-6736) attaches a
+    /// `spares` nvlist array to the `vdev_tree` root naming them; C
+    /// `zpool import` (`spa_import`, spa.c:7297-7311) reads the array and
+    /// calls `spa_load_spares`. When a spare is activated
+    /// ([`Self::activate_spare`], C `spa_spare_activate`, spa.c:8597), it
+    /// is dropped from this list and its device becomes a regular leg of
+    /// the pool's topology.
+    spares: Vec<SpareInfo>,
 }
 
 /// One top's scrub/repair semantics (C `dsl_scan_scrub_cb` dispatches the
@@ -498,12 +513,15 @@ impl Drop for CreateRollback<'_> {
 // ─────────────────────────────────────────────────────────────────────
 mod access;
 mod build;
-mod create;
+pub(crate) mod create;
 mod export;
 mod import;
 mod scan;
+mod spare;
 mod sync;
 mod vdev;
+
+use spare::*;
 
 use build::*;
 

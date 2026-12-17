@@ -25,7 +25,7 @@ To get a full picture what is already implemented read the `PLAN` files. They ar
 - OxideFS can open and use an OpenZFS pool with supported features. OpenZFS can open and use an OxideFS pool.
 - The fuse driver exist and use the identical API to OpenZFS. A Linux and FreeBSD kernel module is in development.
 - The IO layer is fully implemented with all checksums, compression and encryption algorhithms.
-- The SPA layer currently supports single disk, mirror and RAIDZ VDEVs.
+- The SPA layer currently supports single disk, mirror, RAIDZ[123], DRAID[123], and spare VDEVs (log/L2ARC and the `indirect`/remove subsystem are parity-refused, per `63_PLAN_vdev_types.md`).
 - The ARC layer provides the caching.
 - The DMU layer is implemented and handles permanent storage and the in-memory storage the unit tests use. It implements send/receive including resume.
 - The ZAP layer is implemented and handles larger operation of big chunks of storage.

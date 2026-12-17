@@ -743,6 +743,32 @@ pub fn render_pool_status(status: &PoolStatus) -> String {
     out.push('\n');
     push_vdev_row(&mut out, &pool_name, nvroot, 0, namewidth, scan);
 
+    // C `zpool status` `spares:` section (zpool_main.c:1615-1630): the
+    // `spares` nvlist array on the `vdev_tree` root. Each entry renders at
+    // depth 2 with the C spare-state rule (zpool_main.c:2904-2910: `INUSE`
+    // for `vs_aux == VDEV_AUX_SPARED`, `AVAIL` for a healthy spare). The
+    // error columns are **suppressed** for spares (zpool_main.c:2928).
+    if let Some(arr) = nvroot.get_nvlist_array("spares") {
+        if !arr.is_empty() {
+            out.push('\n');
+            out.push_str("\tspares\n");
+            for spare in arr {
+                let name = vdev_name(&pool_name, spare);
+                let state = if vdev_stat(spare, VS_AUX) == VDEV_AUX_SPARED {
+                    "INUSE"
+                } else if vdev_stat(spare, VS_STATE) == VDEV_STATE_HEALTHY {
+                    "AVAIL"
+                } else {
+                    vdev_state_to_name(vdev_stat(spare, VS_STATE), vdev_stat(spare, VS_AUX))
+                };
+                out.push_str(&format!(
+                    "\t  {name:<width$}  {state:<8}\n",
+                    width = namewidth.saturating_sub(2)
+                ));
+            }
+        }
+    }
+
     if let Some(nerr) = config.get_u64("error_count") {
         out.push('\n');
         if nerr == 0 {

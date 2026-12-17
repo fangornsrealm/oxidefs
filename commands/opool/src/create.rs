@@ -1,6 +1,6 @@
 //! `opool create` (C `zpool create`): single / mirror / raidz vdevs.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Result};
 use oxidefs_core::pool::{PoolConfig, PoolCreateParams, VdevCreateSpec, VdevKind};
@@ -27,6 +27,12 @@ pub(crate) struct CreateArgs<'a> {
     pub(crate) draid_groups: u8,
     pub(crate) log: bool,
     pub(crate) cache: bool,
+    /// Registered hot spares (C `zpool create … spare <dev>`): devices kept
+    /// in the pool's spare list (C `spa->spa_spares`), **not** members of
+    /// the vdev tree. Persisted in the `DMU_POOL_SPARES` MOS object; shown
+    /// as `AVAIL` in the `spares:` section of `zpool status` until
+    /// activated (C `spa_spare_activate`).
+    pub(crate) spare: &'a [String],
     pub(crate) force: bool,
     pub(crate) properties: &'a [String],
     pub(crate) altroot: Option<&'a str>,
@@ -76,6 +82,7 @@ pub(crate) fn cmd_create(args: CreateArgs<'_>) -> Result<()> {
         draid_groups,
         log,
         cache,
+        spare,
         force,
         properties,
         altroot,
@@ -238,7 +245,14 @@ pub(crate) fn cmd_create(args: CreateArgs<'_>) -> Result<()> {
                 oxidefs_server::spa_engine::SpaPool::create_altroot(&root, name, &devices, altroot)
             };
             match pool {
-                Ok(_pool) => {
+                Ok(mut pool) => {
+                    // C `zpool create … spare <dev>`: register each spare
+                    // after the pool is created (C `spa_spare_add` runs after
+                    // the pool's data legs are written).
+                    for spare_path in spare {
+                        pool.register_spare(Path::new(spare_path))
+                            .map_err(|e| anyhow::anyhow!("cannot create '{name}': {e}"))?;
+                    }
                     if json {
                         println!("{}", serde_json::to_string_pretty(&desc)?);
                     }
@@ -255,7 +269,9 @@ pub(crate) fn cmd_create(args: CreateArgs<'_>) -> Result<()> {
                         Error::InvalidArgument if raidz || draid => {
                             format!("cannot create '{name}': invalid vdev specification")
                         }
-                        other => format!("cannot create '{name}': {other}"),
+                        other => {
+                            format!("cannot create '{name}': {other}")
+                        }
                     };
                     eprintln!("{msg}");
                     std::process::exit(1);

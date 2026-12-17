@@ -752,6 +752,221 @@ impl DslPool {
         Ok(())
     }
 
+    /// Read the pool's registered hot spares from the MOS (C
+    /// `spa_ld_open_aux_vdevs` + `load_nvlist`, spa.c:5547-5580 /
+    /// 2708-2737): the pool dir (MOS object 1) names the `spares` key (C
+    /// `DMU_POOL_SPARES`); its value is a `DMU_OT_PACKED_NVLIST` object
+    /// whose bonus is the 8-byte `nvsize` and whose body is the packed
+    /// nvlist carrying a `spares` array. `None` when the pool has no
+    /// `spares` entry (a spare-less pool — C's `spa_dir_prop` ENOENT
+    /// branch); `Ok(vec![])` when the entry exists with an empty array
+    /// (C's `spa_sync_aux_dev` `sav_count == 0` shape).
+    ///
+    /// Each returned pair is `(path, guid)` — the same shape
+    /// [`Self::sync_aux_spares`] persists.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::Corrupt`] — the object's bonus / body is malformed;
+    /// - the MOS read error.
+    pub(crate) fn read_aux_spares(&self, txg: Txg) -> OxideResult<Option<Vec<(String, u64)>>> {
+        use oxidefs_nvpair::Nvlist;
+
+        let io = ZapIo::new(txg, &self.arc, &self.exec);
+        let spare_obj: u64 = {
+            let mut dir = match Zap::open((*self.sb).clone(), MOS_OBJSET_ID, 1, &io) {
+                Ok(d) => d,
+                Err(_) => return Ok(None), // no pool dir → no spares
+            };
+            match dir.lookup(b"spares", &io) {
+                Ok(o) => o,
+                Err(_) => return Ok(None), // no `spares` key (C ENOENT)
+            }
+        };
+        let nvlist_bytes = {
+            let mut mos = Objset::open(
+                (*self.sb).clone(),
+                &self.arc,
+                MOS_OBJSET_ID,
+                txg,
+                &self.exec,
+            )?;
+            // The bonus (the 8-byte `nvsize`).
+            let bonus = mos.bonus(spare_obj, &self.arc, txg, &self.exec)?;
+            if bonus.len() != 8 {
+                return Err(Error::Corrupt);
+            }
+            let nvsize = u64::from_le_bytes(bonus.try_into().unwrap());
+            // The body block (C `load_nvlist` reads exactly `nvsize` bytes).
+            let mut bytes = mos.read(spare_obj, 0, txg, &self.arc, &self.exec)?;
+            if (bytes.len() as u64) < nvsize {
+                return Err(Error::Corrupt);
+            }
+            // The block is the full `dblksz` (C `spa_sync_nvlist` zero-pads
+            // to the block size); only the first `nvsize` bytes are the
+            // packed nvlist — the C `load_nvlist` unpacks exactly `nvsize`.
+            bytes.truncate(nvsize as usize);
+            bytes
+        };
+        let nv = Nvlist::unpack_xdr(&nvlist_bytes).map_err(|_| Error::Corrupt)?;
+        let Some(arr) = nv.get_nvlist_array("spares") else {
+            return Err(Error::Corrupt);
+        };
+        let mut out = Vec::with_capacity(arr.len());
+        for e in arr {
+            if let (Some(path), Some(guid)) = (e.get_string("path"), e.get_u64("guid")) {
+                out.push((path.to_string(), guid));
+            }
+        }
+        Ok(Some(out))
+    }
+
+    /// Persist the pool's registered hot spares (C `spa_sync_aux_dev`,
+    /// spa.c:10225-10266, the `ZPOOL_CONFIG_SPARES`/`DMU_POOL_SPARES`
+    /// pair) — a `DMU_OT_PACKED_NVLIST` object in the MOS with a
+    /// `spares` nvlist array, named in the pool dir (MOS object 1) by the
+    /// `spares` key (C `spa_dir_prop(spa, DMU_POOL_SPARES, ...)` on
+    /// import, spa.c:5561).
+    ///
+    /// Each array entry is the C `vdev_config_generate` shape for
+    /// `VDEV_CONFIG_SPARE` (vdev_label.c:458-502): `type` = `"spare"`,
+    /// `guid`, `path`, `is_spare` = 1, and a `vdev_stats` array (a fresh
+    /// spare is healthy, zero error counters). The `id` key is **omitted**
+    /// (C suppresses it for `VDEV_CONFIG_SPARE`).
+    ///
+    /// Crash-consistent order (the inverse of `rewrite_mos_config`'s): the
+    /// body block first, then the bonus (the 8-byte `nvsize` the C
+    /// `load_nvlist` reads, spa.c:2708) as the commit point — the packed
+    /// C-MOS is stale afterwards (the record + body changed after the last
+    /// pack), so the C-visible MOS must be re-packed before it is
+    /// referenced by any label.
+    ///
+    /// `spares` — the (path, guid) pairs to persist; an **empty** list
+    /// clears the entry (C `spa_sync_aux_dev` with `sav_count == 0` writes
+    /// an empty array and keeps the object — the object is not freed on a
+    /// spare-less pool, only its array is emptied).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidArgument`] — the packed nvlist exceeds the 16 KiB
+    ///   block;
+    /// - the MOS write error.
+    pub(crate) fn sync_aux_spares(
+        &mut self,
+        spares: &[(String, u64)],
+        txg: Txg,
+    ) -> OxideResult<()> {
+        use oxidefs_nvpair::Nvlist;
+
+        let mut nv = Nvlist::with_capacity(spares.len().max(1));
+        let mut arr = alloc::vec::Vec::with_capacity(spares.len());
+        for (path, guid) in spares {
+            let mut e = Nvlist::with_capacity(6);
+            e.set_string("type", "spare");
+            e.set_u64("guid", *guid);
+            e.set_string("path", path);
+            e.set_u64("is_spare", 1);
+            // C `vdev_config_generate` (vdev_label.c:501-502): `is_spare`.
+            // The `vdev_stats` array: a fresh spare is healthy
+            // (vs_state = VDEV_STATE_HEALTHY = 7 at index 1,
+            // vs_aux = VDEV_AUX_NONE = 0 at index 2) with zero error
+            // counters (C `spa_load_spares` re-stamps the stats on import
+            // from the opened vdev — the fresh shape is the MVP source).
+            let mut stats = [0u64; 35];
+            stats[1] = 7;
+            e.set_u64_array("vdev_stats", &stats);
+            arr.push(e);
+        }
+        nv.set_nvlist_array("spares", arr);
+        let packed = nv.pack_xdr();
+        if packed.len() > 16 * 1024 {
+            return Err(Error::InvalidArgument);
+        }
+        // C `spa_sync_nvlist` (spa.c:10192-10208): zero-pad the packed nvlist
+        // to the full 16 KiB block before `dmu_write` — the dnode's `dblksz`
+        // is 16 KiB, so a read-back decompresses to that size; a 544-byte
+        // block would fail the checksum (the `lsize` vs `dblksz` mismatch).
+        let mut body = vec![0u8; 16 * 1024];
+        body[..packed.len()].copy_from_slice(&packed);
+
+        let nvsize = packed.len() as u64;
+        // Look up the pool-dir `spares` key (C `spa_sync_aux_dev`'s
+        // `sav->sav_object` check): `Some(obj)` when the pool already
+        // carries one (a spare removal re-syncs the same object),
+        // `None` on the fresh allocation below.
+        let io = ZapIo::new(txg, &self.arc, &self.exec);
+        let existing: Option<u64> = {
+            let mut dir = match Zap::open((*self.sb).clone(), MOS_OBJSET_ID, 1, &io) {
+                Ok(d) => d,
+                Err(e) => return Err(e),
+            };
+            dir.lookup(b"spares", &io).ok()
+        };
+        // One `Objset` instance per the `create_dataset` / `rewrite_mos_config`
+        // pattern (allocate + body + bonus in the same instance — a body
+        // block allocated by a *different* instance than the dnode lands on a
+        // mismatched offset and reads back as a checksum failure). A fresh
+        // spares object is named in the pool dir **after** its data is
+        // durable (the C `zap_update` commits with the same transaction; the
+        // name-only write is separate here, matching `create_dataset`'s
+        // write-then-`name_add` order).
+        let sb2 = match existing {
+            None => {
+                // Fresh (C `sav->sav_object == 0`, spa.c:10232-10241):
+                // allocate the dnode with the 8-byte `nvsize` bonus of
+                // type `DMU_OT_PACKED_NVLIST_SIZE` (C's
+                // `dmu_object_alloc(..., DMU_OT_PACKED_NVLIST, 1 << 14,
+                // DMU_OT_PACKED_NVLIST_SIZE, sizeof(uint64_t), tx)` — bonus
+                // **length** 8; C fills it after the body), then the body
+                // (C `spa_sync_nvlist`'s `dmu_write`), then the bonus
+                // (the 8-byte `nvsize` the C `load_nvlist` reads) as the
+                // commit point — all in this one instance.
+                let obj = self.mos_next_object();
+                let sb = {
+                    let mut mos = Objset::open(
+                        (*self.sb).clone(),
+                        &self.arc,
+                        MOS_OBJSET_ID,
+                        txg,
+                        &self.exec,
+                    )?;
+                    mos.create_object(
+                        obj,
+                        16384,
+                        ot::PACKED_NVLIST,
+                        ot::PACKED_NVLIST_SIZE,
+                        &[0u8; 8],
+                        txg,
+                        &self.exec,
+                    )?;
+                    mos.write(obj, 0, body, txg, &self.arc, &self.exec)?;
+                    mos.set_bonus(obj, &nvsize.to_le_bytes(), &self.arc, txg, &self.exec)?;
+                    mos.close()
+                };
+                let mut dir = Zap::open(*sb, MOS_OBJSET_ID, 1, &io)?;
+                dir.update(b"spares", obj, &io)?;
+                dir.close()
+            }
+            Some(obj) => {
+                // Existing: body first (C `spa_sync_nvlist`), then the
+                // bonus (the 8-byte `nvsize`) as the commit point.
+                let mut mos = Objset::open(
+                    (*self.sb).clone(),
+                    &self.arc,
+                    MOS_OBJSET_ID,
+                    txg,
+                    &self.exec,
+                )?;
+                mos.write(obj, 0, body, txg, &self.arc, &self.exec)?;
+                mos.set_bonus(obj, &nvsize.to_le_bytes(), &self.arc, txg, &self.exec)?;
+                mos.close()
+            }
+        };
+        self.mos_dirty = true;
+        self.sb = sb2;
+        Ok(())
+    }
+
     /// The pool's **real** per-vdev ZAP object ids, read from the MOS's
     /// trusted config (the `DMU_POOL_CONFIG` nvlist's `vdev_tree` zap keys —
     /// the same values a C `zpool import` loads into `vd->vdev_top_zap` /

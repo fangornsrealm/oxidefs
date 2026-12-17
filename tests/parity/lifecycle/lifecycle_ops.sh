@@ -254,24 +254,24 @@ lc_ops_for() { # <vdev> → ordered op list on stdout
 #                         asserted per-cell against its local reference)
 
 lc_op_create_pool() {
-    # Hot-spare cell (documented GAP on BOTH backends, VDEV-5):
-    #   oxide — the engine has no `Spa::spares` list / no hot-spare create
-    #           verb / no spare-activate (C `spa_spare_activate` `spa.c:8478`
-    #           unimplemented; `vdev/spare.rs` is a stub).
+    # Hot-spare cell (VDEV-5): a spare is an OPTIONAL ADDITION to a normal
+    # VDEV type (a mirror here), not a data leg — so the cell runs the
+    # mirror's redundant flow with a third device registered as a spare.
+    #   oxide — the engine implements hot spares: `opool create --spare`
+    #           registers the device in the MOS spares object (C
+    #           `DMU_POOL_SPARES`), `status` renders the `spares:` section
+    #           (AVAIL), and `opool replace <pool> <old> <spare>` activates
+    #           it (the "spare in", C `spa_spare_activate`) — verified.
     #   zfs   — C's `spare=` create path requires a REAL block device
-    #           (`/dev/...`) for the spare leg; this harness's legs are
-    #           sparse `.img` files (and loop devices lack a usable
-    #           major/minor for C's dev-deref), so the C cell cannot build
-    #           the pool here without a dedicated real block device.
-    # Spares (both directions + the auto-replace-with-spare switch, VDEV-5)
-    # is a later phase per the 63_PLAN matrix — recorded as a gap, not a red
-    # row, on the first op of the cell; the cell's remaining ops SKIP.
-    if [ "$LC_VDEV" = spare ]; then
-        if [ "$BACKEND" = oxide ]; then
-            lc_gap_set "oxide-hot-spare-not-implemented"
-        else
-            lc_gap_set "zfs-hot-spare-needs-real-block-device"
-        fi
+    #           (`/dev/...`): `vdev_path_to_dev` refuses a regular file for
+    #           the spare leg (a data leg, by contrast, has a file fallback
+    #           and works). This host's spare would be a loop device and
+    #           `losetup` needs a free loop node + privileges it does not
+    #           have here, so the C cell cannot build the pool — a real
+    #           host limitation, not an engine gap. Recorded as a gap on
+    #           the first op; the cell's remaining ops SKIP.
+    if [ "$LC_VDEV" = spare ] && [ "$BACKEND" = zfs ]; then
+        lc_gap_set "zfs-hot-spare-needs-real-block-device"
         return 0
     fi
     local spec=()
@@ -317,8 +317,24 @@ lc_op_create_pool() {
             draid1) lc_opool create "$POOL" "${DEVS[@]}" --draid --parity 1 ;;
             draid2) lc_opool create "$POOL" "${DEVS[@]}" --draid --parity 2 ;;
             draid3) lc_opool create "$POOL" "${DEVS[@]}" --draid --parity 3 ;;
+            # A mirror of the first two legs + a third device registered as a
+            # hot spare (C `zpool create tank mirror a b spare=c`).
+            spare) lc_opool create "$POOL" "${DEVS[0]}" "${DEVS[1]}" --mirror --spare "${DEVS[2]}" ;;
         esac
         assert_rc 0 "$RC" "create $LC_VDEV pool $POOL"
+        # The spare is registered and shown AVAIL in the `spares:` section
+        # (C `zpool status`'s `spares` block — the whole point of the cell;
+        # the spare is NOT a data leg, so the mirror still has exactly 2 legs).
+        if [ "$LC_VDEV" = spare ]; then
+            lc_opool status "$POOL"
+            assert_rc 0 "$RC" "status (spares section)"
+            local sp; sp="$(printf '%s\n' "$OUT" | grep -m1 'spares' || true)"
+            [ -n "$sp" ] || fail "no `spares` section in status: $OUT"
+            ok "spares section present (the spare is registered)"
+            local av; av="$(printf '%s\n' "$OUT" | grep -c "AVAIL" || true)"
+            [ "$av" -ge 1 ] || fail "spare not shown AVAIL: $OUT"
+            ok "spare shown AVAIL"
+        fi
     fi
 }
 
@@ -1461,12 +1477,24 @@ lc_op_scrub_rebuild() {
         local good; good="$(dd if="$ref" bs=1 count="$LC_CORRUPT_LEN" 2>/dev/null | md5sum | cut -d' ' -f1)"
         assert_eq "leg data block repaired to the reference bytes" "$good" "$repaired"
         # The pool is online with all base legs (an unrepaired corruption
-        # would fault the pool).
+        # would fault the pool). For the spare cell the spare (DEVS[2]) is
+        # in the `spares:` section, not the mirror — assert it by its
+        # AVAIL/INUSE row, and the two data legs by path.
         local d
-        for d in "${DEVS[@]}"; do
+        local data_devs=()
+        if [ "$LC_VDEV" = spare ]; then
+            data_devs=("${DEVS[0]}" "${DEVS[1]}")
+        else
+            data_devs=("${DEVS[@]}")
+        fi
+        for d in "${data_devs[@]}"; do
             lc_opool status "$POOL"
             assert_contains "leg $(basename "$d") present + ONLINE" "$d" "$OUT"
         done
+        if [ "$LC_VDEV" = spare ]; then
+            lc_opool status "$POOL"
+            assert_contains "spare leg present (spares section)" "${DEVS[2]}" "$OUT"
+        fi
         # Data intact.
         lc_ofs_read_md5 "$POOL/data" zz_scrub.bin
         assert_rc 0 "$RC" "read zz_scrub.bin after repair"

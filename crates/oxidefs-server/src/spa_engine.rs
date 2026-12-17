@@ -842,12 +842,26 @@ impl SpaPool {
 
         let spa = Spa::import_opts(leaves, Some(guid), rename, force, entropy_arc(StdEntropy))?;
 
+        // The pool's registered hot spares (the MOS `spares` object, C
+        // `spa_load_spares`): the spare device is NOT a label-bearing
+        // candidate, so `selected` (the data legs) does not include it —
+        // record the spare's path in the registry too, so a *subsequent*
+        // [`Self::open`] reconstructs the leaves with the spare and
+        // `read_aux_spares` can open it (C opens each spare by the MOS
+        // stored path; the engine needs the device available at open time).
+        let mut vdevs = selected.clone();
+        for spare in spa.spares() {
+            if !vdevs.iter().any(|p| p == std::path::Path::new(&spare.path)) {
+                vdevs.push(std::path::PathBuf::from(&spare.path));
+            }
+        }
+
         fs::create_dir_all(root).map_err(map_io)?;
         let mut reg = load_registry(root);
         reg.pools.insert(
             final_name.clone(),
             SpaPoolEntry {
-                vdevs: selected.clone(),
+                vdevs: vdevs.clone(),
                 altroot: altroot.map(|a| a.to_string()),
                 pending_resilver: None,
             },
@@ -869,7 +883,7 @@ impl SpaPool {
     pub fn status(&self) -> Nvlist {
         let mut config = self.spa.status();
 
-        let tree = {
+        let mut tree = {
             // Each vdev's live `checksum_errors` count, keyed by vdev guid
             // (`node_config` stamps the same guid on the matching
             // `vdev_tree` node) — the scan folds repaired / unrecoverable
@@ -910,6 +924,13 @@ impl SpaPool {
                 root
             }
         };
+        // The `spares` array (C `spa_add_spares`) is attached to the
+        // `vdev_tree` root by `Spa::status` — the single-top synthesis above
+        // built a fresh root, so carry it over (C `zpool status`'s `spares:`
+        // section reads `vdev_tree.spares`).
+        if let Some(spares) = config.get_nvlist("vdev_tree").and_then(|t| t.get_nvlist_array("spares")) {
+            tree.set_nvlist_array("spares", spares.to_vec());
+        }
         config.set_nvlist("vdev_tree", tree);
         config.set_u64("error_count", 0);
         // The `zpool status` scan block (C `ZPOOL_CONFIG_SCAN_STATS`): present
@@ -1187,6 +1208,71 @@ impl SpaPool {
     /// - [`Error::AlreadyExists`] — the device is already in the pool;
     /// - [`Error::PoolNotFound`] — the pool is no longer registered (the
     ///   registry bookkeeping); [`Error::Io`] — on the registry write.
+    /// Register a hot spare on the pool (C `zpool create … spare <dev>` /
+    /// `zpool add … spare <dev>` → `spa_spare_add` + the `spa_sync_aux_dev`
+    /// MOS object + the `spares:` config section). The spare is **not** a
+    /// member of the pool's vdev table — it is a separate AVAIL device the
+    /// pool can activate in place of a failed leg (`Spa::activate_spare`,
+    /// C `spa_spare_activate`). The bridge records the spare in the registry
+    /// (a *subsequent* [`Self::open`] re-imports the pool over the data legs
+    /// **and** re-attaches the registered spares), and commits the identity
+    /// (config + uberblock) so a crash never leaves a pool whose labels omit
+    /// the spare.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidArgument`] — a bad device path;
+    /// - [`Error::AlreadyExists`] — the device is already in the pool (a
+    ///   leg or a spare) or carries a pool label;
+    /// - [`Error::NotPermitted`] — the pool is not open;
+    /// - [`Error::PoolNotFound`] — the pool is no longer registered.
+    pub fn register_spare(&mut self, new_path: &Path) -> OxideResult<()> {
+        let kind = vdev_kind_of(new_path)?;
+        let io = FileBlockIo::open(new_path, BLOCK_SIZE).map_err(map_io)?;
+        let psize = device_size(new_path).map_err(map_io)?;
+        let dev = Arc::from_concrete(Arc::new(io));
+        let path = new_path.display().to_string();
+        self.spa
+            .register_spare((path, kind, dev, psize), &RealTime, &entropy_arc(StdEntropy))?;
+        // The identity (the config now carrying the `spares` array) is
+        // committed by the sync (C `vdev_config_sync`).
+        self.sync()?;
+        // Record the spare in the registry so a *subsequent* [`Self::open`]
+        // re-imports the pool over it (the leaves list carries both data
+        // legs and registered spares; the import reads the label's
+        // `spares:` array to split them).
+        spa_register_device(&self.root, &self.name, new_path)?;
+        Ok(())
+    }
+
+    /// Activate a registered hot spare in place of the failed leg `old_path`
+    /// (C `zpool replace <pool> <old> <spare>` with the spare guid, or the
+    /// auto-activation on fault — `spa_spare_activate`): the spare's device
+    /// replaces the failed leg through the replace machinery, the spare is
+    /// dropped from the pool's spare list, and the pool is re-registered over
+    /// the surviving legs + the activated spare (the failed leg is dropped
+    /// from the registry).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidArgument`] — no leg has the given `old` path, or no
+    ///   registered spare is available;
+    /// - [`Error::NoSpaceLeft`] — the spare is smaller than the failed leg;
+    /// - [`Error::NotPermitted`] — the pool is not open;
+    /// - as in [`Self::replace`].
+    pub fn activate_spare(&mut self, old_path: &Path) -> OxideResult<()> {
+        self.spa.activate_spare(&old_path.display().to_string(), &RealTime)?;
+        // The RESILVER window is open (C `zpool replace` leaves it in
+        // progress until the per-txg scan settles the swap). The old leg
+        // stays registered as the resilver source (C keeps it live — it is
+        // the read source — and `vdev_free` frees it only on the completing
+        // txg); the settling `Self::sync`'s bookkeeping
+        // ([`Self::on_resilver_settled`]) drops it then. The spare was
+        // registered by [`Self::register_spare`] (already in the registry),
+        // so no `spa_register_device` is needed here.
+        spa_set_pending_resilver(&self.root, &self.name, Some("replace"))
+    }
+
     pub fn attach(&mut self, _target: &Path, new_path: &Path) -> OxideResult<()> {
         let kind = vdev_kind_of(new_path)?;
         let io = FileBlockIo::open(new_path, BLOCK_SIZE).map_err(map_io)?;
@@ -1241,6 +1327,25 @@ impl SpaPool {
     /// - [`Error::PoolNotFound`] — the pool is no longer registered (the
     ///   registry bookkeeping); [`Error::Io`] — on the registry write.
     pub fn replace(&mut self, old_path: &Path, new_path: &Path) -> OxideResult<()> {
+        // C `zpool replace <pool> <old> <spare>`: a replace whose **new**
+        // device is a registered hot spare activates it ("spare in") — C
+        // `zpool_find_vdev` returns `avail_spare == B_TRUE` for a name in
+        // the pool's `spares` array, and `spa_vdev_attach` takes the
+        // `newvd->vdev_isspare` arm (`spa_spare_activate`, spa.c:8597) —
+        // the same `replacing` window + RESILVER as a plain replace, but
+        // the spare stays in `spa->spa_spares` (C keeps it;
+        // `spa_add_spares` stamps it `INUSE` at status time). Route through
+        // [`Self::activate_spare`] (which runs `Spa::activate_spare` →
+        // `vdev_replace` on the **registered** spare entry, so the pool's
+        // registry bookkeeping names the spare device, not a fresh path).
+        let new_name = new_path.display().to_string();
+        if self.spa.spares().iter().any(|s| {
+            s.path == new_name
+                || Path::new(&s.path).file_name() == new_path.file_name()
+                && Path::new(&s.path).file_stem() == new_path.file_stem()
+        }) {
+            return self.activate_spare(old_path);
+        }
         let kind = vdev_kind_of(new_path)?;
         let io = FileBlockIo::open(new_path, BLOCK_SIZE).map_err(map_io)?;
         let psize = device_size(new_path).map_err(map_io)?;

@@ -22,6 +22,41 @@ impl Spa {
         //    queued sync tasks over the MOS.
         let dsl_result = self.dsl.sync(Txg::from_u64(txg_number));
 
+        // 1.7 C `spa_sync_iterate_to_convergence` (spa.c:10773-10775):
+        // `spa_sync_aux_dev` for the spares — the MOS `spares` object (C
+        // `DMU_POOL_SPARES`, a `PACKED_NVLIST` named in the pool dir) is a
+        // **separate** pool-dir entry, not part of the vdev-tree config.
+        // Commit it before the label sync so a crash never leaves a pool
+        // whose labels point at a C-MOS that lacks the spares entry (C's
+        // order: `spa_sync_aux_dev` runs in the convergence loop **before**
+        // `spa_sync_rewrite_vdev_config`'s label/uberblock commit).
+        // 1.7 C `spa_sync_iterate_to_convergence` (spa.c:10773-10775):
+        // `spa_sync_aux_dev` for the spares — the MOS `spares` object (C
+        // `DMU_POOL_SPARES`, a `PACKED_NVLIST` named in the pool dir) is a
+        // **separate** pool-dir entry, not part of the vdev-tree config.
+        // Commit it before the label sync so a crash never leaves a pool
+        // whose labels point at a C-MOS that lacks the spares entry (C's
+        // order: `spa_sync_aux_dev` runs in the convergence loop **before**
+        // `spa_sync_rewrite_vdev_config`'s label/uberblock commit). The
+        // spare object's dnode record changed after the last pack — re-pack
+        // the C-visible MOS array (the same contract as
+        // `rewrite_mos_config` / `commit_mos_config`); the fresh root bp
+        // refreshes `ub.ub_rootbp` below.
+        let spare_root: Option<crate::io::blkptr::BlkPtr> = if !self.spares.is_empty() {
+            let spares = self
+                .spares
+                .iter()
+                .map(|s| (s.path.clone(), s.guid))
+                .collect::<Vec<_>>();
+            self.dsl.sync_aux_spares(&spares, Txg::from_u64(txg_number))?;
+            match self.dsl.assemble_mos_root(Txg::from_u64(txg_number)) {
+                Ok(b) => Some(b),
+                Err(e) => return Err(e),
+            }
+        } else {
+            None
+        };
+
         // 1.5 The txg sync callbacks registered for this txg run during
         //     sync, before the identity (config/uberblock) is committed.
         self.txg.lock().run_sync_callbacks();
@@ -81,8 +116,12 @@ impl Spa {
         // K4: the DSL sync may have re-assembled the C-visible MOS (a new
         // dataset's `ds_bp` wiring + the re-packed dnode array) — refresh
         // `ub_rootbp` so the labels C reads point at the new root (C
-        // `spa_sync`'s rootbp update).
-        if let Some(root) = self.dsl.last_mos_root() {
+        // `spa_sync`'s rootbp update). A spares write (1.7) re-packed the
+        // C-MOS **after** `dsl.sync` — prefer its root bp (it is
+        // `last_mos_root` anyway; the explicit fallback covers the case
+        // where `last_mos_root` was not refreshed).
+        let root = spare_root.or_else(|| self.dsl.last_mos_root());
+        if let Some(root) = root {
             ub.ub_rootbp
                 .copy_from_slice(&blkptr_raw_to_bytes(&root.to_raw()));
         }

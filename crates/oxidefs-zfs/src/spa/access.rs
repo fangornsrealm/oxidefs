@@ -35,6 +35,25 @@ impl Spa {
         nv.set_u64("size", self.data_region_size);
         nv.set_u64("allocated", self.dsl.used_space());
         nv.set_u64("free", self.dsl.free_space());
+        // C `spa_config_generate` (spa.c:6924) → `spa_add_spares` (spa.c:6699):
+        // the `spares` nvlist array on the `vdev_tree` root. The `zpool
+        // status` `spares:` section renders from this (C `print_spares`,
+        // zpool_main.c:10413). The `zpool status` renderer in
+        // `oxidefs-user` reads `vdev_tree.spares` and renders each entry
+        // with the C spare-state rule (zpool_main.c:2904-2910: `INUSE` for
+        // `vs_aux == VDEV_AUX_SPARED`, `AVAIL` for a healthy spare).
+        // C `spa_add_spares` (spa.c:6724-6735) stamps `CANT_OPEN`/`SPARED`
+        // for a spare that has been swapped in (`spa_spare_exists` →
+        // `aux_pool != 0`): the spare's device is now a leg of the pool.
+        // The check is by **path** (not Arc pointer): `opool status` is a
+        // fresh import — the `SpareInfo.dev` Arc and the leg's Arc are
+        // different file handles, but the vdev table carries the same path.
+        crate::spa::spare::attach_spares(&mut nv, &self.spares, |spare| {
+            self
+                .vdevs
+                .iter()
+                .any(|v| v.path.as_deref() == Some(spare.path.as_str()))
+        });
         // The pool's `feature_stats` (C `spa_get_stats` unconditionally calls
         // `spa_add_feature_stats`): the `zpool status` `FEAT_DISABLED` gate
         // (libzfs `zpool_status_reason`) reads this key — a healthy pool
@@ -50,6 +69,16 @@ impl Spa {
 
     /// The pool's dataset layer (C `spa->spa_dsl`).
     #[must_use]
+    /// The pool's registered hot spares (C `spa->spa_spares.sav_vdevs[]`):
+    /// the `SpaPool::replace` bridge cross-references a replace's new device
+    /// against this list to run the "spare in" path (C
+    /// `zpool_find_vdev`'s `avail_spare` gate — a replace whose new device
+    /// is a registered spare activates it, `spa_spare_activate`).
+    #[must_use]
+    pub fn spares(&self) -> &[crate::spa::spare::SpareInfo] {
+        &self.spares
+    }
+
     pub const fn dsl(&self) -> &DslPool {
         &self.dsl
     }

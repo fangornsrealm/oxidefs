@@ -500,7 +500,12 @@ lc_fp_topology() {
         draid1) base=4;  total=4; tops=1 ;;
         spare)  base=2;  total=2; tops=1 ;;
     esac
-    printf 'tops=%s types=%s legs=%s (base=%s)\n' "$tops" "$LC_VDEV" "$total" "$base"
+    # The spare cell's spare device is in the `spares:` section, not the
+    # mirror — the topology carries the spare count so the fingerprint
+    # reflects the optional addition (C `zpool status`'s `spares` block).
+    local spares=0
+    [ "$LC_VDEV" = spare ] && spares=1
+    printf 'tops=%s types=%s legs=%s (base=%s, spares=%s)\n' "$tops" "$LC_VDEV" "$total" "$base" "$spares"
 }
 
 # lc_write_fingerprint — capture the cell's final live state.
