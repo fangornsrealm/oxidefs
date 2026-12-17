@@ -102,7 +102,7 @@ use crate::vdev::label::{
     VdevZapLayout, POOL_STATE_ACTIVE, POOL_STATE_DESTROYED, POOL_STATE_EXPORTED,
 };
 use crate::vdev::{
-    ashift_candidates, vdev_close, vdev_open, Vdev, VdevKind, VDEV_LABEL_END_SIZE,
+    ashift_candidates, vdev_close, vdev_open, AllocBias, Vdev, VdevKind, VDEV_LABEL_END_SIZE,
     VDEV_LABEL_START_SIZE,
 };
 

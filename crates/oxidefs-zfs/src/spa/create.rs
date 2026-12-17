@@ -31,7 +31,7 @@ impl Spa {
         if nparity < 1 || nparity > max || leaves.len() < nparity as usize + 1 {
             return Err(Error::InvalidArgument);
         }
-        Self::create_impl(name, leaves, nparity, time, entropy)
+        Self::create_impl(name, leaves, nparity, None, time, entropy)
     }
 
     /// Create a new DRAID pool over `leaves` with the given geometry
@@ -120,7 +120,7 @@ impl Spa {
         time: &dyn TimeSource,
         entropy: Arc<dyn EntropySource>,
     ) -> OxideResult<Box<Spa>> {
-        Self::create_impl(name, leaves, 0, time, entropy)
+        Self::create_impl(name, leaves, 0, None, time, entropy)
     }
 
     /// Create a pool with a hot spare (C `zpool create tank mirror a b
@@ -184,11 +184,12 @@ impl Spa {
         name: &str,
         leaves: Vec<(String, VdevKind, Arc<dyn BlockIo>, u64)>,
         parity: u8,
+        special: Option<(String, VdevKind, Arc<dyn BlockIo>, u64)>,
         time: &dyn TimeSource,
         entropy: Arc<dyn EntropySource>,
     ) -> OxideResult<Box<Spa>> {
         // ── Phase 1: setup (validate, vdev table, open, txg, uberblock) ──
-        let setup = Self::create_setup(name, leaves, parity, time, &entropy)?;
+        let setup = Self::create_setup(name, leaves, parity, special, time, &entropy)?;
         // ── Phase 2: DSL + labels (the deep engine path) ──────────────
         Self::create_dsl_and_labels(setup, entropy)
     }
@@ -208,6 +209,7 @@ impl Spa {
         name: &str,
         leaves: Vec<(String, VdevKind, Arc<dyn BlockIo>, u64)>,
         parity: u8,
+        special: Option<(String, VdevKind, Arc<dyn BlockIo>, u64)>,
         time: &dyn TimeSource,
         entropy: &Arc<dyn EntropySource>,
     ) -> OxideResult<CreateSetup> {
@@ -218,6 +220,14 @@ impl Spa {
         // Only disk and file leaves can be created (OpenZFS `S_ISBLK` vs
         // `S_ISREG`); the rest of the kind set is import-only / refused.
         for (_, kind, _, _) in &leaves {
+            if !matches!(kind, VdevKind::Disk | VdevKind::File) {
+                return Err(Error::NotSupported);
+            }
+        }
+        // A special vdev is a single disk/file leaf (C `zpool create …
+        // special <dev>` — `make_special_vdev`, zpool_vdev.c); reject the
+        // non-disk/file kinds here.
+        if let Some((_, kind, _, _)) = &special {
             if !matches!(kind, VdevKind::Disk | VdevKind::File) {
                 return Err(Error::NotSupported);
             }
@@ -322,6 +332,45 @@ impl Spa {
         }
         vdevs[0].children = vec![top_id];
 
+        // ── The special top (C `zpool create … special <dev>`) ─────────
+        // A special vdev is a **second, real allocating top** — a sibling of
+        // the data top under the root (C `spa_create` builds it as a new
+        // root child, `vdev_alloc_bias = special`, `noalloc = false`). Its
+        // leaf is a single disk/file (the C `make_special_vdev` shape),
+        // `top`-pointing at itself (a top that is its own leaf, like a
+        // single-disk data top). It carries `alloc_bias = Special` (C
+        // `vdev_alloc_bias_t`, routed by `spa_preferred_class` at allocation
+        // time — Phase 2) and its `ms_shift` (a real metaslab shift, so C's
+        // `vdev_metaslab_init` allocates metaslabs for it on import). The
+        // special top's ZAPs / `metaslab_array` / `ms_unflushed` + the
+        // `org.zfsonlinux:allocation_bias` entry are materialized by
+        // `create_mos` (via the `vdev_zaps.special` block) — not here.
+        let mut special_vdev_id = 0u64;
+        if let Some((path, kind, dev, psize)) = &special {
+            let spec_top_idx = vdevs.len();
+            let Ok(spec_top_id) = NonZeroU64::try_from(spec_top_idx as u64 + 1) else {
+                return Err(Error::InvalidArgument);
+            };
+            let Ok(spec_root_id) = NonZeroU64::try_from(1) else {
+                return Err(Error::InvalidArgument);
+            };
+            let mut spec_leaf = new_leaf(*kind, path, random_guid(&entropy))?;
+            // A real allocating top: its own `ms_shift` (a real shift, so
+            // C allocates metaslabs on import) and `alloc_bias = Special`
+            // (the classification C reads back from the top's ZAP).
+            spec_leaf.top = Some(spec_top_id); // the special leaf is its own top
+            spec_leaf.parent = Some(spec_root_id);
+            spec_leaf.alloc_bias = super::AllocBias::Special;
+            vdevs.push(spec_leaf);
+            devices.push(Some(Arc::clone(dev)));
+            psizes.push(*psize);
+            // The special top is the root's **second** child (vdev id 1 —
+            // the 0-based pool vdev id C writes in the DVA), after the data
+            // top (vdev id 0).
+            vdevs[0].children.push(spec_top_id);
+            special_vdev_id = 1;
+        }
+
         // ── guid sums, bottom-up (C `vdev->vdev_guid_sum`) ───────────
         for i in (0..vdevs.len()).rev() {
             let mut sum = vdevs[i].guid;
@@ -395,6 +444,8 @@ impl Spa {
         // carries the heap-backed state (the `Vec`s and `Arc`s are
         // pointers, not the data — the data is already on the heap).)
         let now = time.wallclock_ns() / NANOS_PER_SEC;
+        // The special leaf (moved out of `special`) is carried in the setup;
+        // the vdev table already includes its top node (pushed above).
         Ok(CreateSetup {
             name: name.to_string(),
             pool_guid,
@@ -405,8 +456,8 @@ impl Spa {
             txg_number,
             uberblock: ub,
             now,
-            special: None,
-            special_vdev_id: 0,
+            special,
+            special_vdev_id,
         })
     }
 
@@ -790,7 +841,24 @@ impl Spa {
         // exactly the metaslabs the group owns).
         let ms_count =
             (space_asize >> crate::vdev::metaslab_shift_for(space_asize)).max(1) as usize;
-        let vdev_zaps = VdevZapLayout::for_vdevs(&vdevs, ms_count);
+        let mut vdev_zaps = VdevZapLayout::for_vdevs(&vdevs, ms_count);
+        // The special top's ZAP block (C `zpool create … special <dev>`): a
+        // **second** top (the special leaf is the table's last leaf, a top
+        // that is its own leaf — top index 1, vdev id 1) with its own
+        // metaslab count (its own `asize`, the same `metaslab_shift_for`
+        // shift as the data top) — the block's ids are allocated **after**
+        // the data top's (C create order), via `set_special` from
+        // `next_free`. C reads the special top's `metaslab_array` + the
+        // `org.zfsonlinux:allocation_bias` entry in its top ZAP on import
+        // (vdev.c:3882-3893), and builds its metaslab group from the
+        // `metaslab_array` (the data top's is the `vdev_zaps.ms_array` the
+        // config stamps; the special top's is `zaps.special.ms_array`).
+        if let Some((_, _, _, spec_psize)) = &setup.special {
+            let spec_asize = *spec_psize;
+            let spec_ms_count =
+                (spec_asize >> crate::vdev::metaslab_shift_for(spec_asize)).max(1) as usize;
+            vdev_zaps.set_special(1, spec_ms_count, vdev_zaps.next_free());
+        }
         // `now` is carried in `CreateSetup` (computed in Phase 1, so the
         // history record and the `create` config use the same wall-clock
         // seconds — C `gethrestime_sec()`).
