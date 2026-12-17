@@ -932,6 +932,79 @@ impl DslPool {
                 &exec,
             )?;
         }
+        // The special top's durable structure (C `zpool create … special <dev>`
+        // → `vdev_construct_zaps` + `vdev_zap_allocation_data` on the special
+        // top): the special top is a **second, real allocating top** (its node
+        // in the config carries its own `metaslab_array` + `metaslab_shift`
+        // + `vdev_zap_top` + `vdev_zap_leaf` — stamped by `node_config` from
+        // `vdev_zaps.special`), so it needs its own per-vdev ZAPs (type 196),
+        // a durable **all-free** `metaslab_array` (type 2, the C lazy-open
+        // contract: entry 0 = no space map yet), and the
+        // `org.zfsonlinux:allocation_bias = "special"` entry in its **top ZAP**
+        // (C `vdev_load` reads it at import, vdev.c:3888 — the classification
+        // the special top is identified by). These land in the MOS (the data
+        // top's objset) at the ids `vdev_zaps.special` allocated (after the
+        // data top's block, the C create order). The special top's space maps
+        // are **not** materialized here (C allocates them lazily on first use
+        // of the special top, `vdev_metaslab_init` → `metaslab_init` →
+        // `space_map_alloc` — the same lazy contract as the data top's); the
+        // all-zero `metaslab_array` is the C `0` = all-free sentinel. The
+        // special top's group is **not** installed in the engine's `c_space`
+        // rotor (a live group would leak the engine's own MOS allocations onto
+        // the special top, desyncing the data top's space maps — C keeps them
+        // separate via `spa_preferred_class`, the Phase 2 routing refinement):
+        // C imports and builds the special top's group from the
+        // `metaslab_array`, and the engine's own MOS stays on the data top.
+        if let Some(sp) = &vdev_zaps.special {
+            // The special top's per-vdev ZAPs (type 196, empty micro): top,
+            // leaf, root (C `vdev_construct_zaps`: `vdev_create_link_zap` for
+            // each — `vdev_alloc_bias != NONE` → the bias is written into the
+            // top ZAP below).
+            for fobj in [sp.top_zap, sp.leaf_zaps[0], sp.root_zap] {
+                mos.create_object(
+                    fobj,
+                    MIN_BLKSIZE,
+                    ot::ZAP_METADATA,
+                    ot::NONE,
+                    &[],
+                    txg,
+                    &exec,
+                )?;
+                mos.write(
+                    fobj,
+                    0,
+                    zap_block0(MIN_BLKSIZE, draw_zap_salt(&entropy)),
+                    txg,
+                    &arc,
+                    &exec,
+                )?;
+            }
+            // The special top's `metaslab_array` (type 2, all-free): a C
+            // import opens the special top's metaslabs over this array
+            // (vdev.c:1015 `vdev_load` reads the array object id from the
+            // config + `vdev_metaslab_init` allocates `newc` metaslabs, reading
+            // the array body for the existing space-map object ids — all 0
+            // here = all-free, the C lazy-open contract).
+            mos.create_object(
+                sp.ms_array,
+                MIN_BLKSIZE,
+                ot::OBJECT_ARRAY,
+                ot::NONE,
+                &[],
+                txg,
+                &exec,
+            )?;
+            let sp_ms_count = sp.sm_rest.len() + 1; // the special top's metaslab count
+            let mut sp_array_body = array_to_bytes(&alloc::vec![0u64; sp_ms_count]);
+            let sp_blksz = MIN_BLKSIZE as usize;
+            if sp_array_body.len() % sp_blksz != 0 {
+                sp_array_body.resize(
+                    ((sp_array_body.len() + sp_blksz - 1) / sp_blksz) * sp_blksz,
+                    0,
+                );
+            }
+            mos.write(sp.ms_array, 0, sp_array_body, txg, &arc, &exec)?;
+        }
         // The `ms_unflushed` object (C `metaslab_update_ondisk_flush_data`:
         // type 195, `SPA_OLD_MAXBLOCKSIZE` block, `DMU_OT_NONE` bonus). A fresh
         // pool has no unflushed txgs, so block 0 is all-zero (C writes the
@@ -1086,6 +1159,14 @@ impl DslPool {
         {
             zap.update(&zap_map_key(z), z, &io)?;
         }
+        // The special top's ZAPs join the map (C `vdev_create_link_zap` on the
+        // special top's leaf + top, vdev.c:3627-3632 — the C import walks the
+        // map to reopen every per-vdev ZAP).
+        if let Some(sp) = &vdev_zaps.special {
+            for z in [sp.top_zap, sp.leaf_zaps[0]] {
+                zap.update(&zap_map_key(z), z, &io)?;
+            }
+        }
         sb = zap.close();
         // The top vdev's ZAP carries the `ms_unflushed` object pointer (C
         // `metaslab_update_ondisk_flush_data`: `zap_add(vd->vdev_top_zap,
@@ -1093,6 +1174,21 @@ impl DslPool {
         let mut zap = Zap::open(*sb, MOS_OBJSET_ID, top_zap, &io)?;
         zap.update(b"com.delphix:ms_unflushed_phys_txgs", ms_unflushed, &io)?;
         sb = zap.close();
+        // The special top's top ZAP carries the allocation-bias entry — the
+        // **decisive C import gate** (C `vdev_load`, vdev.c:3888:
+        // `zap_lookup(mos, vd->vdev_top_zap, VDEV_TOP_ZAP_ALLOCATION_BIAS, ...)`
+        // → `vdev_derive_alloc_bias` — without it the special top imports as
+        // an unclassified allocating top and `spa_preferred_class` never
+        // routes metadata to it). C `vdev_zap_allocation_data` (vdev.c:3572)
+        // stores the string NUL-terminated (`zap_add(..., 1, strlen + 1,
+        // "special")`).
+        if let Some(sp) = &vdev_zaps.special {
+            let mut zap = Zap::open(*sb, MOS_OBJSET_ID, sp.top_zap, &io)?;
+            let mut bias = b"special".to_vec();
+            bias.push(0); // C stores the NUL (numints = strlen + 1)
+            zap.update_raw(b"org.zfsonlinux:allocation_bias", &bias, 1, 8, &io)?;
+            sb = zap.close();
+        }
 
         // The D5 clone-bookkeeping ZAPs' contents (C `dsl_dataset_create_
         // sync_dd` → `zap_add_int(dsobj)`, dsl_dataset.c:1256-1285 —

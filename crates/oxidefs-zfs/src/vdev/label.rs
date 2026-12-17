@@ -1204,14 +1204,20 @@ fn node_config(
             nv.set_u64("nonallocating", 1);
         } else {
             // The top's own metaslab-array object id (C `vd->vdev_ms_array`,
-            // per top): `vd.ms_array` when the caller knows it (import reads
-            // it from the label; the special-top create path stamps the
-            // special top's own id here), else the pool-wide `metaslab_array`
-            // param (the data top's — a single-top pool, the old behavior).
-            nv.set_u64(
-                "metaslab_array",
-                vd.ms_array.or(metaslab_array).unwrap_or(0),
-            );
+            // per top): the special top carries **its own** array (from
+            // `vdev_zaps.special` — a C import opens the special top's space
+            // maps from its own array object, vdev.c:1015 + `vdev_metaslab_`
+            // `create`; sharing the data top's array would collide, as it did
+            // for the K7-4 added top), `vd.ms_array` when the caller knows it
+            // (import reads it from the label), else the pool-wide
+            // `metaslab_array` param (the data top's — a single-top pool, the
+            // old behavior).
+            let array_id = if vd.alloc_bias == super::AllocBias::Special {
+                vdev_zaps.and_then(|z| z.special.as_deref()).map_or(0, |tb| tb.ms_array)
+            } else {
+                vd.ms_array.or(metaslab_array).unwrap_or(0)
+            };
+            nv.set_u64("metaslab_array", array_id);
             nv.set_u64(
                 "metaslab_shift",
                 vd.ms_shift

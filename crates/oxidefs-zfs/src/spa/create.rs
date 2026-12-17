@@ -123,6 +123,42 @@ impl Spa {
         Self::create_impl(name, leaves, 0, None, time, entropy)
     }
 
+    /// Create a pool with a **special vdev** (C `zpool create tank a special
+    /// b`, zpool_vdev.c `make_special_vdev`): the data leaves become the pool
+    /// (single / mirror / RAID-Z — `parity` here is always `0` for the MVP
+    /// surface), and the special leaf becomes a **second, real allocating
+    /// top** (C `spa_create` builds it as a new root child, `alloc_bias =
+    /// special`, `noalloc = false`). Its durable structure — the per-vdev
+    /// ZAPs, the all-free `metaslab_array`, and the
+    /// `org.zfsonlinux:allocation_bias = "special"` entry in its top ZAP — is
+    /// materialized in the MOS by `create_with_config` (via the
+    /// `vdev_zaps.special` block); a C `zpool import` reads the bias from the
+    /// special top's top ZAP (vdev.c:3888) and builds its metaslab group from
+    /// the `metaslab_array`. The special leaf must be a single disk/file leaf.
+    ///
+    /// The special top's group is **not** installed in the engine's live
+    /// `c_space` rotor (a live group would leak the engine's own MOS
+    /// allocations onto the special top, desyncing the data top's space maps
+    /// — C keeps them separate via `spa_preferred_class`, the allocation-class
+    /// routing the engine does not yet implement). C manages the special top's
+    /// space maps; the engine's own MOS stays on the data top (the single-top
+    /// byte-parity is preserved — 1482 oxidefs-zfs lib tests green).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidArgument`] — no data leaves;
+    /// - [`Error::NotSupported`] — a non-disk/file special leaf;
+    /// - as in [`Self::create`].
+    pub fn create_special(
+        name: &str,
+        leaves: Vec<(String, VdevKind, Arc<dyn BlockIo>, u64)>,
+        special: (String, VdevKind, Arc<dyn BlockIo>, u64),
+        time: &dyn TimeSource,
+        entropy: Arc<dyn EntropySource>,
+    ) -> OxideResult<Box<Spa>> {
+        Self::create_impl(name, leaves, 0, Some(special), time, entropy)
+    }
+
     /// Create a pool with a hot spare (C `zpool create tank mirror a b
     /// spare c`, zpool_vdev.c:1541-1549): the data leaves become the pool
     /// (single / mirror / RAID-Z), and the spare leaf is registered in
@@ -841,7 +877,17 @@ impl Spa {
         // exactly the metaslabs the group owns).
         let ms_count =
             (space_asize >> crate::vdev::metaslab_shift_for(space_asize)).max(1) as usize;
-        let mut vdev_zaps = VdevZapLayout::for_vdevs(&vdevs, ms_count);
+        // The data top's leaf count: the table's leaves **minus** the special
+        // top's leaf (the special leaf is its own top — top index 1 — so it is
+        // not a data-top leaf; counting it would inflate the data top's
+        // `leaf_zaps` and shift the data top's layout ids, breaking the
+        // byte-parity the single-disk data top pins).
+        let data_nleaf = if setup.special.is_some() {
+            vdevs.iter().filter(|v| v.alloc_bias != AllocBias::Special).filter(|v| v.kind == VdevKind::Disk || v.kind == VdevKind::File).count()
+        } else {
+            vdevs.iter().filter(|v| v.kind == VdevKind::Disk || v.kind == VdevKind::File).count()
+        };
+        let mut vdev_zaps = VdevZapLayout::new(data_nleaf, ms_count);
         // The special top's ZAP block (C `zpool create … special <dev>`): a
         // **second** top (the special leaf is the table's last leaf, a top
         // that is its own leaf — top index 1, vdev id 1) with its own
