@@ -241,6 +241,28 @@ impl Spa {
         }
 
         let guid = random_guid(entropy);
+
+        // C `vdev_label_init(vd, crtxg, VDEV_LABEL_L2CACHE)` (called from
+        // `spa_validate_aux_devs`, spa.c:7005-7016, at cache-add time):
+        // writes the C `vdev_aux_label_generate` label (version,
+        // pool_state=L2CACHE, guid, ashift, path — NO pool_guid, NO config
+        // tree) to the cache device's four labels. C **reads this label
+        // back** at import (`vdev_validate`, vdev.c:4128-4141: requires
+        // `version` + `guid` + `pool_state`, else the device is
+        // `CANT_OPEN`/`VDEV_AUX_CORRUPT_DATA` → a `FAULTED` cache in
+        // `zpool status` and a corrupted next sync). Without this the
+        // oxide cache device is invisible to C's import machinery.
+        // Written **before** `dev` is moved into the list entry below.
+        crate::vdev::label::vdev_label_write_aux(
+            dev.as_ref(),
+            psize,
+            crate::vdev::label::POOL_STATE_L2CACHE,
+            guid,
+            ashift as u64,
+            &path,
+        )
+        .map_err(zio_err)?;
+
         self.l2cache.push(L2CacheInfo {
             path,
             kind,

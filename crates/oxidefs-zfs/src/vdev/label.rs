@@ -796,6 +796,88 @@ pub fn vdev_label_init(
     Ok(())
 }
 
+/// The `pool_state` of an aux (spare / L2ARC) device label (C
+/// `POOL_STATE_SPARE = 3`, `POOL_STATE_L2CACHE = 4`, zfs.h:1076-1077).
+pub const POOL_STATE_SPARE: u64 = 3;
+pub const POOL_STATE_L2CACHE: u64 = 4;
+
+/// Write the C **aux-device label** (C `vdev_aux_label_generate`,
+/// vdev_label.c:1034-1062) to the four labels of a hot-spare or L2ARC
+/// (cache) device. C writes this label when the aux device is added
+/// (`vdev_label_init` with `reason = VDEV_LABEL_SPARE` /
+/// `VDEV_LABEL_L2CACHE`, vdev_label.c:1174-1181) and C **reads it back**
+/// at import (`vdev_validate`, vdev.c:4128-4141: the label must carry
+/// `version`, `guid`, and `pool_state` — else the device is
+/// `CANT_OPEN` / `VDEV_AUX_CORRUPT_DATA`, which renders as a `FAULTED`
+/// spare/cache in `zpool status` and corrupts the next sync).
+///
+/// The aux label is the minimal C form: `version` + `pool_state` +
+/// `guid`, plus `ashift` + `path` for L2ARC devices (C's `vdev.c:4128`
+/// check requires only `version`/`guid`/`pool_state`; `ashift`/`path`
+/// are informational for `zdb` reporting and import path matching).
+/// No `pool_guid`, no `txg`, no config tree — C marks the device by
+/// `pool_state` (SPARE=3 / L2CACHE=4), not by pool membership. The
+/// uberblock ring is still written (a zeroed template, C
+/// `vdev_label_init`'s `ub->ub_txg = 0` template write at
+/// vdev_label.c:1209-1245) so the label region is structurally complete.
+///
+/// `pool_state` — `POOL_STATE_SPARE` (3) or `POOL_STATE_L2CACHE` (4).
+/// `guid` — the aux device's guid (C `vd->vdev_guid`, the value C
+/// `fnvlist_add_uint64`'d from the MOS config's `guid` key).
+/// `ashift` — the device's logical block shift (L2ARC only; C
+/// `vdev_aux_label_generate` adds `ZPOOL_CONFIG_ASHIFT` when
+/// `!reason_spare`, vdev_label.c:1048-1049).
+/// `path` — the device's path (C `vd->vdev_path`, vdev_label.c:1052).
+pub fn vdev_label_write_aux(
+    block: &dyn BlockIo,
+    psize: u64,
+    pool_state: u64,
+    guid: u64,
+    ashift: u64,
+    path: &str,
+) -> Result<(), ZioError> {
+    use oxidefs_nvpair::Nvlist;
+
+    let mut config = Nvlist::with_capacity(5);
+    // C `vdev_aux_label_generate` (vdev_label.c:1043-1044):
+    // `fnvlist_add_uint64(label, ZPOOL_CONFIG_VERSION, spa_version(...))`.
+    config.set_u64("version", SPA_VERSION);
+    // C `vdev_aux_label_generate` (vdev_label.c:1045-1046):
+    // `fnvlist_add_uint64(label, ZPOOL_CONFIG_POOL_STATE, reason_spare ?
+    // POOL_STATE_SPARE : POOL_STATE_L2CACHE)`. `ZPOOL_CONFIG_POOL_STATE`
+    // is `"state"` (zfs.h:733), **not** `"pool_state"` — C's
+    // `vdev_validate_aux` (vdev.c:4128) reads it back by this exact key,
+    // and a `"pool_state"` key is invisible to C (→ `CANT_OPEN`
+    // `VDEV_AUX_CORRUPT_DATA` → a `FAULTED` device in `zpool status`).
+    config.set_u64("state", pool_state);
+    // C `vdev_aux_label_generate` (vdev_label.c:1047):
+    // `fnvlist_add_uint64(label, ZPOOL_CONFIG_GUID, vd->vdev_guid)`.
+    config.set_u64("guid", guid);
+    // C `vdev_aux_label_generate` (vdev_label.c:1048-1049): L2ARC only.
+    // C `vdev_validate` (vdev.c:4128-4135) does **not** check `ashift`
+    // — it is informational for `zdb` reporting. Write it unconditionally
+    // (0 for spares, harmless — C ignores it for `POOL_STATE_SPARE`).
+    config.set_u64("ashift", ashift);
+    // C `vdev_aux_label_generate` (vdev_label.c:1052-1053):
+    // `if (vd->vdev_path != NULL) fnvlist_add_string(label,
+    // ZPOOL_CONFIG_PATH, vd->vdev_path)`.
+    if !path.is_empty() {
+        config.set_string("path", path);
+    }
+    // C `vdev_label_init` (vdev_label.c:1209-1245): the aux device's
+    // label carries the pool's uberblock template with `ub_txg = 0`
+    // (the aux device has no data of its own — the template is written
+    // so the label region is structurally complete and C's label
+    // integrity checks pass).
+    let template = Uberblock::new();
+    for l in 0..VDEV_LABELS {
+        let label_off = vdev_label_offset(psize, l);
+        let image = build_label_image(&config, label_off, &template)?;
+        write_full_label(block, psize, l, &image)?;
+    }
+    Ok(())
+}
+
 /// Zero out all four labels of a leaf device (pool destroy / unlabel).
 pub fn vdev_label_clear(block: &dyn BlockIo, psize: u64) -> Result<(), ZioError> {
     let zeros = vec![0u8; VDEV_LABEL_SIZE as usize];

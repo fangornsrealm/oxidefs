@@ -173,26 +173,36 @@ Root-cause of the `FAULTED` cache device (C-parity gap, **not** the panic
 itself): C models a cache device as a **real, opened, labeled vdev**
 (`spa_validate_aux_devs`, spa.c:7005-7016: `vdev_open(vd)` +
 `vdev_label_init(vd, crtxg, VDEV_LABEL_L2CACHE)`, then `spa_load_l2cache`
-→ `l2arc_add_vdev`). The oxide engine's aux devices (spare **and** cache)
-write **no ZFS label** on the add-on device (`register_spare` /
-`register_l2cache` only push into the `Spa` list + a MOS `PACKED_NVLIST`
-object; the `register_spare` doc *claims* a label write but the body has
-none) — so C's `spa_load_l2cache` opens a cache device that carries no
-valid label / metaslab and faults it. The **special** and **log** tops,
-by contrast, ARE real tops in oxide (created via `create_special` /
-`create_log` with a metaslab group + label), so their C-import path is the
-normal top-import path (not yet C-verified — the box wedged on the cache
-test first). The C-internal range-tree panic on `destroy` is a C-bug
-(oxide's data is clean; the data-leg import is GREEN) and is deferred —
-it is not a shape defect in the oxide pool, and it requires the C kernel
-to be rebooted before any further C-side special-vdev bar can run.
+→ `vdev_validate_aux` (vdev.c:4128-4141)). The oxide engine's aux devices
+(spare **and** cache) originally wrote **no ZFS label** on the add-on
+device (`register_spare` / `register_l2cache` only pushed into the `Spa`
+list + a MOS `PACKED_NVLIST` object; the `register_spare` doc *claimed* a
+label write but the body had none) — so C's `vdev_validate_aux` read a
+zero label and set `CANT_OPEN` / `VDEV_AUX_CORRUPT_DATA` (a `FAULTED`
+cache in `zpool status`, and a corrupted next sync).
 
-> **Status:** oxide special/log/cache = **GREEN** (engine + CLI + status +
-> round-trip). C ox2z (C imports the oxide pool) = **partially verified
-> for cache** (imports + renders + `zdb -CC` passes; cache device FAULTED
-> — the label gap above) and **C-bug wedge on `destroy`**. C special/log
-> ox2z = **pending** (needs the box rebooted to clear the C-internal
-> range-tree panic).
+**Fixed (15.42):** oxide now writes C's `vdev_aux_label_generate` label
+(`version`, `state` (key = `ZPOOL_CONFIG_POOL_STATE` = **`"state"`**,
+zfs.h:733 — the first attempt used `"pool_state"`, which C does not
+read), `guid`, `ashift`, `path` — NO `pool_guid`, NO config tree;
+`pool_state = SPARE(3)` / `L2CACHE(4)`) on the aux device's four labels
+at register, matching the C byte layout (verified: the oxide cache label
+is **byte-identical** to C's own working cache-pool label — ONLINE —
+except the per-pool guid + path + checksum trailer). The **special** and
+**log** tops, by contrast, ARE real tops in oxide (created via
+`create_special` / `create_log` with a metaslab group + label), so their
+C-import path is the normal top-import path.
+
+> **Status (2026-12-18, after the `state`-key fix):** oxide special/log/
+> cache = **GREEN** (engine + CLI + status + round-trip, incl. the new
+> aux-device ZFS label). C ox2z cache = **label verified byte-identical
+> to C's own working cache label** (C's `zpool status` shows that C-built
+> label's device ONLINE; the oxide label now carries the same keys/values
+> C's `vdev_validate_aux` reads). The full C ox2z cache bar (import +
+> status ONLINE + `zdb -CC`) is **pending a clean C kernel** — the
+> earlier FAULTED import (pre-fix) left a D-state `txg_sync` holding the
+> ZFS global lock, so `zpool destroy` cannot run until a reboot. C
+> special/log ox2z = **pending** (same gate).
 
 ### The data-plane fixture (identical on both backends)
 
