@@ -835,6 +835,60 @@ impl DslPool {
     /// this — C re-plays the ZIL at the consumer's mount (`zfs_mount`,
     /// `zvol_open`), where the replay vector is installed, not at pool open.
     ///
+    /// Re-flush the C-model space maps + re-pack the C-visible MOS root,
+    /// converging to the same fixed point the [`Self::sync`] loop reaches.
+    ///
+    /// **Why this exists (C parity, `spa_sync_iterate_to_convergence`,
+    /// spa.c:10773-10806):** C's order per convergence pass is
+    /// `spa_sync_aux_dev` (the spares / l2cache MOS nvlist — its **data
+    /// block is allocated here**) → `dsl_pool_sync` → **`spa_flush_metaslabs`**
+    /// (the space-map sync). The space maps are therefore written *after*
+    /// the aux object's block is allocated, so the durable map records that
+    /// allocation. The older oxide ordering flushed the maps *inside*
+    /// `dsl.sync` and only then allocated the aux block (re-packing the
+    /// dnode array via `assemble_mos_root` but **not** re-flushing the maps)
+    /// — leaving a pool whose aux object's blkptr pointed at a unit its own
+    /// space map still marked FREE. A C `zpool import` of such a pool loaded
+    /// the map (unit = free), then its first sync allocated/freed that unit
+    /// and collided with the aux object's real block in `ms_allocatable`
+    /// (`zfs_range_tree_add_impl` overlap panic, `metaslab_sync_done`).
+    ///
+    /// This method is the `spa_flush_metaslabs` that must run **after** the
+    /// aux allocation: it re-runs the space-map pass (now seeing the aux
+    /// block's allocation in the in-memory group) and re-packs the C-visible
+    /// root if the maps moved. Idempotent — a no-op when the maps are
+    /// already stable. Called by the `Spa::sync` aux path between
+    /// `sync_aux_*` and the label sync.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::Internal`] — the maps do not reach a fixed point within
+    ///   the guard (a runaway map);
+    /// - the MOS write error.
+    pub fn flush_space_maps(&mut self, txg: Txg) -> OxideResult<()> {
+        let Some(_space) = self.sb.c_space.as_ref() else {
+            // A legacy (non-C-model) pool has no metaslab maps; the aux
+            // block went to the legacy bump allocator, so there is nothing
+            // to re-flush (C `spa_flush_metaslabs` is a no-op there too).
+            return Ok(());
+        };
+        let mut guard = 0;
+        loop {
+            guard += 1;
+            let (added, wrote) = self.sync_space_maps(txg)?;
+            self.update_spacemap_refcount(txg)?;
+            if self.mos_dirty || added || wrote {
+                self.assemble_mos_root(txg)?;
+            } else {
+                break;
+            }
+            if guard >= 4 {
+                return Err(Error::Internal);
+            }
+        }
+        Ok(())
+    }
+
     /// # Errors
     ///
     /// Propagates the replay vector's errors (a failed replay aborts the

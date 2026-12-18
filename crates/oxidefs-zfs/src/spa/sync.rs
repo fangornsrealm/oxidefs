@@ -81,6 +81,23 @@ impl Spa {
             None
         };
 
+        // 1.7c C `spa_flush_metaslabs` (spa.c:10806) runs in the convergence
+        // loop **after** `spa_sync_aux_dev` — the space maps are flushed
+        // *after* the aux (spare/l2cache) MOS nvlist's data block is
+        // allocated, so the durable map records that allocation. The older
+        // oxide ordering flushed the maps inside `dsl.sync` (line 23) and
+        // only then allocated the aux block, leaving the on-disk space map
+        // inconsistent with the aux object's blkptr. A C `zpool import` of
+        // such a pool loaded the stale map (the aux block's unit = free),
+        // then its first sync allocated/freed that unit and collided with
+        // the aux object's real block in `ms_allocatable` (the
+        // `zfs_range_tree_add_impl` overlap panic in `metaslab_sync_done`).
+        // Re-flush the space maps now (a no-op when nothing changed): this
+        // is the C `spa_flush_metaslabs` that must run after the aux alloc.
+        if !self.spares.is_empty() || !self.l2cache.is_empty() {
+            self.dsl.flush_space_maps(Txg::from_u64(txg_number))?;
+        }
+
         // 1.5 The txg sync callbacks registered for this txg run during
         //     sync, before the identity (config/uberblock) is committed.
         self.txg.lock().run_sync_callbacks();
@@ -140,13 +157,18 @@ impl Spa {
         // K4: the DSL sync may have re-assembled the C-visible MOS (a new
         // dataset's `ds_bp` wiring + the re-packed dnode array) — refresh
         // `ub_rootbp` so the labels C reads point at the new root (C
-        // `spa_sync`'s rootbp update). A spares write (1.7) re-packed the
-        // C-MOS **after** `dsl.sync` — prefer its root bp (it is
-        // `last_mos_root` anyway; the explicit fallback covers the case
-        // where `last_mos_root` was not refreshed).
-        let root = l2cache_root
-            .or(spare_root)
-            .or_else(|| self.dsl.last_mos_root());
+        // `spa_sync`'s rootbp update). `last_mos_root` is the **freshest**
+        // pack: the 1.7c `flush_space_maps` (which re-packs after the aux
+        // block is recorded in the maps) runs *after* `l2cache_root` /
+        // `spare_root` were captured, and its `assemble_mos_root` updates
+        // `last_mos_root` (reusing the K4-stable array offsets). Prefer it,
+        // falling back to the captured aux roots if the flush was a no-op
+        // and `last_mos_root` is somehow stale.
+        let root = self
+            .dsl
+            .last_mos_root()
+            .or(l2cache_root)
+            .or(spare_root);
         if let Some(root) = root {
             ub.ub_rootbp
                 .copy_from_slice(&blkptr_raw_to_bytes(&root.to_raw()));

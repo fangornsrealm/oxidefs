@@ -20,3 +20,5 @@ mod stack_budget;
 mod sync;
 mod vdev;
 mod wedge_probe;
+mod cbar_probe;
+mod dva_check;
