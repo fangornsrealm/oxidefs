@@ -109,6 +109,19 @@ lands; teardown is an instant `rm -rf`):
 | `raidz1` | 8T × 3 | — | 8T × 3 |
 | `raidz2` | 8T × 4 | — | 8T × 4 |
 | `raidz3` | 8T × 5 | — | 8T × 5 |
+| `spare` | **2T + 8T** (mirror) + 8T spare | — | 8T × 3 |
+| `special` | **2T + 8T** (mirror) + 8T special | — | 8T × 3 |
+| `log` | **2T + 8T** (mirror) + 8T log (SLOG) | — | 8T × 3 |
+| `cache` | **2T + 8T** (mirror) + 8T cache (L2ARC) | — | 8T × 3 |
+
+The `spare` / `special` / `log` / `cache` cells are **optional additions** to
+a normal (mirror) vdev type — the add-on device is `leg_2`, NOT a data leg.
+Each runs the mirror's full redundant data-plane flow on the 2 data legs;
+the add-on device is registered alongside (`opool create --spare` /
+`--special` / `--log` at create, `opool add cache` at add) and asserted
+present in the matching `zpool status` section (`spares` / `special` /
+`logs` / `cache`). See the special-vdev C-interop note below for the C-side
+status.
 
 Documented deviations (both engine/machine-forced, recorded in
 `17_PLAN_K7.md` §2.10):
@@ -138,6 +151,48 @@ The `lc_locate_scrub_block` locator walks **data extents only**
 past any fixed window); the `lifecycle_features.sh` / `lifecycle_stepwise.sh`
 suites stay at 128 MiB legs (block-based; the TB scale is carried by the
 full-lifecycle suite above).
+
+### The special-vdev cells (spare / special / log / cache) — C-interop status
+
+The four special-vdev cells are **optional additions** to a normal (mirror)
+vdev type, not data legs. On the oxide side all four are GREEN end-to-end
+(`opool create --spare`/`--special`/`--log` + `opool add cache`; the matching
+`spares`/`special`/`logs`/`cache` section in `zpool status`; the oxide
+export→import round-trip).
+
+**C side (live, 2026-12-18, post-reboot):** C **imports** an oxide-built
+`cache` pool without panicking, `zpool status` renders the `cache` section,
+and `zdb -CC` passes — **but the cache device is shown `FAULTED …
+corrupted data`**, and the follow-up `zpool destroy` re-wedged the kernel
+(the **same C-internal panic** as the pre-reboot combined special+log test:
+`zfs_panic_recover ← zfs_range_tree_add_impl ← zfs_range_tree_vacate ←
+metaslab_sync_done ← spa_sync`, a range-tree double-add during the sync
+path — D-state `zpool` + `txg_sync`, unrecoverable without a reboot).
+
+Root-cause of the `FAULTED` cache device (C-parity gap, **not** the panic
+itself): C models a cache device as a **real, opened, labeled vdev**
+(`spa_validate_aux_devs`, spa.c:7005-7016: `vdev_open(vd)` +
+`vdev_label_init(vd, crtxg, VDEV_LABEL_L2CACHE)`, then `spa_load_l2cache`
+→ `l2arc_add_vdev`). The oxide engine's aux devices (spare **and** cache)
+write **no ZFS label** on the add-on device (`register_spare` /
+`register_l2cache` only push into the `Spa` list + a MOS `PACKED_NVLIST`
+object; the `register_spare` doc *claims* a label write but the body has
+none) — so C's `spa_load_l2cache` opens a cache device that carries no
+valid label / metaslab and faults it. The **special** and **log** tops,
+by contrast, ARE real tops in oxide (created via `create_special` /
+`create_log` with a metaslab group + label), so their C-import path is the
+normal top-import path (not yet C-verified — the box wedged on the cache
+test first). The C-internal range-tree panic on `destroy` is a C-bug
+(oxide's data is clean; the data-leg import is GREEN) and is deferred —
+it is not a shape defect in the oxide pool, and it requires the C kernel
+to be rebooted before any further C-side special-vdev bar can run.
+
+> **Status:** oxide special/log/cache = **GREEN** (engine + CLI + status +
+> round-trip). C ox2z (C imports the oxide pool) = **partially verified
+> for cache** (imports + renders + `zdb -CC` passes; cache device FAULTED
+> — the label gap above) and **C-bug wedge on `destroy`**. C special/log
+> ox2z = **pending** (needs the box rebooted to clear the C-internal
+> range-tree panic).
 
 ### The data-plane fixture (identical on both backends)
 
