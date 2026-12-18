@@ -980,10 +980,17 @@ impl SpaPool {
         // [`Self::open`] reconstructs the leaves with the spare and
         // `read_aux_spares` can open it (C opens each spare by the MOS
         // stored path; the engine needs the device available at open time).
+        // The same for the L2ARC (cache) devices (the MOS `l2cache` object,
+        // C `spa_load_l2cache`).
         let mut vdevs = selected.clone();
         for spare in spa.spares() {
             if !vdevs.iter().any(|p| p == std::path::Path::new(&spare.path)) {
                 vdevs.push(std::path::PathBuf::from(&spare.path));
+            }
+        }
+        for c in spa.l2cache() {
+            if !vdevs.iter().any(|p| p == std::path::Path::new(&c.path)) {
+                vdevs.push(std::path::PathBuf::from(&c.path));
             }
         }
 
@@ -1058,9 +1065,14 @@ impl SpaPool {
         // The `spares` array (C `spa_add_spares`) is attached to the
         // `vdev_tree` root by `Spa::status` — the single-top synthesis above
         // built a fresh root, so carry it over (C `zpool status`'s `spares:`
-        // section reads `vdev_tree.spares`).
+        // section reads `vdev_tree.spares`). The same for the `l2cache`
+        // array (C `spa_add_l2cache`) — the `cache:` section reads
+        // `vdev_tree.l2cache`.
         if let Some(spares) = config.get_nvlist("vdev_tree").and_then(|t| t.get_nvlist_array("spares")) {
             tree.set_nvlist_array("spares", spares.to_vec());
+        }
+        if let Some(l2cache) = config.get_nvlist("vdev_tree").and_then(|t| t.get_nvlist_array("l2cache")) {
+            tree.set_nvlist_array("l2cache", l2cache.to_vec());
         }
         config.set_nvlist("vdev_tree", tree);
         config.set_u64("error_count", 0);
@@ -1372,6 +1384,51 @@ impl SpaPool {
         // re-imports the pool over it (the leaves list carries both data
         // legs and registered spares; the import reads the label's
         // `spares:` array to split them).
+        spa_register_device(&self.root, &self.name, new_path)?;
+        Ok(())
+    }
+
+    /// Add an L2ARC (cache) vdev to an open pool (C `zpool add <pool> cache
+    /// <dev>` — `make_leaf_vdev`, zpool_vdev.c:1313; `spa_load_l2cache`
+    /// `spa_l2cache_add`, spa.c:2634). The cache device is **not** a leg of
+    /// the pool's vdev table — it joins the separate `spa->spa_l2cache`
+    /// list (C `spa_aux_vdev_t`) and is persisted to the MOS `l2cache`
+    /// object (C `DMU_POOL_L2CACHE`, a `PACKED_NVLIST` named in the pool
+    /// dir) by the next [`Self::sync`]; the `zpool status` `cache:` section
+    /// renders from the `vdev_tree.l2cache` array the config generator
+    /// attaches (C `spa_add_l2cache`, spa.c:6746-6800).
+    ///
+    /// The bridge records the cache device in the pool's registry (a
+    /// *subsequent* [`Self::open`] re-imports the pool over it — the import
+    /// reads the MOS `l2cache` object and re-attaches the cache vdev), and
+    /// commits the identity (config + uberblock) so a crash never leaves a
+    /// pool whose labels omit the cache entry.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidArgument`] — a bad device path;
+    /// - [`Error::AlreadyExists`] — the device is already in the pool (a
+    ///   leg, a spare, or a cache) or carries a pool label;
+    /// - [`Error::NotPermitted`] — the pool is not open;
+    /// - [`Error::PoolNotFound`] — the pool is no longer registered.
+    pub fn add_l2cache(&mut self, new_path: &Path) -> OxideResult<()> {
+        let kind = vdev_kind_of(new_path)?;
+        let io = FileBlockIo::open(new_path, BLOCK_SIZE).map_err(map_io)?;
+        let psize = device_size(new_path).map_err(map_io)?;
+        let ashift = io.block_size().ilog2() as u8;
+        let dev = Arc::from_concrete(Arc::new(io));
+        let path = new_path.display().to_string();
+        self.spa.register_l2cache(
+            (path, kind, dev, psize),
+            ashift,
+            &RealTime,
+            &entropy_arc(StdEntropy),
+        )?;
+        // The identity (the config now carrying the `l2cache` array) is
+        // committed by the sync (C `vdev_config_sync`).
+        self.sync()?;
+        // Record the cache device in the registry so a *subsequent*
+        // [`Self::open`] re-imports the pool over it.
         spa_register_device(&self.root, &self.name, new_path)?;
         Ok(())
     }

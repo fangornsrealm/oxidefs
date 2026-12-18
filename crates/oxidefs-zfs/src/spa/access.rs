@@ -55,6 +55,14 @@ impl Spa {
                 .iter()
                 .any(|v| v.path.as_deref() == Some(spare.path.as_str()))
         });
+        // C `spa_config_generate` (spa.c:6924-6930) → `spa_add_l2cache`
+        // (spa.c:6746-6800, after `spa_add_spares`): the `l2cache` nvlist
+        // array on the `vdev_tree` root — the `zpool status` `cache:`
+        // section renders from it (C `print_l2cache`, zpool_main.c:10433).
+        // A cache device is never a leg of the pool (C `spa_load_l2cache`
+        // opens it outside the vdev tree), so the entries are always
+        // rendered as active cache devices.
+        crate::spa::l2cache::attach_l2cache(&mut nv, &self.l2cache);
         // The pool's `feature_stats` (C `spa_get_stats` unconditionally calls
         // `spa_add_feature_stats`): the `zpool status` `FEAT_DISABLED` gate
         // (libzfs `zpool_status_reason`) reads this key — a healthy pool

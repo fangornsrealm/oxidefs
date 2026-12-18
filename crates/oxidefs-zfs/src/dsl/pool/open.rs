@@ -967,6 +967,190 @@ impl DslPool {
         Ok(())
     }
 
+    /// Read the pool's registered L2ARC (cache) vdevs (C
+    /// `spa_ld_open_aux_vdevs` + `load_nvlist`, spa.c:5583-5598; the MOS
+    /// `l2cache` object — C `DMU_POOL_L2CACHE`, a `PACKED_NVLIST` named in
+    /// the pool dir by the `l2cache` key). The inverse of
+    /// [`Self::sync_aux_l2cache`].
+    ///
+    /// Each array entry carries the C `vdev_config_generate` shape for
+    /// `VDEV_CONFIG_L2CACHE` (vdev_label.c): `type` (the leaf's op type —
+    /// `"disk"` or `"file"`), `guid`, `path`, and `ashift`. The returned
+    /// `(path, guid, ashift)` triples are the identity + the entry's
+    /// `ashift` (the device + kind are resolved by the caller against the
+    /// open leaves, exactly as [`Self::read_aux_spares`]'s caller does).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::Corrupt`] — a malformed object (a bad `nvsize` bonus or a
+    ///   missing `l2cache` array);
+    /// - the MOS read error.
+    pub(crate) fn read_aux_l2cache(
+        &self,
+        txg: Txg,
+    ) -> OxideResult<Option<Vec<(String, u64, u8)>>> {
+        use oxidefs_nvpair::Nvlist;
+
+        let io = ZapIo::new(txg, &self.arc, &self.exec);
+        let l2cache_obj: u64 = {
+            let mut dir = match Zap::open((*self.sb).clone(), MOS_OBJSET_ID, 1, &io) {
+                Ok(d) => d,
+                Err(_) => return Ok(None), // no pool dir → no cache
+            };
+            match dir.lookup(b"l2cache", &io) {
+                Ok(o) => o,
+                Err(_) => return Ok(None), // no `l2cache` key (C ENOENT)
+            }
+        };
+        let nvlist_bytes = {
+            let mut mos = Objset::open(
+                (*self.sb).clone(),
+                &self.arc,
+                MOS_OBJSET_ID,
+                txg,
+                &self.exec,
+            )?;
+            let bonus = mos.bonus(l2cache_obj, &self.arc, txg, &self.exec)?;
+            if bonus.len() != 8 {
+                return Err(Error::Corrupt);
+            }
+            let nvsize = u64::from_le_bytes(bonus.try_into().unwrap());
+            let mut bytes = mos.read(l2cache_obj, 0, txg, &self.arc, &self.exec)?;
+            if (bytes.len() as u64) < nvsize {
+                return Err(Error::Corrupt);
+            }
+            bytes.truncate(nvsize as usize);
+            bytes
+        };
+        let nv = Nvlist::unpack_xdr(&nvlist_bytes).map_err(|_| Error::Corrupt)?;
+        let Some(arr) = nv.get_nvlist_array("l2cache") else {
+            return Err(Error::Corrupt);
+        };
+        let mut out = Vec::with_capacity(arr.len());
+        for e in arr {
+            if let (Some(path), Some(guid)) = (e.get_string("path"), e.get_u64("guid")) {
+                let ashift = e.get_u64("ashift").unwrap_or(0) as u8;
+                out.push((path.to_string(), guid, ashift));
+            }
+        }
+        Ok(Some(out))
+    }
+
+    /// Persist the pool's registered L2ARC (cache) vdevs (C `spa_sync_aux_dev`
+    /// with `config = ZPOOL_CONFIG_L2CACHE`, `entry = DMU_POOL_L2CACHE`,
+    /// spa.c:10225-10266 — the **same** mechanism as [`Self::sync_aux_spares`],
+    /// only the dir key `l2cache` and the config array key `l2cache` differ
+    /// from `spares`): a `DMU_OT_PACKED_NVLIST` object in the MOS with an
+    /// `l2cache` nvlist array, named in the pool dir (MOS object 1) by the
+    /// `l2cache` key (C `spa_dir_prop(spa, DMU_POOL_L2CACHE, ...)` on import,
+    /// spa.c:5583).
+    ///
+    /// Each array entry is the C `vdev_config_generate` shape for
+    /// `VDEV_CONFIG_L2CACHE` (vdev_label.c): `type` = the leaf's op type
+    /// (`"disk"` or `"file"` — `vdev_getops` (vdev.c:271) does not register a
+    /// `"l2cache"` op, so a literal `"l2cache"` here would be an `EINVAL` at
+    /// C import), `guid`, `path`, and `ashift` (C emits it unconditionally
+    /// for a cache entry). `id`, the top-only surface
+    /// (`metaslab_array` / `asize` / `min_alloc` / `is_log`), and any
+    /// `is_l2cache` key are **omitted** (C gates them on
+    /// `!(flags & (VDEV_CONFIG_SPARE | VDEV_CONFIG_L2CACHE))`; there is no
+    /// `ZPOOL_CONFIG_IS_L2CACHE` constant).
+    ///
+    /// Crash-consistent order: the body block first, then the bonus (the
+    /// 8-byte `nvsize` the C `load_nvlist` reads) as the commit point.
+    ///
+    /// `l2cache` — the (path, guid, ashift) entries to persist; an **empty**
+    /// list writes an empty array (C `spa_sync_aux_dev` with
+    /// `sav_count == 0`).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidArgument`] — the packed nvlist exceeds the 16 KiB
+    ///   block;
+    /// - the MOS write error.
+    pub(crate) fn sync_aux_l2cache(
+        &mut self,
+        l2cache: &[(String, u64, u8, &str)],
+        txg: Txg,
+    ) -> OxideResult<()> {
+        use oxidefs_nvpair::Nvlist;
+
+        let mut nv = Nvlist::with_capacity(l2cache.len().max(1));
+        let mut arr = alloc::vec::Vec::with_capacity(l2cache.len());
+        for (path, guid, ashift, ty) in l2cache {
+            let mut e = Nvlist::with_capacity(6);
+            e.set_string("type", ty);
+            e.set_u64("guid", *guid);
+            e.set_string("path", path);
+            // C `vdev_config_generate` (vdev_label.c): `if (flags &
+            // VDEV_CONFIG_L2CACHE) fnvlist_add_uint64(nv,
+            // ZPOOL_CONFIG_ASHIFT, vd->vdev_ashift)`.
+            e.set_u64("ashift", *ashift as u64);
+            arr.push(e);
+        }
+        nv.set_nvlist_array("l2cache", arr);
+        let packed = nv.pack_xdr();
+        if packed.len() > 16 * 1024 {
+            return Err(Error::InvalidArgument);
+        }
+        let mut body = vec![0u8; 16 * 1024];
+        body[..packed.len()].copy_from_slice(&packed);
+
+        let nvsize = packed.len() as u64;
+        let io = ZapIo::new(txg, &self.arc, &self.exec);
+        let existing: Option<u64> = {
+            let mut dir = match Zap::open((*self.sb).clone(), MOS_OBJSET_ID, 1, &io) {
+                Ok(d) => d,
+                Err(e) => return Err(e),
+            };
+            dir.lookup(b"l2cache", &io).ok()
+        };
+        let sb2 = match existing {
+            None => {
+                let obj = self.mos_next_object();
+                let sb = {
+                    let mut mos = Objset::open(
+                        (*self.sb).clone(),
+                        &self.arc,
+                        MOS_OBJSET_ID,
+                        txg,
+                        &self.exec,
+                    )?;
+                    mos.create_object(
+                        obj,
+                        16384,
+                        ot::PACKED_NVLIST,
+                        ot::PACKED_NVLIST_SIZE,
+                        &[0u8; 8],
+                        txg,
+                        &self.exec,
+                    )?;
+                    mos.write(obj, 0, body, txg, &self.arc, &self.exec)?;
+                    mos.set_bonus(obj, &nvsize.to_le_bytes(), &self.arc, txg, &self.exec)?;
+                    mos.close()
+                };
+                let mut dir = Zap::open(*sb, MOS_OBJSET_ID, 1, &io)?;
+                dir.update(b"l2cache", obj, &io)?;
+                dir.close()
+            }
+            Some(obj) => {
+                let mut mos = Objset::open(
+                    (*self.sb).clone(),
+                    &self.arc,
+                    MOS_OBJSET_ID,
+                    txg,
+                    &self.exec,
+                )?;
+                mos.write(obj, 0, body, txg, &self.arc, &self.exec)?;
+                mos.set_bonus(obj, &nvsize.to_le_bytes(), &self.arc, txg, &self.exec)?;
+                mos.close()
+            }
+        };
+        self.mos_dirty = true;
+        self.sb = sb2;
+        Ok(())
+    }
+
     /// The pool's **real** per-vdev ZAP object ids, read from the MOS's
     /// trusted config (the `DMU_POOL_CONFIG` nvlist's `vdev_tree` zap keys —
     /// the same values a C `zpool import` loads into `vd->vdev_top_zap` /

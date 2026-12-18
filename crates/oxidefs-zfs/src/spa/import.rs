@@ -762,6 +762,53 @@ impl Spa {
             }
         };
 
+        // ── L2ARC (cache) vdevs (C `spa_ld_open_aux_vdevs` +
+        // `spa_load_l2cache`, spa.c:5583-5598 / 2555-2700) ──────────────
+        // Read the MOS `l2cache` object (C `DMU_POOL_L2CACHE`) into
+        // `Spa::l2cache`. Exactly the spare mechanism — the pool dir key
+        // (`l2cache`) and config array key (`l2cache`) differ, and the
+        // entry's `ashift` is carried (C `VDEV_CONFIG_L2CACHE` emits it) —
+        // but the object shape is the same `PACKED_NVLIST`. A cache entry
+        // whose device is not among the open leaves is skipped (C
+        // `vdev_open` fails → the cache is not added to `sav_vdevs`; the
+        // pool still imports).
+        let l2cache: Vec<L2CacheInfo> = {
+            match dsl.read_aux_l2cache(Txg::from_u64(txg_number)) {
+                Ok(Some(entries)) => entries
+                    .into_iter()
+                    .filter_map(|(path, guid, ashift)| {
+                        let (_, dev, psize) = provided_leaves
+                            .iter()
+                            .find(|(p, _, _)| p.as_str() == path)
+                            .or_else(|| {
+                                let base = path.rsplit('/').next();
+                                provided_leaves.iter().find(|(p, _, _)| {
+                                    p.as_str().rsplit('/').next() == base
+                                })
+                            })?
+                            .clone();
+                        let kind = if dev.is_block_device() {
+                            VdevKind::Disk
+                        } else {
+                            VdevKind::File
+                        };
+                        Some(L2CacheInfo {
+                            path,
+                            kind,
+                            dev,
+                            psize,
+                            guid,
+                            ashift,
+                        })
+                    })
+                    .collect(),
+                Ok(None) => Vec::new(),
+                // A corrupt l2cache object is a C `VDEV_AUX_CORRUPT_DATA`
+                // (spa.c:5590) — refuse the import.
+                Err(e) => return Err(e),
+            }
+        };
+
         // An imported pool's per-vdev ZAP ids are the MOS config's **real**
         // ids (C `vdev_alloc`'s VDEV_ALLOC_LOAD loads the same keys, vdev.c:
         // 1002-1047): C allocates the ZAPs wherever its own allocator places
@@ -838,6 +885,7 @@ impl Spa {
             fanout_legs,
             scan: None,
             spares,
+            l2cache,
         }))
         }
 

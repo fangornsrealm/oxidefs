@@ -244,6 +244,21 @@ pub struct Spa {
     /// is dropped from this list and its device becomes a regular leg of
     /// the pool's topology.
     spares: Vec<SpareInfo>,
+
+    /// Registered L2ARC (cache) devices (C `spa->spa_l2cache.sav_vdevs[]`,
+    /// spa.c:2555-2700). Like spares these are **not** in the main vdev
+    /// table (`self.vdevs`) and do **not** fold into the pool's
+    /// `guid_sum`: C keeps them in the separate `spa_aux` list with
+    /// `vd->vdev_top == vd` (self) and `vd->vdev_aux = &spa_l2cache`,
+    /// opens them separately (`vdev_open` + `l2arc_add_vdev`), and persists
+    /// the list to the MOS `l2cache` object (C `DMU_POOL_L2CACHE`,
+    /// `spa_sync_aux_dev` spa.c:10225-10266). The pool's config
+    /// (C `spa_add_l2cache`, spa.c:6746-6800) attaches an `l2cache` nvlist
+    /// array to the `vdev_tree` root; C `zpool import`
+    /// (`spa_ld_open_aux_vdevs`, spa.c:5583-5598) reads the dir entry and
+    /// calls `spa_load_l2cache`. `zpool status` (C `print_l2cache`,
+    /// zpool_main.c:10433-10450) renders the `cache:` section from it.
+    l2cache: Vec<L2CacheInfo>,
 }
 
 /// One top's scrub/repair semantics (C `dsl_scan_scrub_cb` dispatches the
@@ -804,11 +819,13 @@ mod build;
 pub(crate) mod create;
 mod export;
 mod import;
+mod l2cache;
 mod scan;
 mod spare;
 mod sync;
 mod vdev;
 
+use l2cache::*;
 use spare::*;
 
 use build::*;

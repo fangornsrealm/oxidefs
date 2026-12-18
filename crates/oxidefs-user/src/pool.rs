@@ -819,6 +819,29 @@ pub fn render_pool_status(status: &PoolStatus) -> String {
         }
     }
 
+    // C `zpool status` `cache:` section (zpool_main.c:7262-7278,
+    // `print_l2cache` zpool_main.c:10433): the `l2cache` nvlist array on
+    // the `vdev_tree` root (C `spa_add_l2cache`, spa.c:6746). Each entry
+    // renders at depth 2 with the C cache-state rule (a healthy, registered
+    // cache device is `ONLINE`); the error columns are suppressed (C
+    // suppresses the per-vdev error columns for cache devices,
+    // zpool_main.c:10447).
+    if let Some(arr) = nvroot.get_nvlist_array("l2cache") {
+        if !arr.is_empty() {
+            out.push('\n');
+            out.push_str("\tcache\n");
+            for c in arr {
+                let name = vdev_name(&pool_name, c);
+                let state =
+                    vdev_state_to_name(vdev_stat(c, VS_STATE), vdev_stat(c, VS_AUX));
+                out.push_str(&format!(
+                    "\t  {name:<width$}  {state:<8}\n",
+                    width = namewidth.saturating_sub(2)
+                ));
+            }
+        }
+    }
+
     if let Some(nerr) = config.get_u64("error_count") {
         out.push('\n');
         if nerr == 0 {

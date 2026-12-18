@@ -57,6 +57,30 @@ impl Spa {
             None
         };
 
+        // 1.7b C `spa_sync_iterate_to_convergence` (spa.c:10773-10775):
+        // `spa_sync_aux_dev` for the L2ARC (cache) vdevs — the MOS
+        // `l2cache` object (C `DMU_POOL_L2CACHE`, a `PACKED_NVLIST` named
+        // in the pool dir) is a **separate** pool-dir entry, exactly like
+        // the spares object, committed before the label sync (C's order:
+        // `spa_sync_aux_dev` runs in the convergence loop **before**
+        // `spa_sync_rewrite_vdev_config`'s label/uberblock commit). When
+        // **both** spares and a cache are present the l2cache object is
+        // allocated *after* the spares object, so its `assemble_mos_root`
+        // is the freshest root and takes precedence in the `ub.ub_rootbp`
+        // choice below (it `or`s the spares root, mirroring C's
+        // `spa_sync_aux_dev` convergence — the last pack wins).
+        let l2cache_root: Option<crate::io::blkptr::BlkPtr> = if !self.l2cache.is_empty() {
+            let caches = self
+                .l2cache
+                .iter()
+                .map(|c| (c.path.clone(), c.guid, c.ashift, c.kind.name()))
+                .collect::<Vec<_>>();
+            self.dsl.sync_aux_l2cache(&caches, Txg::from_u64(txg_number))?;
+            Some(self.dsl.assemble_mos_root(Txg::from_u64(txg_number))?)
+        } else {
+            None
+        };
+
         // 1.5 The txg sync callbacks registered for this txg run during
         //     sync, before the identity (config/uberblock) is committed.
         self.txg.lock().run_sync_callbacks();
@@ -120,7 +144,9 @@ impl Spa {
         // C-MOS **after** `dsl.sync` — prefer its root bp (it is
         // `last_mos_root` anyway; the explicit fallback covers the case
         // where `last_mos_root` was not refreshed).
-        let root = spare_root.or_else(|| self.dsl.last_mos_root());
+        let root = l2cache_root
+            .or(spare_root)
+            .or_else(|| self.dsl.last_mos_root());
         if let Some(root) = root {
             ub.ub_rootbp
                 .copy_from_slice(&blkptr_raw_to_bytes(&root.to_raw()));

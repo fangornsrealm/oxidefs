@@ -1264,6 +1264,7 @@ impl Spa {
             fanout_legs,
             scan: None,
             spares: Vec::new(),
+            l2cache: Vec::new(),
         }))
     }
 }

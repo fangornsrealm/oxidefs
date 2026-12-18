@@ -49,6 +49,26 @@ pub(crate) fn cmd_add(name: &str, vdevs: &[String]) -> Result<()> {
             nparity
         );
     }
+    // C `zpool add <pool> cache <dev>` (zpool_vdev.c:1313, `make_leaf_vdev`):
+    // the `cache` keyword names a single-leaf L2ARC vdev, added to the
+    // pool's `spa_l2cache` list (not the vdev tree) — a different path from
+    // `SpaPool::add` (which builds a new top in the vdev table). The cache
+    // device is **not** a data leg, so it gets its own engine verb.
+    if vdevs.first().is_some_and(|v| v == "cache") {
+        if devices.len() != 1 {
+            bail!("invalid vdev specification: 'cache' requires exactly one device");
+        }
+        let root = oxidefs_server::engine::default_root();
+        let path = PathBuf::from(&devices[0]);
+        let mut pool = oxidefs_server::spa_engine::SpaPool::open(&root, name)
+            .map_err(|e| anyhow::anyhow!(engine_err_text(name, "add", &e)))?;
+        pool.add_l2cache(&path)
+            .map_err(|e| anyhow::anyhow!(engine_err_text(name, "add", &e)))?;
+        // `SpaPool::add_l2cache` records the cache device in the registry
+        // (the bridge's bookkeeping), so a *subsequent* `opool status`
+        // re-opens it and renders the `cache:` section.
+        return Ok(());
+    }
     let root = oxidefs_server::engine::default_root();
     let paths: Vec<PathBuf> = devices.iter().map(PathBuf::from).collect();
     let mut pool = oxidefs_server::spa_engine::SpaPool::open(&root, name)
