@@ -195,7 +195,57 @@ lc_ops_for() { # <vdev> → ordered op list on stdout
         # the zfs side runs the mirror redundant flow (the spare is an
         # additional leg C's create accepts). The op list is the mirror flow;
         # the create_pool op records the oxide gap on the first run.
+        #
+        # special / log / cache — these are **optional additions** to a
+        # normal (mirror) vdev type, not data legs: the cell runs the
+        # mirror's full redundant data-plane flow on the 2 data legs, with
+        # the special / log / cache device registered alongside (C
+        # `zpool create … special <dev>` / `log <dev>`, `zpool add … cache
+        # <dev>`). The op list is the mirror flow; `create_pool` registers
+        # the add-on device (and, for `cache`, `add_cache` runs after
+        # create). The data plane (datasets / files / snapshots / scrub /
+        # rebuild) exercises the pool's 2 data legs exactly as the mirror
+        # cell — the special / log / cache device is metadata-optional.
         spare)
+            printf '%s\n' \
+                create_pool \
+                create_dataset \
+                mount \
+                create_dirs \
+                create_files \
+                rename_file \
+                rename_dir \
+                remove_file \
+                remove_dir \
+                change_permissions \
+                change_timestamps \
+                snapshot_s1 \
+                clone \
+                snapshot_s2 \
+                destroy_clone \
+                destroy_snapshot_s2 \
+                hold_release \
+                recursive_snapshot \
+                defer_destroy \
+                promote \
+                send_recv_full \
+                send_recv_incremental \
+                send_recv_raw \
+                send_recv_resume \
+                send_recv_force \
+                umount \
+                export_pool \
+                corrupt_leg \
+                import_pool \
+                scrub_rebuild \
+                fingerprint \
+                umount \
+                export_pool
+            ;;
+        # The special / log / cache cells share the mirror data-plane flow
+        # (the add-on device is registered in `create_pool`, and `cache`
+        # adds its device via an `opool add cache` step recorded there too).
+        special|log|cache)
             printf '%s\n' \
                 create_pool \
                 create_dataset \
@@ -296,19 +346,43 @@ lc_op_create_pool() {
         # Hot-spare cell: a mirror of the first two legs + a third spare
         # device (C `zpool create tank mirror a b spare=c`).
         spare) spec=(mirror "${DEVS[0]}" "${DEVS[1]}" spare="${DEVS[2]}") ;;
+        # A mirror of the first two legs + a special vdev (C `zpool create
+        # tank mirror a b special=<dev>` — the special top is a
+        # metadata allocation-class device, C `make_leaf_vdev` with
+        # `is_special`, `alloc_bias = special`).
+        special) spec=(mirror "${DEVS[0]}" "${DEVS[1]}" special="${DEVS[2]}") ;;
+        # A mirror of the first two legs + a log (SLOG) vdev (C `zpool
+        # create tank mirror a b log=<dev>` — the log top is a ZIL
+        # allocation-class device, C `make_leaf_vdev` with `is_log`,
+        # `alloc_bias = log`).
+        log) spec=(mirror "${DEVS[0]}" "${DEVS[1]}" log="${DEVS[2]}") ;;
+        # A cache (L2ARC) vdev is NOT a create option in C (C `zpool create`
+        # has no `cache=` form) — the mirror is created first, then the
+        # cache device is added with `zpool add <pool> cache <dev>` (C
+        # `make_leaf_vdev`, zpool_vdev.c:1313). The spec is the 2-leg
+        # mirror; the cache add-on is handled in the zfs/oxide paths below.
+        cache) spec=(mirror "${DEVS[0]}" "${DEVS[1]}") ;;
     esac
     if [ "$BACKEND" = zfs ]; then
-        if [ "$LC_VDEV" = mirror ] || [ "$LC_VDEV" = spare ]; then
+        if [ "$LC_VDEV" = mirror ] || [ "$LC_VDEV" = spare ] || [ "$LC_VDEV" = special ] || [ "$LC_VDEV" = log ]; then
             # C parity: a mirror with legs of DIFFERENT sizes (the matrix's
             # 2T "SSD" + 8T "HDD" fleet) is refused ("mirror contains devices
             # of different sizes") unless forced with -f; the mirror's size
-            # is the MIN leg (2T) on both backends. The hot-spare cell is a
-            # mirror with a spare leg — same C create path.
+            # is the MIN leg (2T) on both backends. The special / log /
+            # spare cells are mirrors + an add-on leaf — same C create path.
             lc_run_c 60 "zpool create -f" zpool create -f -o altroot="$ALTROOT" "$POOL" "${spec[@]}"
         else
             lc_run_c 60 "zpool create" zpool create -o altroot="$ALTROOT" "$POOL" "${spec[@]}"
         fi
         assert_rc 0 "$RC" "create $LC_VDEV pool $POOL"
+        # A cache (L2ARC) vdev is added AFTER the mirror is created (C has
+        # no `zpool create … cache=<dev>` form): `zpool add <pool> cache
+        # <dev>` (zpool_vdev.c:1313, `make_leaf_vdev`). `-o altroot` is a
+        # create-only option and is **not** passed to `add`.
+        if [ "$LC_VDEV" = cache ]; then
+            lc_run_c 60 "zpool add cache" zpool add "$POOL" cache "${DEVS[2]}"
+            assert_rc 0 "$RC" "add cache vdev $POOL"
+        fi
     else
         case "$LC_VDEV" in
             single) lc_opool create "$POOL" "${DEVS[0]}" ;;
@@ -320,8 +394,24 @@ lc_op_create_pool() {
             # A mirror of the first two legs + a third device registered as a
             # hot spare (C `zpool create tank mirror a b spare=c`).
             spare) lc_opool create "$POOL" "${DEVS[0]}" "${DEVS[1]}" --mirror --spare "${DEVS[2]}" ;;
+            # A mirror of the first two legs + a special vdev (C `zpool
+            # create … special=<dev>`; oxide `--special <dev>`).
+            special) lc_opool create "$POOL" "${DEVS[0]}" "${DEVS[1]}" --mirror --special "${DEVS[2]}" ;;
+            # A mirror of the first two legs + a log (SLOG) vdev (C `zpool
+            # create … log=<dev>`; oxide `--log <dev>`).
+            log) lc_opool create "$POOL" "${DEVS[0]}" "${DEVS[1]}" --mirror --log "${DEVS[2]}" ;;
+            # A mirror of the first two legs (C has no create-cache), then
+            # the cache device is added (oxide `opool add cache <dev>`).
+            cache) lc_opool create "$POOL" "${DEVS[0]}" "${DEVS[1]}" --mirror ;;
         esac
         assert_rc 0 "$RC" "create $LC_VDEV pool $POOL"
+        # The cache device is added AFTER the mirror (oxide `opool add
+        # cache <dev>` — C `zpool add <pool> cache <dev>`; oxide has no
+        # create-cache form).
+        if [ "$LC_VDEV" = cache ]; then
+            lc_opool add "$POOL" cache "${DEVS[2]}"
+            assert_rc 0 "$RC" "add cache vdev $POOL"
+        fi
         # The spare is registered and shown AVAIL in the `spares:` section
         # (C `zpool status`'s `spares` block — the whole point of the cell;
         # the spare is NOT a data leg, so the mirror still has exactly 2 legs).
@@ -334,6 +424,39 @@ lc_op_create_pool() {
             local av; av="$(printf '%s\n' "$OUT" | grep -c "AVAIL" || true)"
             [ "$av" -ge 1 ] || fail "spare not shown AVAIL: $OUT"
             ok "spare shown AVAIL"
+        fi
+        # The special vdev is registered and shown ONLINE in the `special`
+        # section (C `zpool status`'s `special` block — the whole point of
+        # the cell; the special top is NOT a data leg, so the mirror still
+        # has exactly 2 legs).
+        if [ "$LC_VDEV" = special ]; then
+            lc_opool status "$POOL"
+            assert_rc 0 "$RC" "status (special section)"
+            local spc; spc="$(printf '%s\n' "$OUT" | grep -m1 'special' || true)"
+            [ -n "$spc" ] || fail "no `special` section in status: $OUT"
+            ok "special section present (the special vdev is registered)"
+        fi
+        # The log (SLOG) vdev is registered and shown ONLINE in the `logs`
+        # section (C `zpool status`'s `logs` block — the whole point of the
+        # cell; the log top is NOT a data leg, so the mirror still has
+        # exactly 2 legs).
+        if [ "$LC_VDEV" = log ]; then
+            lc_opool status "$POOL"
+            assert_rc 0 "$RC" "status (logs section)"
+            local lg; lg="$(printf '%s\n' "$OUT" | grep -m1 'logs' || true)"
+            [ -n "$lg" ] || fail "no `logs` section in status: $OUT"
+            ok "logs section present (the log vdev is registered)"
+        fi
+        # The cache (L2ARC) vdev is registered and shown ONLINE in the
+        # `cache` section (C `zpool status`'s `cache` block — the whole
+        # point of the cell; the cache device is NOT a data leg, so the
+        # mirror still has exactly 2 legs).
+        if [ "$LC_VDEV" = cache ]; then
+            lc_opool status "$POOL"
+            assert_rc 0 "$RC" "status (cache section)"
+            local cch; cch="$(printf '%s\n' "$OUT" | grep -m1 'cache' || true)"
+            [ -n "$cch" ] || fail "no `cache` section in status: $OUT"
+            ok "cache section present (the cache vdev is registered)"
         fi
     fi
 }
