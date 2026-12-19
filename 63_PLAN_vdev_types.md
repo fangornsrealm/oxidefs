@@ -82,6 +82,16 @@
 > rendering is VDEV-7; (d) `indirect` refuses EOPNOTSUPP
 > (`import_indirect_refuses_with_enotsup`); (e) `top` refuses EINVAL
 > (`import_top_is_invalid_argument`).
+>
+> **Superseded (2026-12-18):** the "no CLI surface" refusal position for
+> `log`/`l2cache` has moved — the engine now *implements* SLOG/L2ARC aux
+> vdevs: `opool create --log <dev>` is a real `SpaPool::create_log`
+> (15.38, C-faithful durable log top + labels), and `opool add <pool>
+> cache <dev>` is a real `Spa::register_l2cache` (15.39, C `spa_l2cache`
+> MOS object; `opool create --cache` still refuses with C's "invalid
+> option" text — the C create surface has no `-c`). The
+> `log`/`l2cache` *type-string* import refusals (b)/(e) and the
+> `indirect` refusal (d) remain valid as implemented.
 
 **Phase goal / scope**
 - **Implement** (C has full ops in the fork): `raidz` (parity 1–3),
@@ -117,11 +127,11 @@
 | `file` | `vdev_file_ops` | implemented (`vdev/file.rs`) | done |
 | `missing` | `vdev_missing.c:47` open pretends success (psize=0); `:71-73` io_start → ENOTSUP; ops `:86` | placeholder constructors (`vdev/missing.rs`) but **dead** — dispatch (`vdev/mod.rs:505-518`) opens them as `Offline`+Ok; `build_node` (`spa/mod.rs:1276-1282`) maps them to `new_disk` (leaf match only, L1271-1274) | tighten (VDEV-1) |
 | `hole` | `vdev_hole_ops` (`vdev_missing.c:109`, shares missing open/io) | as `missing` | tighten (VDEV-1) |
-| `raidz` | `vdev_raidz.c` (5522 L: open `:2167`, io_start `:2660`, io_done `:3813`, state_change `:3974`, xlate `:4041`, init `:5308`, nparity `:5469`, ndisks `:5476`, ops `:5481`); math `vdev_raidz_math.c` (663 L) + `vdev_raidz_math_scalar.c` (338 L); headers `include/sys/vdev_raidz.h`, `vdev_raidz_impl.h` | dead `vdev/raidz.rs` (ENOSYS stub); dispatch → EOPNOTSUPP; CLI `--raidz --parity` **accepted but ignored** on the engine path — **superseded (2026-11-16):** RAID-Z implemented (95 P1.49 ✅; V-D4 gang parity reconstruction + V-D6 per-top metaslabs remain deferred) | implement (VDEV-2) |
-| `draid` | `vdev_draid.c` (2853 L: psize_to_asize `:583`, asize_to_psize `:604`, map_alloc `:1109`, missing `:1205`, open `:1525`, metaslab_init `:1648`, state_change `:2096`, init `:2224`, ops `:2336`); config keys `draid_ndata/nspares/ngroups` (`zfs.h:909-911`, parsed `vdev_draid.c:2215-2251`); header `include/sys/vdev_draid.h` (`draid_map_t` `:60`, `vdev_draid_config_t` `:84`, static map table API `vdev_draid_lookup_map` `:90`) | dead `vdev/draid.rs` (ENOSYS stub) | implement (VDEV-3) |
-| `dspare` | `vdev_draid_spare_ops` (`vdev_draid.c:2829`); fixed at create, non-removable (`vdev_removal.c:58-59` comment) | dead `vdev/draid.rs` `draid_spare_new` (ENOSYS stub) | implement (VDEV-3) |
+| `raidz` | `vdev_raidz.c` (5522 L: open `:2167`, io_start `:2660`, io_done `:3813`, state_change `:3974`, xlate `:4041`, init `:5308`, nparity `:5469`, ndisks `:5476`, ops `:5481`); math `vdev_raidz_math.c` (663 L) + `vdev_raidz_math_scalar.c` (338 L); headers `include/sys/vdev_raidz.h`, `vdev_raidz_impl.h` | dead `vdev/raidz.rs` (ENOSYS stub); dispatch → EOPNOTSUPP; CLI `--raidz --parity` **accepted but ignored** on the engine path — **superseded (2026-11-16):** RAID-Z implemented (95 P1.49 ✅) — **superseded (2026-12-18):** V-D4 gang parity reconstruction is now implemented and wired — `RaidzExecutor` (`spa/executor.rs`) is the live read/write/scrub path (`spa/build.rs:109,155`): read-on-missing reconstructs from parity (`executor.rs:810-888`, `reconstruct` `:717/:872`), combrec `recover_read` (`:752+`), and `scrub_repair` writes reconstructed columns back; tests `executor.rs:2047–2400` + the `lifecycle` raidz1/2/3 cells. **V-D6 per-top metaslab groups remain deferred** (single-pool `MetaslabGroup`; per-top counts are persisted for special/log tops — see 95 P3.3) | implement (VDEV-2) ✅ |
+| `draid` | `vdev_draid.c` (2853 L: psize_to_asize `:583`, asize_to_psize `:604`, map_alloc `:1109`, missing `:1205`, open `:1525`, metaslab_init `:1648`, state_change `:2096`, init `:2224`, ops `:2336`); config keys `draid_ndata/nspares/ngroups` (`zfs.h:909-911`, parsed `vdev_draid.c:2215-2251`); header `include/sys/vdev_draid.h` (`draid_map_t` `:60`, `vdev_draid_config_t` `:84`, static map table API `vdev_draid_lookup_map` `:90`) | **done (2026-12-18):** real implementation — `vdev/draid.rs` (`draid_new`/`draid_open` + C-init gates, `state_change`, asize↔psize) + `DraidExecutor` in `spa/executor.rs` (read + parity reconstruction `draid1/2_reconstructs_*_failed_data_leg*`, full-width parity write, `scrub_repair`), wired in `spa/build.rs`; `opool create --draid --parity N`; draid1/2/3 all in the `tests/parity/lifecycle` cells (15.21–15.27); the Zio-DAG `draid_io_start` arm stays `NotSupported` (unused path); group expansion out (VDEV-3b) | implement (VDEV-3) ✅ |
+| `dspare` | `vdev_draid_spare_ops` (`vdev_draid.c:2829`); fixed at create, non-removable (`vdev_removal.c:58-59` comment) | **done (2026-12-18):** `draid_spare_new`/`draid_spare_open` (mirror-alias open, requires 1 child; tests `dspare_kind_name`/`dspare_open_requires_one_child`) live in dispatch; **fault-activation is implemented** — the C `vdev_draid_spare_io_start` WRITE → `vdev_draid_spare_get_child` path: on a draid group's data-leg failure `DraidExecutor::read` reconstructs the column from parity and restores it to the group's spare-capacity leg (`DraidConfig::spare_leg`/`spare_offset` `vdev/draid_types.rs:577-604`, `DraidExecutor::repair_to_spare` `spa/executor.rs:1351`, wired `spa/executor.rs:1509+`; state `spare_is_active`/`spare_groups`). Tests `draid1_dspare_auto_replaces_a_failed_data_leg` + `draid_spare_leg_is_distinct`; draid suite (50) green. **Still out:** the read-from-spare (second-failure) half + group expansion (VDEV-3b tail; needs the sequential-resilver/DTL machinery — see §2.3 status) | implement (VDEV-3) ✅ (core) |
 | `replacing` | ops = **mirror alias** (`vdev_mirror.c:997` `vdev_replacing_ops`); created by `spa_vdev_attach` replace path (`spa.c:8361-8390`); DTL seeded `vdev_dtl_dirty(newvd, DTL_MISSING, TXG_INITIAL, …)` (`spa.c:8476`); completed via `dsl_scan_restart_resilver` (`spa.c:8522`) or Klaras `vdev_rebuild` (`:8514`, `vdev_rebuild.c:1028`); top-replace guid preservation (`vdev.c:1482-1490`) | `VdevKind::Replacing` exists, unused; dispatch → EOPNOTSUPP — **superseded (2026-11-16):** the replace *verb* is done (attach+detach composition, 95 P2.24 ✅; top-replace guid preservation + DTL display added 2026-11-16); **superseded (2026-11-17):** the `replacing` config node now imports/emits/renders as a mirror alias (K7-6 — `Vdev::new_replacing`, dispatch arms join `Mirror`, `build_node` constructs it, out of the refused set; tests `vdev_replacing_node_imports_as_a_mirror_alias` + `build_node_replacing_constructs_and_opens`) — **superseded (2026-11-17):** the emission side is done too — attach/replace emit the `replacing` node, complete via a per-txg RESILVER, and re-import mid-window resumes the scan (`Spa::resume_resilver`; §2.4, 95 P1.48 done) | implement (VDEV-4, with K7-5) |
-| `spare` | ops = **mirror alias** (`vdev_mirror.c:1023` `vdev_spare_ops`); spare list `spa->spa_spares` (`spa.c:2477-2686`); rules at attach: no double spares → EEXIST, spare↔spare only (`spa.c:8327-8390`); activate `spa_spare_activate` (`spa.c:8478`); history "spare in … for …" (`spa.c:8544-8551`) | `VdevKind::Spare` exists, unused; dispatch → EOPNOTSUPP | implement (VDEV-5) |
+| `spare` | ops = **mirror alias** (`vdev_mirror.c:1023` `vdev_spare_ops`); spare list `spa->spa_spares` (`spa.c:2477-2686`); rules at attach: no double spares → EEXIST, spare↔spare only (`spa.c:8327-8390`); activate `spa_spare_activate` (`spa.c:8478`); history "spare in … for …" (`spa.c:8544-8551`) | **done (2026-12-18, 15.30):** `Spa::spares` (`spa/mod.rs:246`) + `spa/spare.rs` — `Spa::register_spare` (dup/in-use checks, C `vdev_label_write_aux` spare label, `spa_add_spares` `spares` nvlist on the vdev_tree root) and `Spa::activate_spare` (C `spa_spare_activate`) driving `vdev_replace`; CLI `opool create --spare DEV` + `opool replace <pool> <old> <spare>` (spare-named target routes to activation, `spa_engine.rs:1515-1535`); `spares:` section in `status -v` (`oxidefs-user/pool.rs:796-820`); `spare_open` live in dispatch (mirror alias); the `lifecycle` `spare` cell covers create/register/status/replace-in. Remaining gap: z2ox import of a C-built spare pool (lifecycle GAP `oxide-import-c-spare`) | implement (VDEV-5) ✅ |
 | `log` | **no ops anywhere** (grep-verified); SLOG = disk-typed vdev + `is_log` property (`vdev.c:875-880`); embedded slog metaslabs `vdev_log_mg` (`vdev.c:71`, `:306-316`, `:1182`); type string `zfs.h:925` | dispatch → EOPNOTSUPP (wrong errno); CLI `--log` accepted-but-ignored | parity-refuse (VDEV-6) |
 | `l2cache` | **no ops anywhere**; L2ARC = disk-typed vdev + `isl2cache` (`vdev.c:1220`, `VDEV_ALLOC_L2CACHE` `spa.c:2626`); type string `zfs.h:926` | dispatch → EOPNOTSUPP; CLI `--cache` accepted-but-ignored | parity-refuse (VDEV-6) |
 | `indirect` | full subsystem: `vdev_indirect.c` (1926 L: open `:951`, io_start `:1299`, remap `:1060`, condense `:393`), `vdev_indirect_mapping.c` (620 L), `vdev_indirect_births.c` (229 L); import load `spa.c:5149` (`spa_ld_open_indirect_vdev_metadata`) + `:6072-6080`; the **`zpool remove`** engine (`vdev_removal.c:65-81`, `:1647` CLI) | `VdevKind::Indirect` exists, unused; dispatch → EOPNOTSUPP | parity-refuse (VDEV-6) — subsystem is future work |
@@ -270,6 +280,16 @@ repo*, and the acceptance test that must exist when it's done.
 `SpaPool::create_raidz` + `opool create --raidz --parity 1-3` + `status -v`
 raidz labels. Deferred per 95 P1.49: V-D4 gang parity reconstruction,
 V-D6 per-top metaslabs.
+**Status (2026-12-18):** **V-D4 (gang parity reconstruction) now done and
+wired** — `RaidzExecutor` (`spa/executor.rs`) is the live raidz
+read/write/scrub path (`spa/build.rs:109,155`): read-on-missing
+reconstructs from parity (`:810-888`, `reconstruct` `:717/:872`, combrec
+`recover_read` `:752+`), `scrub_repair` (`:767`) writes the reconstructed
+columns back; tests at `executor.rs:2047–2400` (+ the draid reconstruction
+tests `draid1/2_reconstructs_*_failed_data_leg*` `:2407/:2445`), and the
+`lifecycle` raidz1/2/3 cells drive the full path. Still deferred: **V-D6
+per-top metaslab groups** (single-pool `MetaslabGroup` remains the live
+allocator).
 
 - **C reference:** `vdev_raidz.c` (5522 L) — `vdev_raidz_map_alloc` :612
   (+ `_write` :497, `_read` :584), `vdev_raidz_open` :2167,
@@ -336,6 +356,43 @@ V-D6 per-top metaslabs.
 
 ### 2.3 VDEV-3 — DRAID + dspare
 
+**Status (2026-12-18):** ✅ done (95 P2.29) — `draid_types.rs` (the full
+254-map table, `lookup_map` self-verified, C `vdev_draid_lookup_map`/
+`generate_perms`), `vdev/draid.rs` (open gates, asize↔psize,
+`state_change`), and the `DraidExecutor` data plane in `spa/executor.rs`
+(map_alloc read/write, parity reconstruction, `scrub_repair`), wired in
+`spa/build.rs`; `opool create --draid --parity 1-3`; draid1/2/3
+`lifecycle` cells green (create/write/scrub-repair/destroy; 15.21–15.27,
+incl. the draid1/2/3 interop pins against the Klaras 2.4.5 binary).
+
+**dspare auto-replacement (VDEV-3b) — implemented 2026-12-18 (engine
+data-plane, the plan's acceptance (d) "dspare replaces a failed child"):**
+when a draid group's *data* leg faults, `DraidExecutor::read` reconstructs
+that column from parity (as before) **and restores it to the group's
+spare-capacity leg** — the C `vdev_draid_spare_io_start` WRITE →
+`vdev_draid_spare_get_child` path (the spare leg is the permutation's tail,
+`(children-1)-spare_id`; the column sits at the group's row offset, the
+same as the data/parity legs). The resolution primitives are
+`DraidConfig::spare_leg`/`spare_offset` (C `vdev_draid_spare_get_child` +
+`vdev_draid_spare_io_start`) in `vdev/draid_types.rs:577-604`; the
+activation is `DraidExecutor::repair_to_spare`
+(`spa/executor.rs:1351`) wired into `DraidExecutor::read`
+(`spa/executor.rs:1509+`); the activation state is `spare_is_active`/
+`spare_groups`. Parity loss remains unrecoverable (C `vdev_raidz`
+semantics — no spare holds a parity replica). Tests:
+`draid1_dspare_auto_replaces_a_failed_data_leg` +
+`draid_spare_leg_is_distinct` (`spa/executor.rs:2610+`); the full draid
+suite (50 tests) is green.
+
+**Still out (group expansion / VDEV-3b tail):** the *read-from-spare* half
+(C `vdev_draid_spare_io_start` READ + `vdev_draid_need_resilver` — after the
+spare absorbs a column, a *second* failure in the same group is served from
+the spare) requires the per-txg sequential-resilver + DTL-driven read
+routing that is absent in this port (`mirror_child_missing` is a `false`
+stub, the live read path has no DTL consultation); and the group-expansion
+(reflow) the C layout supports. Both are the remaining VDEV-3b tail, not
+the fault→auto-replace core this section tracks.
+
 - **C reference:** `vdev_draid.c` (2853 L) — `vdev_draid_generate_perms`
   :476, `vdev_draid_lookup_map` :545 (static table),
   `vdev_draid_psize_to_asize` :583 / `asize_to_psize` :604,
@@ -348,8 +405,10 @@ V-D6 per-top metaslabs.
   `vdev_draid_spare_ops` :2829; `include/sys/vdev_draid.h`
   (`draid_map_t` :60, `vdev_draid_config_t` :84, `VDEV_DRAID_MAX_MAPS`
   254, lookup API :90-91).
-- **State today:** `VdevKind::{Draid,Dspare}` + dead `vdev/draid.rs`;
-  no draid types anywhere in the Rust tree.
+- **State today:** (stale — superseded by the 2026-12-18 status above: a real
+`vdev/draid.rs` + `draid_types.rs` + `DraidExecutor` are live, incl. the
+dspare fault-activation core) — was: `VdevKind::{Draid,Dspare}` + dead
+  `vdev/draid.rs`; no draid types anywhere in the Rust tree.
 - **Where:**
   - new `oxidefs/crates/oxidefs-zfs/src/vdev/draid_types.rs` — port of
     `include/sys/vdev_draid.h` (map table entry, config struct, the
@@ -383,6 +442,15 @@ V-D6 per-top metaslabs.
   draid parent); (e) B→A import of the draid pool by OpenZFS.
 
 ### 2.4 VDEV-4 — `zpool replace` (the `replacing` vdev), coordinated with K7-5
+
+**Status (2026-12-18): ✅ done (95 P1.44/P2.30)** — verified against the
+code: `Spa::vdev_replace` (`spa/vdev.rs:862`) with the DTL seed, top-replace
+guid handoff (`orig_guid`), and the re-import pins below; the `replacing`
+node is emitted mid-window and re-imported as the C mirror-alias;
+`Spa::resume_resilver` (`spa/vdev.rs:1253`) + the `pending_resilver`
+registry flag cover the drop-and-reimport-before-settle case;
+`opool replace` + `SpaPool::replace` (spare-named targets route to
+`activate_spare`) round out the surface.
 
 **Status (2026-11-16):** base done (95 P2.24 ✅) — `Spa::vdev_replace`
 (`crates/oxidefs-zfs/src/spa/vdev.rs`: single-disk top = attach+detach
@@ -493,6 +561,28 @@ acceptance pins only the top-replace case.
 exists (95 P2.24 ✅, the non-spare attach form), but there is still no
 spare list, no spare activation ("spare in"), and no `spares:` config
 section.
+**Status (2026-12-18): ✅ done (95 P2.31)** — 15.30 landed the full
+surface: `Spa::spares` + `spa/spare.rs` (`register_spare` with the
+double-spare/in-use guards, C `vdev_label_write_aux` spare label,
+`spa_add_spares` `spares` nvlist on the vdev_tree root; `activate_spare`
+= C `spa_spare_activate`, driving `Spa::vdev_replace`), the `spare` kind
+live in dispatch (mirror-alias open), `spares:` section in `status -v`
+(`oxidefs-user/pool.rs:796-820`), and the CLI (`opool create --spare
+DEV` registration; `opool replace <pool> <old> <spare>` = spare-in,
+`spa_engine.rs:1515-1535`). The `lifecycle` `spare` cell exercises
+create/register/status/replace-in. The **spare-in activation path was
+re-verified + fixed** 2026-12-18: a registered hot spare of *this* pool
+is now exempt from `vdev_replace`'s "carries a pool label"
+(→ `AlreadyExists`) check — the C `spa_spare_activate` path never runs
+the `vdev_inuse` check, and the SPARE label `register_spare` wrote IS
+the device's own membership (`spa/vdev.rs` single-disk + mirror arms,
+`is_registered_spare` via `Arc::ptr_eq`); test
+`vdev_replace_spare_in_activates_a_registered_spare`
+(`spa/tests/vdev.rs`) pins the full flow (register → replace →
+`replacing` window → resilver → spare is the top, pool identity kept,
+dataset survives). Remaining gap: z2ox import of a C-built spare pool
+(lifecycle GAP `oxide-import-c-spare`) — the A→B import side is the only
+open leg.
 
 - **C reference:** spare ops = mirror alias (`vdev_mirror.c:1023`);
   spare list plumbing `spa.c:2477-2686` (`spa_load_spares`,
@@ -506,7 +596,9 @@ section.
   generate emits `spares:`/`l2cache:` sections); `is_spare` property
   (`zfs.h:825`); CLI `zpool attach <pool> <spare_guid>` (replacing=B_FALSE
   path with a spare guid, `zpool_main.c:7731`).
-- **State today:** `VdevKind::Spare` + `VdevAux::Spared` (mod.rs:197) +
+- **State today:** (stale — see the 2026-12-18 status above: the spare list,
+  activation, `spares:` config, and CLI are all live now) —
+  `VdevKind::Spare` + `VdevAux::Spared` (mod.rs:197) +
   dead `refused.rs` spare arm; no spare list, no `spa_spares` equivalent,
   no `opool attach`.
 - **Where:** `oxidefs/crates/oxidefs-zfs/src/vdev/spare.rs` (new — ops =
@@ -598,6 +690,18 @@ renders `  <nicenum> unreplicated` (tests `dtl_leaf_shows_unreplicated` /
 `dtl_leaf_absent_when_empty_or_zero`, `pool.rs`). Pending: the 11-state set
 + REPLACING display (K7-6); byte-exact C-text parity pending a C fixture
 (VDEV-8/P12).
+**Status (2026-12-18):** the pending list is now nearly empty — verified:
+the **`replacing` display is done** (K7-6 landed; `replacing` node renders
+as `replacing-<id>`, tests `vdev_name_replacing_node_is_type_id` /
+`render_pool_status_replacing_top`, `oxidefs-user/pool.rs:1000/:1017`);
+the **7-state set + the RESILVERING/REPAIRING overlays** are the correct
+C parity (C 2.4.4 does not have these as `vdev_state_t` values — the
+overlays at `pool.rs:430-448` match C's `zpool status` rendering, tests
+`k78_leaf_overlay_resilvering/repairing`); the **spares:/logs:/cache:
+sections render** (`pool.rs:796-820/:775-792/:822-849`) plus a `special:`
+section (`:753-773`, 15.31–15.37); **raidz/draid labels render**
+(`pool.rs:352-354`, `raidz<nparity>` / `draid<nparity>`). Remaining:
+only the byte-exact C-text parity fixture (VDEV-8/P12).
 
 - **C reference:** `zpool status -v` layout for composite vdevs
   (`raidz-N-M`, `draid` with children, `replacing`, `spare:` section,
@@ -628,13 +732,50 @@ renders `  <nicenum> unreplicated` (tests `dtl_leaf_shows_unreplicated` /
 **Status (2026-11-16):** partial (95 P2.33) — P07–P09 legs + pre-P10
 interop legs exist (the P07 oxide gate is green since 2026-10-16, 95 P1.46);
 P10–P13 pending.
+**Status (2026-12-18):** ✅ **P10–P13 drivers exist and the oxide gate is
+green** (verified against code + a live oxide run of all four, 2026-12-18):
+`p10_raidz.sh` (raidz-1/raidz-2 create + `status -v` raidz labels +
+write/md5), `p11_draid.sh` (draid1 + registered hot spare + `spares:`
+section + write/md5), `p12_replace_spare.sh` (single+spare create, the
+spare-in `replace` + `wait`, `spares:` AVAIL→INUSE, old leg gone, md5
+intact), `p13_refusals.sh` (`create --log` on raidz + `create --cache`
+refused with the byte-pinned text; the import-refusal half cross-references
+the engine tests `import_refused_kinds_construct_and_refuse_with_einvalid`
+/ `import_indirect_refuses_with_enotsup` / `import_top_is_invalid_argument`
+— all three pass). `run.sh` registers P10–P13 on **both** branches (zfs
+after P09 ~L178; oxide after P09 ~L235): oxide is `run_d` (all four
+pass), zfs is `run_x` (the draid/dspare-activation + B→A interop legs
+self-SKIP). Known, documented gaps (NOT a driver red — recorded as a NOTE
+line inside each driver): `oxide-import-raidz-large-legs` (a raidz/draid
+pool with legs >24 MiB fails `SpaPool::open` after a dataset create+sync;
+the P10 oxide gate is at 24M, P11 at 56M — the draid minimum workable leg),
+`oxide-scrub-raidz-repair` (raidz scrub-repair end-to-end not yet verified),
+`oxide-draid-dspare-activation` (**engine half RESOLVED 2026-12-18** — the
+dspare fault-activation core is implemented: on a draid group's data-leg
+failure the column is reconstructed from parity and restored to the group's
+spare-capacity leg, `DraidExecutor::repair_to_spare` +
+`draid1_dspare_auto_replaces_a_failed_data_leg`; see §2.3) — the *remaining*
+gap is the CLI/parity leg: the P11 oxide gate drives draid + a **hot spare**
+(`--spare`), not `--draid-spares`, so the distributed-spare create+fault
+parity leg is not yet exercised end-to-end (and the read-from-spare
+second-failure half is still out — §2.3 "Still out"). The
+legacy `create_rejects_log_flag`/`create_rejects_cache_flag` tests are fixed
+(`create_rejects_log_on_raidz` / `create_rejects_cache_flag` against the
+current `CreateArgs`; the `opool` suite compiles + passes).
 
-- **Where:** `oxidefs/tests/parity/` — `p10_raidz.sh`, `p11_draid.sh`,
-  `p12_replace_spare.sh`, `p13_refusals.sh` + `lib.sh` helpers (raidz/draid
-  device setup, corruption via `dd`), `run.sh`/`Makefile` registration;
-  fixtures under `tests/parity/fixtures/` (raidz vectors from the C
-  oracle, status text fixtures, C usage-error text); definitions added to
-  `03_PLAN_integration_test_harness.md` §2 (P10–P13 rows).
+- **Where (done 2026-12-18):** `oxidefs/tests/parity/` — `p10_raidz.sh`,
+  `p11_draid.sh`, `p12_replace_spare.sh`, `p13_refusals.sh` (all present),
+  reusing `lib.sh` helpers (`run_cmd`/`assert_rc`/`assert_contains`/
+  `pool_file_md5`/`corrupt_leg`); `run.sh` registers P10–P13 on both
+  branches (zfs after P09, oxide after P09). The zfs branch drives the full
+  C flow (loop devices + `zpool create` + `zpool scrub -w` + `zpool
+  replace -w`); the oxide branch drives the engine gate (24M raidz legs /
+  56M draid legs / 32M single-disk). ⚠️ the d10/p08/p09 canonical ZPL
+  pattern is a single `ofs fs format` (C `zfs create` + first mount) —
+  the `ofs create` + `fs format` double-create on a draid pool with a
+  registered hot spare silently no-ops subsequent `fs create` (a CLI-surface
+  bug, see the NOTE in `p11_draid.sh`); P11 uses the canonical single
+  `fs format`.
 - **Drivers:**
   - **P10 RAID-Z:** create `raidz` (3 disks) and `raidz-2` (4 disks);
     `status -v`; write + md5; corrupt a data leg → scrub (K7) repairs from
@@ -668,9 +809,9 @@ Every work item traces to one of these gaps. "Where" is the file/module in
 | V-D1 | **Honest import dispatch** — C `vdev_alloc` EINVAL on unknown type (`vdev.c:822-841`) | `build_node` `_ => new_disk` fallback (`spa/mod.rs:1281`) — silent misparse | `oxidefs/crates/oxidefs-zfs/src/spa/mod.rs` + `src/vdev/mod.rs` (VDEV-1) | **everything** — the data-integrity line; gates honest P10–P13 |
 | V-D2 | **Error-errno parity** — EINVAL at import, ENOTSUP on missing/hole I/O (`vdev_missing.c:71`) | `NotSupported`→EOPNOTSUPP (`oxidefs-core/src/error.rs:218`); unknown→Corrupt (EIO) | `oxidefs-core/src/error.rs` + `oxidefs-zfs/src/io/error.rs` (VDEV-1) | VDEV-1 acceptance, P13 |
 | V-D3 | **RAID-Z parity math** — `vdev_raidz_math_scalar.c` (338 L) + `vdev_raidz_xlate` (`vdev_raidz.c:4041`) | absent | new `oxidefs-zfs/src/vdev/raidz_math.rs` (+ C-oracle vectors, `tests/oracle/blkptr_f4_golden.c` pattern) (VDEV-2) | VDEV-2, VDEV-3 (draid rows reuse it) |
-| V-D4 | **RAID-Z row/gang I/O on the Zio DAG** — `vdev_raidz_map_alloc` (`:612`), read_row/read_phys_cols (`:2509/:2592`), io_done reconstruct (`:3813`) | `io/gang.rs` object model exists; parity reconstruction explicitly deferred (its header comment) | `oxidefs-zfs/src/io/gang.rs` + `src/vdev/raidz.rs` (VDEV-2) | VDEV-2, VDEV-3 |
-| V-D5 | **DRAID types** — `include/sys/vdev_draid.h` (map table, perms, config) | absent | new `oxidefs-zfs/src/vdev/draid_types.rs` (VDEV-3) | VDEV-3 |
-| V-D6 | **Per-top-vdev metaslab groups + init** — C `vdev_raidz_metaslab_init`-adjacent sizing (`vdev_metaslab_set_size`, `vdev.c:2971+`), `vdev_draid_metaslab_init` (`:1648`) | single-pool group (`metaslab/mod.rs:137`, `add_metaslab` :405) | `oxidefs-zfs/src/metaslab/` + the vdev modules (VDEV-2/3) | VDEV-2/3 (allocation on new tops) |
+| V-D4 | **RAID-Z row/gang I/O on the Zio DAG** — `vdev_raidz_map_alloc` (`:612`), read_row/read_phys_cols (`:2509/:2592`), io_done reconstruct (`:3813`) | **done (2026-12-18):** `RaidzExecutor` (`spa/executor.rs`) — row I/O + parity reconstruction (`reconstruct` `:717/:872`, combrec `recover_read`) + `scrub_repair`, wired live in `spa/build.rs` (the `io/gang.rs` DAG path is the superseded substrate) | `oxidefs-zfs/src/spa/executor.rs` (VDEV-2) | VDEV-2 ✅, VDEV-3 ✅ |
+| V-D5 | **DRAID types** — `include/sys/vdev_draid.h` (map table, perms, config) | **done (2026-12-18):** `vdev/draid_types.rs` — full 254-map table, `lookup_map` (C `:545`), perms, self-verify tests | `oxidefs-zfs/src/vdev/draid_types.rs` (VDEV-3) | VDEV-3 ✅ |
+| V-D6 | **Per-top-vdev metaslab groups + init** — C `vdev_raidz_metaslab_init`-adjacent sizing (`vdev_metaslab_set_size`, `vdev.c:2971+`), `vdev_draid_metaslab_init` (`:1648`) | still single-pool group (verified 2026-12-18; per-top `ms_array` counts are persisted for special/log tops, `spa/create.rs:969–1014`, but live allocation runs off one `MetaslabGroup`) | `oxidefs-zfs/src/metaslab/` + the vdev modules (VDEV-2/3) | the special-top routing half of P3.3 (VDEV-2/3 themselves ✅) |
 | V-D7 | **DTL range set** — C `vdev_rebuild_phys_t` + `dsl_scan_need_resilver` (K7-D4; `vdev_rebuild.h`) | counter stub (`vdev/mod.rs:393-409`) | `oxidefs-zfs/src/vdev/mod.rs` (K7-1) | **VDEV-4** (DTL seed `spa.c:8476`), VDEV-7 (unreplicated display) |
 | V-D8 | **guid_sum recompute on topology change** — C walk-up `±=` (`vdev.c:605-611/:654-656`) + top-replace `orig_guid` (`:1482-1490`) | create/import only (`spa/mod.rs:273-282/:674-683`); `orig_guid` field unused | `oxidefs-zfs/src/spa/mod.rs` (VDEV-4/5) | VDEV-4/5 B→A import oracle |
 | V-D9 | **vdev state machine** RESILVERING/REPLACING/REPAIRING + transition table (K7-D5; `vdev_mirror.c:939`) | 8 states (`vdev/mod.rs:150-172`; names `oxidefs-user/src/pool.rs:273-283`) | `oxidefs-zfs/src/vdev/{mod,mirror,replacing}.rs` + `oxidefs-user/src/pool.rs` (K7-1, shared) | VDEV-4/5 status text, P12 |
