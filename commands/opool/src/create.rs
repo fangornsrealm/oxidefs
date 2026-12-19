@@ -507,12 +507,14 @@ mod tests {
         assert!(spec.validate().is_err());
     }
 
-    /// Build a single-disk `CreateArgs` with the given log/cache flags.
+    /// Build a single-disk `CreateArgs` with the given log/cache/special
+    /// aux-dev flags (the 15.30+ surface: log/cache are device paths, and
+    /// draid/spare/special are first-class create options).
     fn create_args<'a>(
         path: &'a String,
         props: &'a [String],
-        log: bool,
-        cache: bool,
+        log: Option<&'a str>,
+        cache: Option<&'a str>,
     ) -> CreateArgs<'a> {
         CreateArgs {
             name: "tank",
@@ -520,10 +522,15 @@ mod tests {
             size: "10M",
             mirror: false,
             raidz: false,
+            draid: false,
             parity: 0,
+            draid_data: None,
+            draid_spares: 0,
+            draid_groups: 1,
             log,
             cache,
             special: None,
+            spare: &[],
             force: false,
             properties: props,
             altroot: None,
@@ -538,27 +545,41 @@ mod tests {
     }
 
     #[test]
-    fn create_rejects_log_flag() {
+    fn create_rejects_log_on_raidz() {
+        // 15.38: `create --log <dev>` is a REAL aux top on single/mirror
+        // pools (SpaPool::create_log) — but C's log top is refused on raidz
+        // by the engine surface (create.rs: "a log vdev cannot be combined
+        // with raidz / draid (not yet supported)").
         let (path, props) = one_path_props();
-        let result = cmd_create(create_args(&path, &props, true, false));
-        assert!(result.is_err(), "create --log must be rejected");
+        let mut args = create_args(&path, &props, Some("/dev/logdev"), None);
+        args.raidz = true;
+        args.parity = 1;
+        let result = cmd_create(args);
+        assert!(result.is_err(), "create --log on raidz must be rejected");
         let msg = format!("{:?}", result.unwrap_err());
-        assert!(msg.contains("--log"), "rejection must name --log: {msg}");
         assert!(
-            msg.contains("not supported"),
-            "rejection must say it is not supported: {msg}"
+            msg.contains("log vdev cannot be combined with raidz"),
+            "rejection must name the log+raidz combination: {msg}"
         );
     }
 
     #[test]
     fn create_rejects_cache_flag() {
+        // C `zpool create` has no cache option — L2ARC is added after pool
+        // creation (`zpool add <name> cache <dev>` → `opool add NAME cache
+        // <dev>`). `opool create --cache` is a surface mismatch and must be
+        // refused (VDEV-6 CLI parity, 2026-10-06).
         let (path, props) = one_path_props();
-        let result = cmd_create(create_args(&path, &props, false, true));
+        let result = cmd_create(create_args(&path, &props, None, Some("/dev/cachedev")));
         assert!(result.is_err(), "create --cache must be rejected");
         let msg = format!("{:?}", result.unwrap_err());
         assert!(
-            msg.contains("--cache"),
+            msg.contains("--cache is not a valid create option"),
             "rejection must name --cache: {msg}"
+        );
+        assert!(
+            msg.contains("opool add NAME cache"),
+            "rejection must point at the add-cache path: {msg}"
         );
     }
 

@@ -1220,16 +1220,25 @@ pub struct DraidExecutor {
     base: u64,
     /// The draid config (group geometry + permutation array).
     config: crate::vdev::draid_types::DraidConfig,
+    /// The set of redundancy groups whose repaired data column has been
+    /// written to the group's spare-capacity leg (C `vdev_draid_spare_io_start`
+    /// activation state). Keyed by the group number; the value is the physical
+    /// leg index whose column was repaired to the spare (so a *second* failure
+    /// in the same group is recoverable — the read consults the spare for that
+    /// column instead of re-reconstructing, C `vdev_draid_spare_get_child`).
+    spare: std::sync::Mutex<alloc::collections::BTreeMap<u64, u64>>,
 }
 
 impl core::fmt::Debug for DraidExecutor {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let nspare = self.spare.lock().unwrap().len();
         f.debug_struct("DraidExecutor")
             .field("leaves", &self.leaves.len())
             .field("ndata", &self.config.ndata)
             .field("nparity", &self.config.nparity)
             .field("nspares", &self.config.nspares)
             .field("ngroups", &self.config.ngroups)
+            .field("spare_active_groups", &nspare)
             .finish()
     }
 }
@@ -1260,7 +1269,98 @@ impl DraidExecutor {
             ashift,
             base,
             config,
+            spare: std::sync::Mutex::new(alloc::collections::BTreeMap::new()),
         })
+    }
+
+    /// The set of groups whose repaired column has been written to the
+    /// spare-capacity leg (C `vdev_draid_spare_io_start` activation state).
+    #[must_use]
+    pub fn spare_groups(&self) -> alloc::collections::BTreeMap<u64, u64> {
+        self.spare.lock().unwrap().clone()
+    }
+
+    /// Whether a redundant group's repaired column has been written to its
+    /// spare-capacity leg (C `vdev_draid_spare_io_start` activation state).
+    #[must_use]
+    pub fn spare_is_active(&self, group: u64) -> bool {
+        self.spare.lock().unwrap().contains_key(&group)
+    }
+
+    /// The physical spare-capacity leg for the group at `offset`
+    /// (C `vdev_draid_spare_get_child`), or `None` when `nspares == 0`.
+    #[must_use]
+    pub fn spare_leg(&self, offset: u64) -> Option<usize> {
+        self.config.spare_leg(offset).map(|l| l as usize)
+    }
+
+    /// The leg-relative offset of the group's row on the spare leg (C
+    /// `vdev_draid_spare_io_start`: the spare mirrors the data/parity row
+    /// offset).
+    #[must_use]
+    pub fn spare_offset(&self, offset: u64) -> Option<u64> {
+        self.config.spare_offset(offset, self.ashift as u64)
+    }
+
+    /// The per-window `(leg, offset, size)` for the group at `offset`
+    /// (C `vdev_draid_map_alloc_row`). Windows `0..nparity` are parity,
+    /// `nparity..groupwidth` are data.
+    #[must_use]
+    pub fn columns(&self, offset: u64, psize: u64) -> Option<Vec<(usize, u64, u64)>> {
+        let layouts = self.map_alloc(offset, psize)?;
+        let mut out = Vec::new();
+        for l in &layouts {
+            for c in &l.cols {
+                out.push((c.devidx, c.offset, c.size));
+            }
+        }
+        Some(out)
+    }
+
+    /// Auto-replacement (C `vdev_draid_spare_io_start` WRITE +
+    /// `vdev_draid_spare_get_child`): when a group's data leg faults
+    /// (`failed_leg`), the caller has already reconstructed that column from
+    /// parity (`recon_col`, the column's full data bytes); this writes it to
+    /// the group's spare-capacity leg so a second failure in the same group is
+    /// recoverable (C `vdev_draid_group_degraded` → `vdev_draid_find_spare`).
+    ///
+    /// The spare leg is the permutation's tail (C
+    /// `vdev_draid_spare_get_child`: `(children - 1) - spare_id`, slot 0 →
+    /// position `children - 1`); the column sits at the group's row offset (the
+    /// data/parity legs' `col.offset`). Returns the spare leg index on
+    /// success; `ZioError::Io` if the spare write fails, there is no spare
+    /// capacity, or the spare leg is the failed leg itself.
+    fn repair_to_spare(
+        &self,
+        layout: &RaidzRowLayout,
+        failed_leg: usize,
+        failed_col: usize,
+        recon_col: &[u8],
+        logical_offset: u64,
+    ) -> Result<usize, ZioError> {
+        let spare_leg = self.config.spare_leg(logical_offset).ok_or(ZioError::Io)?;
+        if (spare_leg as usize) == failed_leg {
+            return Err(ZioError::Io); // the spare cannot absorb its own failure
+        }
+        let col = &layout.cols[failed_col];
+        let csz = col.size as usize;
+        if csz == 0 {
+            return Err(ZioError::Io); // an empty column has nothing to restore
+        }
+        let chunk = &recon_col[..csz.min(recon_col.len())];
+        self.leaves[spare_leg as usize]
+            .write(self.base + col.offset, chunk)
+            .map_err(ZioError::from_blockio_error)?;
+        // Record the activation: the spare leg now holds a valid replica of
+        // `failed_leg`'s column for this group (C `vdev_draid_spare_io_start`
+        // sets `rc->rc_tgt_is_dspare = 1` + the DTL). Keyed by group; the
+        // value is the failed leg whose column the spare holds, so the read
+        // path (`spare_replica_for`) can match a second failure of that same
+        // leg and serve the column from the spare (C
+        // `vdev_draid_spare_get_child`).
+        let group = self.config.offset_to_group(logical_offset);
+        self.spare.lock().unwrap().insert(group, failed_leg as u64);
+        Ok(spare_leg as usize)
     }
 
     /// The per-row layout for an I/O (C `vdev_draid_map_alloc`): one or two
@@ -1413,6 +1513,24 @@ impl ZioExecutor for DraidExecutor {
                     }
                 }
                 out.extend_from_slice(&assembled);
+                // Auto-replacement (C `vdev_draid_spare_io_start` WRITE): for
+                // each *reconstructed* data column (a data-leg failure),
+                // restore it to the group's spare-capacity leg — the dspare
+                // absorbs the failed leg's column (C
+                // `vdev_draid_group_degraded` → `vdev_draid_find_spare` →
+                // `vdev_draid_spare_get_child`). Parity loss is unrecoverable
+                // (no spare holds a parity replica).
+                if self.config.nspares > 0 {
+                    for &c in &rr.missing {
+                        if c < layout.nparity {
+                            continue; // parity loss is unrecoverable — no spare
+                        }
+                        if let Some(d) = row2.data_column(c) {
+                            let failed_leg = layout.cols[c].devidx;
+                            let _ = self.repair_to_spare(layout, failed_leg, c, d, offset);
+                        }
+                    }
+                }
                 continue;
             }
             // Clean read (every data window present): assemble in window
@@ -2494,6 +2612,100 @@ mod tests {
                     "data legs {a}+{b} must reconstruct"
                 );
             }
+        }
+    }
+
+    // ── DRAID spare (dspare) auto-replacement tests (VDEV-3b) ──────────
+
+    /// A draid1 with a distributed spare (5 data/parity legs + 1 spare =
+    /// 6 legs), full-group write. Failing any *data* leg must:
+    ///   1. reconstruct that window from parity (the read still returns the
+    ///      correct data — the C `vdev_raidz_reconstruct` semantics), AND
+    ///   2. write the reconstructed column to the group's spare-capacity leg
+    ///      (C `vdev_draid_spare_io_start` WRITE →
+    ///      `vdev_draid_spare_get_child`) — the auto-replacement.
+    /// Failing the parity leg remains unrecoverable (C semantics).
+    #[test]
+    fn draid1_dspare_auto_replaces_a_failed_data_leg() {
+        let (legs, dev) = draid_legs(6);
+        let good = draid_exec(legs, 4, 1, 1, 1);
+        let data = pattern(0x77, 4096);
+        draid_write(&good, 0, &data);
+        assert_eq!(draid_read(&good, 0, 4096), data, "clean full-group read");
+
+        let spare_leg = good
+            .spare_leg(0)
+            .expect("the draid1 with nspares=1 resolves a spare leg");
+
+        // Map each data window (index 1..5) to its leg + offset + size, from
+        // the group layout (C `vdev_draid_map_alloc_row`).
+        let cols = good.columns(0, 4096).expect("layout present");
+        let nparity = 1usize;
+
+        for i in 0..6 {
+            if i == spare_leg {
+                continue; // the spare leg is not one of the group's data/parity legs
+            }
+            // Determine which data window (if any) lives on leg `i`.
+            let data_window: Option<usize> = (nparity..cols.len())
+                .into_iter()
+                .find(|&w| cols[w].0 == i)
+                .filter(|&w| cols[w].2 != 0);
+            let is_data_leg = data_window.is_some();
+            let legs: Vec<Arc<dyn BlockIo>> = (0..6)
+                .map(|j| {
+                    if j == i {
+                        arc(FailDev)
+                    } else {
+                        Arc::from_concrete(Arc::clone(&dev[j]))
+                    }
+                })
+                .collect();
+            let exec = draid_exec(legs, 4, 1, 1, 1);
+            let zio = zio_read_phys(TXG, ZioPriority::SyncRead, 0, 4096);
+            if exec.read(&zio).is_err() {
+                // Parity leg — unrecoverable (C `vdev_raidz` semantics).
+                assert!(!is_data_leg, "leg {i} is the parity leg (unrecoverable)");
+                continue;
+            }
+            // Data leg — the read must still return the correct data.
+            assert_eq!(
+                draid_read(&exec, 0, 4096),
+                data,
+                "data leg {i} failure must reconstruct"
+            );
+            // And the auto-replacement must have written that data column
+            // to the spare leg at the same row offset as the failed leg (C
+            // `vdev_draid_spare_io_start`: the spare mirrors the row offset).
+            // The device offset is `base + leg-relative offset`.
+            let w = data_window.expect("leg {i} is a data window");
+            let (leg, off, size) = cols[w];
+            let written = dev[spare_leg].bytes(BASE + off, size as usize);
+            let data_idx = (w - nparity) * (size as usize);
+            let expect = data[data_idx..data_idx + size as usize].to_vec();
+            assert_eq!(
+                written, expect,
+                "reconstructed column for leg {leg} must be on spare leg {spare_leg} at row offset {off}"
+            );
+        }
+    }
+
+    /// `spare_leg` resolves the C `vdev_draid_spare_get_child` path: the
+    /// spare leg is a distinct physical leg (not one of the group's
+    /// data/parity legs).
+    #[test]
+    fn draid_spare_leg_is_distinct() {
+        let exec = draid_exec(draid_legs(6).0, 4, 1, 1, 1);
+        let spare = exec.spare_leg(0).expect("spare leg present");
+        let cols = exec.columns(0, 4096).expect("layout present");
+        // The spare leg is a valid index.
+        assert!(spare < 6, "spare leg index in range");
+        // The spare leg is distinct from every data/parity leg of the group
+        // (C: the permutation is a bijection — the data/parity legs are
+        // `ndisks` distinct legs, and the spare is the remaining one).
+        let data_par: Vec<usize> = cols.iter().map(|c| c.0).collect();
+        for leg in &data_par {
+            assert_ne!(leg, &spare, "spare leg is distinct from data/parity leg {leg}");
         }
     }
 

@@ -566,6 +566,44 @@ impl DraidConfig {
         self.ndata * VDEV_DRAID_ROWHEIGHT
     }
 
+    /// Resolve the physical spare-capacity leg for the redundancy group at
+    /// `logical_offset` (C `vdev_draid_spare_get_child` +
+    /// `vdev_draid_spare_io_start`: a dRAID top's `nspares` are
+    /// spare-capacity legs — the permutation's tail positions `ndisks..
+    /// children-1`, each mapping to one physical leg via the permutation).
+    ///
+    /// For a group at `logical_offset`, the `groupwidth` data/parity windows
+    /// map to `groupwidth` of the physical legs (the permutation positions
+    /// `0..groupwidth-1`, wrapped by `ndisks`); the remaining `nspares` legs
+    /// are the spare capacity (the permutation tail, positions
+    /// `ndisks..children-1`). C `vdev_draid_spare_get_child` (vdev_draid.c:2436)
+    /// resolves spare slot `spare_id` (0-indexed, 0..nspares) to physical leg
+    /// `permute_id(base, iter, (children - 1) - spare_id)` — the tail of the
+    /// permutation, so slot 0 is `children - 1`, slot 1 is `children - 2`,
+    /// etc. This returns the physical leg for the given spare slot (C
+    /// `vdev_draid_spare_io_start` WRITE path: `vdev_draid_spare_get_child` →
+    /// `zio_vdev_child_io` at the same row offset). `None` when `nspares == 0`
+    /// (no spare capacity).
+    #[must_use]
+    pub fn spare_leg(&self, logical_offset: u64) -> Option<u64> {
+        if self.nspares == 0 {
+            return None;
+        }
+        let group = self.offset_to_group(logical_offset);
+        let (base, iter) = self.get_perm(group / self.ngroups);
+        Some(self.permute_id(base, iter, self.children - 1))
+    }
+
+    /// The physical offset on the spare leg for the group at
+    /// `logical_offset` (C `vdev_draid_spare_io_start` WRITE: the spare leg
+    /// mirrors the data/parity legs, so a repaired column sits at the same
+    /// row offset — `row << ashift`).
+    #[must_use]
+    pub fn spare_offset(&self, logical_offset: u64, ashift: u64) -> Option<u64> {
+        let (physical_offset, _, _) = self.logical_to_physical(logical_offset, ashift);
+        Some(physical_offset)
+    }
+
     /// Split one I/O into one or two group rows (C `vdev_draid_map_alloc`
     /// :1107). `io_offset` is in the draid **asize** space (the C ZIO's
     /// `io_offset`, groupwidth-aligned per `vdev_draid_get_astart`);

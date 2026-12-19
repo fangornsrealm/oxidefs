@@ -5,4 +5,6 @@
 
 - implemnet AnyRAID
 - implement Raidz Expansion
+- implement missing opool command line operations
+- implement missing ofs command line operations
 - implement odb command line tool

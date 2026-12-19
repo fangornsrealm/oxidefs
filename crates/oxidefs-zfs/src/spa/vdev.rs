@@ -901,9 +901,19 @@ impl Spa {
                         return Err(Error::AlreadyExists); // C: EBUSY
                     }
                 }
-                if vdev_label_read_best_config(dev.as_ref(), psize)
-                    .map_err(zio_err)?
-                    .is_some()
+                // A registered hot spare of THIS pool is exempt (C
+                // `spa_spare_activate`, spa.c:8597 — the spare path of
+                // `spa_vdev_attach` never runs the `vdev_inuse` label check;
+                // the SPARE label `register_spare` wrote IS the device's own
+                // pool membership, which C reads back at import).
+                let is_registered_spare = self
+                    .spares
+                    .iter()
+                    .any(|s| Arc::ptr_eq(&s.dev, &dev));
+                if !is_registered_spare
+                    && vdev_label_read_best_config(dev.as_ref(), psize)
+                        .map_err(zio_err)?
+                        .is_some()
                 {
                     return Err(Error::AlreadyExists); // C: EBUSY
                 }
@@ -1048,9 +1058,18 @@ impl Spa {
                 return Err(Error::AlreadyExists); // C: EBUSY
             }
         }
-        if vdev_label_read_best_config(dev.as_ref(), psize)
-            .map_err(zio_err)?
-            .is_some()
+        // A registered hot spare of THIS pool is exempt (C `spa_spare_activate`,
+        // spa.c:8597 — the spare path of `spa_vdev_attach` never runs the
+        // `vdev_inuse` label check; the SPARE label `register_spare` wrote IS
+        // the device's own pool membership, which C reads back at import).
+        let is_registered_spare = self
+            .spares
+            .iter()
+            .any(|s| Arc::ptr_eq(&s.dev, &dev));
+        if !is_registered_spare
+            && vdev_label_read_best_config(dev.as_ref(), psize)
+                .map_err(zio_err)?
+                .is_some()
         {
             return Err(Error::AlreadyExists); // C: EBUSY
         }

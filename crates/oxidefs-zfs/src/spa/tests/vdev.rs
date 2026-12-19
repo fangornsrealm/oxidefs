@@ -2104,6 +2104,75 @@ pub(super) fn vdev_replace_single_disk_swaps_the_top() {
 }
 
 #[test]
+pub(super) fn vdev_replace_spare_in_activates_a_registered_spare() {
+    // A single-disk pool with data, plus a REGISTERED hot spare (15.30).
+    let dev0 = dev_arc(MemDevice::new(PSIZE));
+    let spare = dev_arc(MemDevice::new(PSIZE));
+    let ent = entropy();
+    let mut spa = Spa::create(
+        "tank",
+        vec![("tank0".to_string(), VdevKind::Disk, dev0.clone(), PSIZE)],
+        &FixedTime(T0),
+        ent.clone(),
+    )
+    .unwrap();
+    spa.create_dataset("data", &FixedTime(T1)).unwrap();
+    spa.sync(&FixedTime(T1)).unwrap();
+
+    spa.register_spare(
+        ("spare0".to_string(), VdevKind::Spare, spare.clone(), PSIZE),
+        &FixedTime(T1),
+        &ent,
+    )
+    .unwrap();
+    assert_eq!(
+        spa.spares().len(),
+        1,
+        "one spare is registered (AVAIL)"
+    );
+
+    // Spare-in (C `spa_spare_activate`): the spare device carries the
+    // SPARE label `register_spare` wrote — the pre-fix `vdev_replace`
+    // "carries a pool label" check rejected it (`AlreadyExists` /
+    // "device already exists in pool"). C's spare path of
+    // `spa_vdev_attach` never runs that check; the registered-spare
+    // exemption restores it.
+    spa.vdev_replace(
+        "tank0",
+        ("spare0".to_string(), VdevKind::Disk, spare.clone(), PSIZE),
+        &FixedTime(T1),
+    )
+    .expect("spare-in must not be refused as an in-use device");
+
+    // In progress: the `replacing(old, spare)` window + RESILVER.
+    assert!(
+        spa.vdevs
+            .iter()
+            .any(|v| matches!(v.kind, VdevKind::Replacing)),
+        "the top is a replacing node in progress"
+    );
+
+    drive_resilver(&mut spa);
+
+    assert_eq!(spa.vdevs.len(), 2, "root + single top after spare-in");
+    assert_eq!(
+        spa.vdevs[1].path.as_deref(),
+        Some("spare0"),
+        "the spare is now the top"
+    );
+    assert!(
+        vdev_label_read_best_config(spare.as_ref(), PSIZE)
+            .unwrap()
+            .is_some(),
+        "the spare carries the pool identity after settle"
+    );
+    assert!(
+        spa.dsl().dataset_by_name("tank/data").is_some(),
+        "the dataset survives spare-in"
+    );
+}
+
+#[test]
 pub(super) fn vdev_replace_top_preserves_the_pool_guid_sum() {
     // A single-disk pool with data.
     let dev0 = dev_arc(MemDevice::new(PSIZE));

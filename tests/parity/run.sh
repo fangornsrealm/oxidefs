@@ -176,6 +176,14 @@ run_zfs_backend() {
     run_x zfs P07A p07ab_scrub.sh
     run_d zfs P08 p08_add.sh
     run_d zfs P09 p09_attach.sh
+    # VDEV-8 (plan 63): P10–P13. The zfs gate runs the full C flow
+    # (raidz/draid create + scrub-repair, replace + spares, the create
+    # refusal surface). P11's draid dspare-activation leg and the B→A
+    # interop legs self-SKIP (K9-G3) → run_x (skip-tolerant).
+    run_x zfs P10 p10_raidz.sh
+    run_x zfs P11 p11_draid.sh
+    run_x zfs P12 p12_replace_spare.sh
+    run_d zfs P13 p13_refusals.sh
     printf '== backend: zfs complete ==\n'
 }
 
@@ -225,6 +233,15 @@ run_oxide_backend() {
     run_d oxide P07 p07_scrub.sh
     run_d oxide P08 p08_add.sh
     run_d oxide P09 p09_attach.sh
+    # VDEV-8 (plan 63): P10–P13, the oxide gate. P10 (raidz data plane) and
+    # P13 (the create-refusal surface) pass fully → run_d. P11 (draid data
+    # plane + hot-spare) passes → run_d. P12 (replace + spare-in) passes →
+    # run_d. (The dspare-activation and B→A interop legs are recorded as
+    # documented gaps / SKIPs inside each driver, not a red exit.)
+    run_d oxide P10 p10_raidz.sh
+    run_d oxide P11 p11_draid.sh
+    run_d oxide P12 p12_replace_spare.sh
+    run_d oxide P13 p13_refusals.sh
     printf '== backend: oxide complete ==\n'
 }
 
