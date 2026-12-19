@@ -27,7 +27,9 @@ use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use oxidefs_core::{Error, OxideResult, Txg};
-use oxidefs_zfs::zfsfs::{S_IFDIR, S_IFREG, Zstat, ZstatFs};
+use oxidefs_zfs::zfsfs::{
+    S_IFDIR, S_IFREG, ZFS_SET_GID, ZFS_SET_MODE, ZFS_SET_UID, Zstat, ZstatFs,
+};
 
 use super::nodeid::NodeidTable;
 use super::protocol2::{Attr, AttrOut, EntryOut, OpenOut, Statfs};
@@ -845,5 +847,255 @@ impl FuseSession {
     /// FUSE_FALLOCATE: preallocate (not supported by the engine).
     pub fn fallocate(&mut self, _fh: u64, _offset: u64, _length: u64, _mode: u32) -> OxideResult<Reply> {
         Err(Error::NotSupported)
+    }
+
+    // ─────────────────────────────────────────────────────────────────
+    // High-level (libfuse3 / FreeBSD) entry points
+    //
+    // The libfuse3 **high-level** API is *path-based* (it hands the
+    // callback a mount-relative path, not a `nodeid`), and it splits
+    // `SETATTR` into `chmod` / `chown` / `truncate` / `utimens` instead
+    // of one `FATTR_*`-masked call. These methods resolve the path
+    // against the engine (a `lookup` walk from the root) and drive the
+    // **same** `Zfs` VFS ops as the nodeid-based entry points above —
+    // the front-end that needs them is the FreeBSD FUSE front-end
+    // (crate `fuse3`, `#[cfg(target_os = "freebsd")]`), which talks to
+    // the FreeBSD `fusefs` kernel module through libfuse3 rather than
+    // the Linux `/dev/fuse` char device. They return the engine's raw
+    // `Zstat` / `ZstatFs` (not the Linux-wire [`Reply`]) because the
+    // front-end fills the host's `struct stat` / `statvfs` directly.
+    // ─────────────────────────────────────────────────────────────────
+
+    /// Resolve a mount-relative `path` to an engine `zoid` by walking
+    /// `lookup` from the root. The empty path (or `/`) is the root.
+    pub fn path_to_zoid(&mut self, path: &str) -> OxideResult<u64> {
+        let mut zoid = self.zfs.root();
+        for comp in path.split('/').filter(|c| !c.is_empty()) {
+            let t = self.txg();
+            zoid = self.zfs.lookup(zoid, comp.as_bytes(), t)?;
+        }
+        Ok(zoid)
+    }
+
+    /// The engine `Zstat` for `path` (the front-end fills `struct stat`).
+    pub fn getattr_path(&mut self, path: &str) -> OxideResult<Zstat> {
+        let zoid = self.path_to_zoid(path)?;
+        let t = self.txg();
+        self.zfs.getattr(zoid, t)
+    }
+
+    /// The engine `Zstat` for an open handle `fh` (the front-end fills
+    /// `struct stat` for the `readdir` filler).
+    pub fn stat_zoid(&mut self, zoid: u64) -> OxideResult<Zstat> {
+        let t = self.txg();
+        self.zfs.getattr(zoid, t)
+    }
+
+    /// Split a path into its `(parent path, leaf name)` pair. The parent
+    /// of a top-level file is the empty string (the root).
+    fn split_parent(path: &str) -> (String, String) {
+        let p = path.trim_start_matches('/');
+        match p.rfind('/') {
+            Some(i) => (p[..i].to_string(), p[i + 1..].to_string()),
+            None => (String::new(), p.to_string()),
+        }
+    }
+
+    /// Create a regular file `path` with `mode` (the `create` callback).
+    pub fn create_path(&mut self, path: &str, mode: u32) -> OxideResult<()> {
+        let (parent, name) = Self::split_parent(path);
+        let parent_zoid = self.path_to_zoid(&parent)?;
+        let now = self.now();
+        let t = self.txg();
+        self.zfs
+            .create(parent_zoid, name.as_bytes(), t, now, 0, 0, mode as u64 | S_IFREG)?;
+        Ok(())
+    }
+
+    /// Create a directory `path` with `mode` (the `mkdir` callback).
+    pub fn mkdir_path(&mut self, path: &str, mode: u32) -> OxideResult<()> {
+        let (parent, name) = Self::split_parent(path);
+        let parent_zoid = self.path_to_zoid(&parent)?;
+        let now = self.now();
+        let t = self.txg();
+        self.zfs
+            .mkdir(parent_zoid, name.as_bytes(), t, now, 0, 0, mode as u64 | S_IFDIR)?;
+        Ok(())
+    }
+
+    /// Remove the file `path` (the `unlink` callback).
+    pub fn unlink_path(&mut self, path: &str) -> OxideResult<()> {
+        let (parent, name) = Self::split_parent(path);
+        let parent_zoid = self.path_to_zoid(&parent)?;
+        let t = self.txg();
+        self.zfs.unlink(parent_zoid, name.as_bytes(), t)
+    }
+
+    /// Remove the empty directory `path` (the `rmdir` callback).
+    pub fn rmdir_path(&mut self, path: &str) -> OxideResult<()> {
+        let (parent, name) = Self::split_parent(path);
+        let parent_zoid = self.path_to_zoid(&parent)?;
+        let t = self.txg();
+        self.zfs.rmdir(parent_zoid, name.as_bytes(), t)
+    }
+
+    /// Rename `from` to `to` (the `rename` callback).
+    pub fn rename_path(&mut self, from: &str, to: &str) -> OxideResult<()> {
+        let (sdir, sname) = Self::split_parent(from);
+        let (tdir, tname) = Self::split_parent(to);
+        let sdir_zoid = self.path_to_zoid(&sdir)?;
+        let tdir_zoid = self.path_to_zoid(&tdir)?;
+        let t = self.txg();
+        self.zfs
+            .rename(sdir_zoid, sname.as_bytes(), tdir_zoid, tname.as_bytes(), t)
+    }
+
+    /// Create a hard link `newname` to the existing file `oldname`
+    /// (the `link` callback: `oldname` is the source, `newname` the new
+    /// name — both full paths).
+    pub fn link_path(&mut self, oldname: &str, newname: &str) -> OxideResult<()> {
+        let (sdir, sname) = Self::split_parent(oldname);
+        let (tdir, tname) = Self::split_parent(newname);
+        let sdir_zoid = self.path_to_zoid(&sdir)?;
+        let tdir_zoid = self.path_to_zoid(&tdir)?;
+        let t = self.txg();
+        self.zfs
+            .link(sdir_zoid, sname.as_bytes(), tdir_zoid, tname.as_bytes(), t)
+    }
+
+    /// Change the mode of `path` (the `chmod` callback).
+    pub fn chmod_path(&mut self, path: &str, mode: u32) -> OxideResult<()> {
+        let zoid = self.path_to_zoid(path)?;
+        let now = self.now();
+        let t = self.txg();
+        self.zfs
+            .setattr(zoid, ZFS_SET_MODE, mode as u64, 0, 0, 0, 0, 0, t, now)
+    }
+
+    /// Change the owner / group of `path` (the `chown` callback).
+    pub fn chown_path(&mut self, path: &str, uid: u32, gid: u32) -> OxideResult<()> {
+        let zoid = self.path_to_zoid(path)?;
+        let now = self.now();
+        let t = self.txg();
+        self.zfs
+            .setattr(zoid, ZFS_SET_UID | ZFS_SET_GID, 0, uid as u64, gid as u64, 0, 0, 0, t, now)
+    }
+
+    /// Truncate `path` to `size` (the `truncate` callback).
+    pub fn truncate_path(&mut self, path: &str, size: u64) -> OxideResult<()> {
+        let zoid = self.path_to_zoid(path)?;
+        let t = self.txg();
+        self.zfs.truncate(zoid, size, t)
+    }
+
+    /// Filesystem statistics (the `statfs` callback): the engine `ZstatFs`
+    /// (the front-end fills the host `struct statvfs`).
+    pub fn statfs_raw(&self) -> ZstatFs {
+        self.zfs.statfs()
+    }
+
+    // ── open-handle (fh) entry points for the high-level API ────────
+    // The high-level API passes an opaque file handle (it stores it in
+    // `fi->fh` at `open` / `create` / `opendir`, and hands it back in
+    // `read` / `write` / `release` / …). We store the engine `zoid` as
+    // the handle, reusing the same open-file table the nodeid path uses.
+
+    /// Open the file at `path` for data I/O; return the file handle
+    /// (resolves `path` → `zoid`, then opens it — the `open` callback).
+    pub fn open_path(&mut self, path: &str, flags: u32) -> OxideResult<u64> {
+        let zoid = self.path_to_zoid(path)?;
+        self.open_zoid(zoid, flags)
+    }
+
+    /// Open the directory at `path` for `readdir`; return the file handle
+    /// (resolves `path` → `zoid`, then opens it — the `opendir` callback).
+    pub fn opendir_path(&mut self, path: &str, flags: u32) -> OxideResult<u64> {
+        let zoid = self.path_to_zoid(path)?;
+        self.opendir_zoid(zoid, flags)
+    }
+
+    /// Open the file `zoid` for data I/O; return the file handle. The
+    /// `open` callback resolves `path` → `zoid` and then calls this.
+    pub fn open_zoid(&mut self, zoid: u64, flags: u32) -> OxideResult<u64> {
+        // `O_TRUNC` (0o1000): the high-level API may ask for a truncate
+        // on open; the engine is write-through, so a size-0 write is the
+        // C-faithful truncate.
+        const O_TRUNC: u32 = 0o1000;
+        if flags & O_TRUNC != 0 {
+            let t = self.txg();
+            self.zfs.truncate(zoid, 0, t)?;
+        }
+        let fh = self.new_fh();
+        self.open_files.insert(
+            fh,
+            OpenFileEntry {
+                zoid,
+                is_dir: false,
+                flags,
+            },
+        );
+        Ok(fh)
+    }
+
+    /// Open the directory `zoid` for `readdir`; return the file handle
+    /// (the `opendir` callback resolves `path` → `zoid` then calls this).
+    pub fn opendir_zoid(&mut self, zoid: u64, flags: u32) -> OxideResult<u64> {
+        let fh = self.new_fh();
+        self.open_files.insert(
+            fh,
+            OpenFileEntry {
+                zoid,
+                is_dir: true,
+                flags,
+            },
+        );
+        Ok(fh)
+    }
+
+    /// The `(name, child zoid)` entries of the directory handle `fh`
+    /// (the `readdir` callback feeds them to libfuse's filler).
+    pub fn readdir_zoid(&mut self, fh: u64) -> OxideResult<Vec<(String, u64)>> {
+        let entry = self.open_files.get(&fh).ok_or(Error::StaleHandle)?;
+        if !entry.is_dir {
+            return Err(Error::NotADirectory);
+        }
+        let zoid = entry.zoid;
+        let t = self.txg();
+        let entries = self.zfs.readdir(zoid, t)?;
+        for (name, child) in &entries {
+            self.record_name(*child, zoid, name);
+        }
+        Ok(entries)
+    }
+
+    /// Read `len` bytes at `off` from the handle `fh` (the `read` callback).
+    pub fn read_fh(&mut self, fh: u64, off: u64, len: u64) -> OxideResult<Vec<u8>> {
+        let zoid = self.open_files.get(&fh).ok_or(Error::StaleHandle)?.zoid;
+        let t = self.txg();
+        self.zfs.read(zoid, off, len, t)
+    }
+
+    /// Write `data` at `off` to the handle `fh`; return bytes written
+    /// (the `write` callback).
+    pub fn write_fh(&mut self, fh: u64, off: u64, data: &[u8]) -> OxideResult<u32> {
+        let zoid = self.open_files.get(&fh).ok_or(Error::StaleHandle)?.zoid;
+        let now = self.now();
+        let t = self.txg();
+        self.zfs.write(zoid, off, data, t, now)?;
+        Ok(data.len() as u32)
+    }
+
+    /// Release the handle `fh` (the `release` / `releasedir` callback).
+    pub fn release_fh(&mut self, fh: u64) -> OxideResult<()> {
+        self.open_files.remove(&fh);
+        Ok(())
+    }
+
+    /// Verify `fh` is a live handle (the `fsync` / `fsyncdir` / `flush`
+    /// callbacks — the engine is write-through, so this is a no-op once
+    /// the handle is valid).
+    pub fn touch_fh(&mut self, fh: u64) -> OxideResult<()> {
+        self.open_files.get(&fh).ok_or(Error::StaleHandle)?;
+        Ok(())
     }
 }

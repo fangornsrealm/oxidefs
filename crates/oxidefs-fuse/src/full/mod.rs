@@ -42,6 +42,22 @@ pub mod nodeid;
 pub mod protocol2;
 pub mod session;
 
+/// The **FreeBSD** FUSE front-end (the libfuse3 / `fusefs` counterpart of
+/// the Linux `/dev/fuse` path above). FreeBSD has no `/dev/fuse` char
+/// device; its in-kernel FUSE driver is `fusefs` (the socket-IPC protocol)
+/// and userspace drives it through **libfuse3** — the `fuse_operations`
+/// high-level callback table + `fuse_main`. This module builds that table
+/// and wires its callbacks to the **same** [`session::FuseSession`]
+/// engine the Linux path uses (the crate's layering: layer 2 = the
+/// platform front-end, layer 3 = the shared engine), so the two platforms
+/// share all VFS logic and differ only in the kernel-facing wire format.
+///
+/// Compiled only on FreeBSD (it links `libfuse3`); on other platforms the
+/// Linux `/dev/fuse` path (this module's `data2` / `protocol2` sibling)
+/// is used.
+#[cfg(target_os = "freebsd")]
+pub mod fuse3;
+
 pub use data2::{dispatch, DataReply2};
 pub use nodeid::NodeidTable;
 pub use session::{FuseSession, Reply};

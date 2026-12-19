@@ -29,10 +29,17 @@ use anyhow::{bail, Result};
 use clap::Parser;
 
 use oxidefs_core::{Error, OxideResult, Txg};
+#[cfg(not(target_os = "freebsd"))]
 use oxidefs_fuse::{FuseContext, RunOptions};
 use oxidefs_fuse::full::session::FuseSession;
 use oxidefs_server::engine::{from_hex, zpl_create, zpl_mount, zpl_mount_in_pool_keyed};
 use oxidefs_server::spa_engine::SpaPool;
+#[cfg(target_os = "freebsd")]
+use oxidefs_fuse::full::fuse3;
+#[cfg(target_os = "freebsd")]
+use std::ffi::CString;
+#[cfg(target_os = "freebsd")]
+use std::os::raw::c_char;
 
 /// Default dataset size for `--create` when `--size` is not given (8 MiB —
 /// enough for the ZPL bootstrap + a modest tree; a real mount should pass a
@@ -175,6 +182,42 @@ fn open_engine(
     }
 }
 
+/// On a clean unmount, commit the dataset's writes back into the pool
+/// (adopt the superblock into the pool + sync) so they are C-visible. A
+/// standalone (vdev-backed) dataset is already durable (write-through), so
+/// its superblock is simply dropped. Shared by both the Linux `/dev/fuse`
+/// and the FreeBSD libfuse3 paths.
+fn commit_session(
+    session: FuseSession,
+    pool_parts: Option<(SpaPool, u64)>,
+) -> anyhow::Result<()> {
+    let (sb, registry) = session.zfs.close();
+    if let Some((mut pool, dsobj)) = pool_parts {
+        let dsl = pool.spa.dsl_mut();
+        dsl.adopt_dataset_objset_sb(dsobj, sb);
+        // Remember the dataset's objset registry (its objects' dnode
+        // offsets) on the dataset record — the space-side close of the data
+        // plane (`DslPool::free_dataset_objset_objects`, run when the
+        // dataset is later destroyed) reads it to free the dataset's objects
+        // and return their blocks to the pool's space allocator. A `None`
+        // registry (a C-created dataset the data plane never opened) leaves
+        // the field `None` (a no-op free).
+        if let Some(reg) = registry {
+            if !reg.is_empty() {
+                if let Some(ds) = dsl.dataset_mut(dsobj) {
+                    ds.objset_registry = Some(reg);
+                }
+            }
+        }
+        pool.sync()?;
+        log::info!(
+            "oxidefsd: in-pool dataset (dsobj {dsobj}) committed (adopt + sync)"
+        );
+    }
+    log::info!("oxidefsd: clean disconnect (unmount); exiting 0");
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
     if args.debug {
@@ -199,7 +242,6 @@ fn main() -> Result<()> {
         Err(e) => bail!("failed to open dataset '{}': {e}", args.dataset),
     };
     let session = FuseSession::new(zfs);
-    let ctx = FuseContext::default();
 
     log::info!(
         "oxidefsd: dataset='{}' root='{}' mountpoint={:?} create={} size={} in_pool={}",
@@ -211,65 +253,83 @@ fn main() -> Result<()> {
         pool_parts.is_some(),
     );
 
-    // ── Run the FUSE loop ───────────────────────────────────────────
-    let opts = RunOptions {
-        fuse_dev: staticize(&args.fuse_dev),
-        treat_disconnect_as_ok: args.disconnect_ok,
-        fuse_fd: args.fuse_fd,
-        skip_init: args.skip_init,
-    };
-    let result = oxidefs_fuse::run_full(ctx, session, opts);
+    // ── Run the FUSE loop (the platform front-end) ───────────────────
+    #[cfg(target_os = "freebsd")]
+    {
+        // FreeBSD: the kernel's FUSE driver is `fusefs` (the socket-IPC
+        // protocol), driven through **libfuse3** (the `fuse_operations`
+        // high-level table + `fuse_main`) — there is no `/dev/fuse` char
+        // device on FreeBSD. `fuse_main` needs the mountpoint as `argv[1]`,
+        // so it is required here.
+        let mountpoint = resolve_mountpoint(&args).ok_or_else(|| {
+            anyhow::anyhow!(
+                "a mountpoint is required: pass --mountpoint PATH (libfuse3 mounts it)"
+            )
+        })?;
+        // `fuse_main` takes `argv[0]` = program name, `argv[1]` = mountpoint,
+        // and parses the rest as FUSE options.
+        let prog = std::env::args_os()
+            .next()
+            .map(|a| a.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "oxidefsd".to_string());
+        let prog_c = CString::new(prog).unwrap_or_else(|_| CString::new("oxidefsd").unwrap());
+        let mp_c = CString::new(mountpoint.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| CString::new("/tmp").unwrap());
+        // libfuse3's `fuse_main` reads `argv[1]` as the mountpoint (after
+        // `argv[0]`, the program name); the trailing null terminates.
+        let mut argv: Vec<*mut c_char> = vec![
+            prog_c.as_ptr() as *mut c_char, // argv[0]
+            mp_c.as_ptr() as *mut c_char,   // argv[1] — the mountpoint
+            std::ptr::null_mut(),           // argv[2] — terminator
+        ];
+        let argc = 2; // (argv[0], argv[1])
 
-    match result {
-        Ok(session) => {
-            // A clean disconnect (unmount): `run_full` handed the session
-            // (and its `Zfs`) back. Close the engine to take its superblock
-            // (every write is already durable — this is a hand-off, not a
-            // flush). For an in-pool dataset, adopt the superblock into the
-            // pool and sync it, making the writes C-visible; a standalone
-            // mount is already durable (its vdev is write-through), so its
-            // superblock is simply dropped.
-            let (sb, registry) = session.zfs.close();
-            if let Some((mut pool, dsobj)) = pool_parts {
-                let dsl = pool.spa.dsl_mut();
-                dsl.adopt_dataset_objset_sb(dsobj, sb);
-                // Remember the dataset's objset registry (its objects' dnode
-                // offsets) on the dataset record — the space-side close of
-                // the data plane (`DslPool::free_dataset_objset_objects`,
-                // run when the dataset is later destroyed) reads it to free
-                // the dataset's objects and return their blocks to the pool's
-                // space allocator. A `None` registry (a C-created dataset
-                // the data plane never opened) leaves the field `None`
-                // (a no-op free).
-                if let Some(reg) = registry {
-                    if !reg.is_empty() {
-                        if let Some(ds) = dsl.dataset_mut(dsobj) {
-                            ds.objset_registry = Some(reg);
-                        }
-                    }
-                }
-                pool.sync()?;
-                log::info!(
-                    "oxidefsd: in-pool dataset (dsobj {dsobj}) committed (adopt + sync)"
-                );
-            }
-            log::info!("oxidefsd: clean disconnect (unmount); exiting 0");
+        log::info!(
+            "oxidefsd: FreeBSD libfuse3 front-end; mounting {} (fusefs)",
+            mountpoint.display()
+        );
+        let (rc, session) = fuse3::run(session, argc, argv.as_mut_ptr());
+        if rc != 0 {
+            bail!(
+                "fuse_main exited with errno {rc} (mountpoint {})",
+                mountpoint.display()
+            );
         }
-        Err(e) => {
-            // A clean unmount surfaces as EOF (already handled above); a
-            // real error is reported and the (standalone) mount, if any, is
-            // best-effort torn down. The session (and `Zfs`) is dropped with
-            // the error — no commit.
-            if let Some(mp) = resolve_mountpoint(&args) {
-                let _ = best_effort_umount(&mp);
+        commit_session(session, pool_parts)?;
+    }
+
+    #[cfg(not(target_os = "freebsd"))]
+    {
+        // Linux: the `/dev/fuse` char-device + hand-rolled wire-format loop.
+        let ctx = FuseContext::default();
+        let opts = RunOptions {
+            fuse_dev: staticize(&args.fuse_dev),
+            treat_disconnect_as_ok: args.disconnect_ok,
+            fuse_fd: args.fuse_fd,
+            skip_init: args.skip_init,
+        };
+        let result = oxidefs_fuse::run_full(ctx, session, opts);
+        match result {
+            Ok(session) => commit_session(session, pool_parts)?,
+            Err(e) => {
+                // A clean unmount surfaces as EOF (handled above); a real
+                // error is reported and the (standalone) mount, if any, is
+                // best-effort torn down. The session (and `Zfs`) is dropped
+                // with the error — no commit.
+                if let Some(mp) = resolve_mountpoint(&args) {
+                    let _ = best_effort_umount(&mp);
+                }
+                bail!("FUSE loop terminated with an error: {e}")
             }
-            bail!("FUSE loop terminated with an error: {e}")
         }
     }
 
     Ok(())
 }
 
+// The two helpers below are only used by the Linux `/dev/fuse` path
+// (gated out on FreeBSD), so they are `#[cfg]`'d to match.
+#[cfg(not(target_os = "freebsd"))]
 /// `fusermount3` needs a `&'static str` for the device path; the daemon's
 /// `args.fuse_dev` is owned. In the default (`/dev/fuse`) case this is the
 /// exact static; otherwise the string is leaked for the process lifetime
@@ -282,6 +342,7 @@ fn staticize(s: &str) -> &'static str {
     }
 }
 
+#[cfg(not(target_os = "freebsd"))]
 /// Best-effort unmount via `fusermount3 -u` (used only on the error path;
 /// the normal disconnect is signalled by the kernel tearing the mount down).
 fn best_effort_umount(mountpoint: &std::path::Path) -> std::io::Result<std::process::ExitStatus> {
