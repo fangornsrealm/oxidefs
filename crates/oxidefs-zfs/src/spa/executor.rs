@@ -1226,12 +1226,19 @@ pub struct DraidExecutor {
     /// leg index whose column was repaired to the spare (so a *second* failure
     /// in the same group is recoverable — the read consults the spare for that
     /// column instead of re-reconstructing, C `vdev_draid_spare_get_child`).
-    spare: std::sync::Mutex<alloc::collections::BTreeMap<u64, u64>>,
+    ///
+    /// The engine's own `no_std` spinlock
+    /// (`oxidefs_kernel::sync::Mutex`), NOT `std::sync::Mutex`: a blocking
+    /// (sleeping) mutex is illegal in kernel context, and `std` is not
+    /// linked in the `no_std` build. The spinlock is non-reentrant
+    /// (recursive acquisition is a fatal, diagnosable error), so the
+    /// spare map is always accessed through one outstanding guard.
+    spare: oxidefs_kernel::sync::Mutex<alloc::collections::BTreeMap<u64, u64>>,
 }
 
 impl core::fmt::Debug for DraidExecutor {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        let nspare = self.spare.lock().unwrap().len();
+        let nspare = self.spare.lock().expect("spare map").len();
         f.debug_struct("DraidExecutor")
             .field("leaves", &self.leaves.len())
             .field("ndata", &self.config.ndata)
@@ -1269,7 +1276,7 @@ impl DraidExecutor {
             ashift,
             base,
             config,
-            spare: std::sync::Mutex::new(alloc::collections::BTreeMap::new()),
+            spare: oxidefs_kernel::sync::Mutex::new(alloc::collections::BTreeMap::new()),
         })
     }
 
@@ -1277,14 +1284,14 @@ impl DraidExecutor {
     /// spare-capacity leg (C `vdev_draid_spare_io_start` activation state).
     #[must_use]
     pub fn spare_groups(&self) -> alloc::collections::BTreeMap<u64, u64> {
-        self.spare.lock().unwrap().clone()
+        self.spare.lock().expect("spare map").clone()
     }
 
     /// Whether a redundant group's repaired column has been written to its
     /// spare-capacity leg (C `vdev_draid_spare_io_start` activation state).
     #[must_use]
     pub fn spare_is_active(&self, group: u64) -> bool {
-        self.spare.lock().unwrap().contains_key(&group)
+        self.spare.lock().expect("spare map").contains_key(&group)
     }
 
     /// The physical spare-capacity leg for the group at `offset`
@@ -1359,7 +1366,7 @@ impl DraidExecutor {
         // leg and serve the column from the spare (C
         // `vdev_draid_spare_get_child`).
         let group = self.config.offset_to_group(logical_offset);
-        self.spare.lock().unwrap().insert(group, failed_leg as u64);
+        self.spare.lock().expect("spare map").insert(group, failed_leg as u64);
         Ok(spare_leg as usize)
     }
 
