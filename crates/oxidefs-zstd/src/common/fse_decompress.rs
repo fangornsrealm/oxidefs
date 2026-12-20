@@ -14,6 +14,7 @@
 //! two-step build → decode structure.
 
 use crate::common::bits::ZSTD_highbit32;
+use alloc::vec;
 use crate::common::bitstream::{
     BIT_DStream_overflow, BIT_DStream_t, BIT_DStream_unfinished, BIT_initDStream, BIT_readBits,
     BIT_readBitsFast, BIT_reloadDStream,
@@ -237,11 +238,14 @@ pub fn FSE_buildDTable_internal(
     let tableSize = 1u32 << tableLog;
 
     // Rust safety adaptation: upstream lays these arrays out inside
-    // workSpace, while this port keeps typed scratch on the stack after
-    // validating the caller supplied the upstream-required byte count.
-    let mut symbolNext: [u32; (FSE_MAX_SYMBOL_VALUE + 1) as usize] =
-        [0u32; (FSE_MAX_SYMBOL_VALUE + 1) as usize];
-    let mut spread = [0u8; 1 << FSE_MAX_TABLELOG];
+    // workSpace. This port heap-allocates them (the 2026-12-20
+    // PANIC: 1 KiB `symbolNext` + 4 KiB `spread` on the 8 KiB no-guard-page
+    // kernel stack is a guaranteed double fault). The `_workSpace` parameter
+    // is kept for ABI compatibility; the caller already validated the byte
+    // count it must supply for the *upstream* layout.
+    let mut symbolNext: alloc::vec::Vec<u32> =
+        alloc::vec![0u32; (FSE_MAX_SYMBOL_VALUE + 1) as usize];
+    let mut spread = alloc::vec![0u8; 1 << FSE_MAX_TABLELOG];
 
     let mut highThreshold: i64 = tableSize as i64 - 1;
     let mut fastMode: u16 = 1;
@@ -545,8 +549,14 @@ fn FSE_decompress_wksp_body(
     }
     let (_ncount_wksp, dtable_and_build_wksp) = workSpace.split_at_mut(N_COUNT_BYTES);
 
-    // Parse NCount.
-    let mut ncount = [0i16; (FSE_MAX_SYMBOL_VALUE + 1) as usize];
+    // Parse NCount. The normalized-counter buffer (256 × i16) lives on the
+    // heap: a 512-byte stack local here was fine in userspace but this body
+    // is part of the zstd decompression path that the kernel module runs on
+    // an 8 KiB no-guard-page kernel stack (PANIC-2026-12-20: the same
+    // failure class that double-faulted the box). The DTable (up to
+    // 4096 × u32 = 16 KiB at the absolute-max tableLog) is heap-allocated
+    // for the same reason.
+    let mut ncount = vec![0i16; (FSE_MAX_SYMBOL_VALUE + 1) as usize];
     let mut maxSymbolValue: u32 = FSE_MAX_SYMBOL_VALUE;
     let mut tableLog: u32 = 0;
     let NCountLength = crate::common::entropy_common::FSE_readNCount_bmi2(
@@ -574,12 +584,12 @@ fn FSE_decompress_wksp_body(
     let remaining = &cSrc[ip_offset..];
 
     // Build DTable. Upstream stores the DTable in workSpace immediately
-    // after ncount. We use a local typed array to avoid alignment-sensitive
-    // casts from `&mut [u8]`, and still carve the equivalent DTable bytes
-    // before passing build scratch to the builder.
+    // after ncount. We heap-allocate the (runtime-sized) table and still
+    // carve the equivalent DTable bytes from the caller workspace before
+    // passing build scratch to the builder.
     let dt_sz = FSE_DTABLE_SIZE_U32(tableLog);
-    let mut dtable = [0u32; FSE_DTABLE_SIZE_U32(FSE_MAX_TABLELOG)];
-    let dtable = &mut dtable[..dt_sz];
+    let mut dtable = vec![0u32; dt_sz];
+    let dtable = &mut dtable[..];
     let build_wksp_sz = FSE_BUILD_DTABLE_WKSP_SIZE(tableLog, maxSymbolValue);
     let dtable_bytes = dt_sz * core::mem::size_of::<u32>();
     if dtable_and_build_wksp.len() < dtable_bytes + build_wksp_sz {

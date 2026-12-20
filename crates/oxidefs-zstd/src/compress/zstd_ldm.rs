@@ -23,6 +23,8 @@
 
 use crate::common::xxhash::XXH64;
 #[cfg(feature = "no_std")]
+use alloc::boxed::Box;
+#[cfg(feature = "no_std")]
 use alloc::vec;
 #[cfg(feature = "no_std")]
 use alloc::vec::Vec;
@@ -93,14 +95,23 @@ pub struct ldmMatchCandidate_t {
 /// Port of `ldmState_t`. Upstream packs a `ZSTD_window_t`, an
 /// `ldmEntry_t*` flat hash table, a per-bucket cursor array, a
 /// split-index scratch buffer, and a candidate scratch buffer.
+///
+/// The two fixed-width scratch arrays (`splitIndices` 512 B +
+/// `matchCandidates` 1536 B = 2048 B inline) are `Box`-allocated
+/// (2026-12-20 PANIC, 8 KiB no-guard-page FreeBSD kernel stack): they
+/// ride along in every by-value `ZSTD_CCtx` temporary (6624 B), so
+/// inlining them put a ~4.5 KiB chunk on every clone/default frame —
+/// `ZSTD_CCtx::default()` alone peaked at 7.3 KiB, a guaranteed
+/// double fault. `Box<[T]>` keeps the exact same index/iter/`len()`
+/// interface and drops the struct to ~4.4 KiB.
 #[derive(Debug, Clone)]
 pub struct ldmState_t {
     pub window: ZSTD_window_t,
     pub hashTable: Vec<ldmEntry_t>,
     pub loadedDictEnd: u32,
     pub bucketOffsets: Vec<u8>,
-    pub splitIndices: [usize; LDM_BATCH_SIZE],
-    pub matchCandidates: [ldmMatchCandidate_t; LDM_BATCH_SIZE],
+    pub splitIndices: Box<[usize; LDM_BATCH_SIZE]>,
+    pub matchCandidates: Box<[ldmMatchCandidate_t; LDM_BATCH_SIZE]>,
 }
 
 impl ldmState_t {
@@ -114,8 +125,8 @@ impl ldmState_t {
             hashTable: vec![ldmEntry_t::default(); hSize],
             loadedDictEnd: 0,
             bucketOffsets: vec![0u8; bucketSize],
-            splitIndices: [0usize; LDM_BATCH_SIZE],
-            matchCandidates: [ldmMatchCandidate_t::default(); LDM_BATCH_SIZE],
+            splitIndices: Box::new([0usize; LDM_BATCH_SIZE]),
+            matchCandidates: Box::new([ldmMatchCandidate_t::default(); LDM_BATCH_SIZE]),
         }
     }
 }

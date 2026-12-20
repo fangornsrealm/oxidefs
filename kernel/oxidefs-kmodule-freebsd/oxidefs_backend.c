@@ -77,6 +77,10 @@
 #include <sys/sched.h>		/* sched_preempt(curthread) */
 #include <sys/kdb.h>
 #include <sys/namei.h>
+#include <sys/taskqueue.h>	/* struct task (via sys/_task.h) + the
+				 * dedicated-thread taskqueue (worker pool) */
+#include <sys/condvar.h>	/* cv_wait / cv_timedwait / cv_broadcast (done wait) */
+#include <sys/mutex.h>	/* struct mtx + mtx_init/lock/unlock/destroy */
 
 MALLOC_DEFINE(M_OXIDEFS, "oxidefs", "OxideFS kernel module");
 
@@ -441,40 +445,320 @@ oxidefs_reentrancy_fatal(void)
 }
 
 /*
- * oxidefs_run_deep - run the "deep work" trampoline and return its result.
+ * ─────────────────────────────────────────────────────────────────────
+ * The 15.18 deep-work worker pool.
  *
  * The engine's long-running operations (zio dispatch, the open/sync
- * trampolines) run on the caller's stack. On Linux the module dispatches
- * them to a second kworker; on FreeBSD 15 the equivalent is to run the
- * trampoline **inline** (the engine's trampolines are already the deep
- * callee chain; the Rust side owns the large `Box` context, and the
- * trampoline is a `-> !`-free `isize`-returning `extern "C"` fn). To
- * avoid pegging a core for the duration, interpose a `sched_yield`
- * boundary at the trampoline's completion point.
+ * trampolines) are the *deep callee chain*. On Linux the module
+ * dispatches them to a second kworker (`ox_engine_deep_wq`,
+ * `max_active=16`); on FreeBSD the equivalent is a dedicated-thread
+ * **taskqueue** of N worker threads, each on a fresh 8 KiB kernel stack.
+ *
+ * Why a *pool*, not a single worker: `Zio::execute` (zio.rs) drives every
+ * child by recursing into `child.execute` — each leaf goes through
+ * `oxidefs_kernel::deep::run_deep_raw` (the same seam) — so a deep worker
+ * running an `open`/`sync`/`zio-dispatch` can itself call
+ * `oxidefs_run_deep`. A single worker would self-deadlock on its own
+ * queue; a pool of N workers lets a nested dispatch find a *free* worker
+ * (the OpenZFS `spa_zio_taskq` model: `zio_execute` →
+ * `taskq_dispatch(spa_zio_taskq, ...)` + `taskq_wait` on the caller).
+ *
+ * The caller **blocks** on a `cv_timedwait` (bounded, 300 s — a wedge
+ * detector, not an SLA; matching the Linux module) until a worker signals
+ * done. On timeout the work item is *leaked* (the worker is still
+ * executing it and will reference `arg` when it unwinds; freeing would be
+ * a UAF), the caller gets `-5` (`-EIO`), the box survives (R3).
+ *
+ * Pool size: 8 worker threads. Bounds: each deep chain is bounded by the
+ * engine's call graph (open → zio → child-zio — at most ~4 nested
+ * `run_deep` calls), so 8 is far more than the realistic concurrent
+ * nesting depth and leaves headroom for concurrent ioctls.
+ *
+ * The dedicated-thread taskqueue (`taskqueue_create` +
+ * `taskqueue_start_threads(&tq, N, PWAIT, ...)`) runs each worker on a
+ * fresh kernel stack (`KSTACK_PAGES` = 2 pages = 8 KiB, no guard page) —
+ * the exact 16 KiB-kworker model the Linux module uses, halved.
+ *
+ * One mutex (a *self-deadlock* guard):
+ *   - `ox_deep_handoff_mtx` — the worker-completion hand-off (the worker
+ *     sets `done` + `cv_broadcast` under it; the caller's `cv_wait`
+ *     waits on it). Initialized *before* any worker starts (eager init
+ *     at module load), so a worker can always acquire it safely and can
+ *     never block the caller (the caller holds it only across `cv_wait`,
+ *     which atomically releases it while sleeping — the worker's
+ *     `cv_broadcast` can proceed).
+ * ─────────────────────────────────────────────────────────────────────
+ */
+
+/* The number of deep workers (a pool, not a single worker — see the
+ * nesting argument above). 16 matches the Linux module's
+ * `max_active=16` deep workqueue exactly: the realistic concurrent
+ * nesting depth is bounded (~4: open → zio → child-zio), so 16 is far
+ * more than needed and guarantees a nested dispatch always finds a free
+ * worker (the R1 invariant: a caller never waits behind its own worker). */
+#define OX_DEEP_NWORKERS	16
+
+/* The deep-work timeout (seconds) — the wedge detector, not an SLA.
+ * 300 s matches the Linux module. */
+#define OX_DEEP_TIMEOUT_S	300
+
+/* One `oxidefs_run_deep` call (one work item in the queue). Allocated on
+ * the `M_OXIDEFS` zone, handed to the taskqueue, freed by the caller
+ * after the wait returns (the worker does *not* free — the caller owns
+ * the lifetime, same as the Linux `kmalloc`/`kfree` pattern). */
+struct ox_deep_work {
+	struct task	t;		/* the taskqueue item (TASK_INIT'd) */
+	long		(*fn)(void *);	/* the Rust trampoline */
+	void		*arg;		/* the heap-resident context */
+	long		rc;		/* the trampoline's `isize` result */
+	int		done;		/* set by the worker when complete */
+	int		leak;		/* set by the caller on timeout (UAF guard) */
+};
+
+/* The worker-pool globals (initialized by `oxidefs_deep_workqueue_init`
+ * at module load, destroyed by `oxidefs_deep_workqueue_destroy` at
+ * unload — the base-kernel idiom, matching the Linux `alloc_workqueue`
+ * at module init and the OpenZFS `taskq_create` at `zfs__init`).
+ *
+ * There is NO lazy init: `mutex_lock` on a static, uninitialized
+ * `struct mtx` (BSS zero) is undefined behavior that corrupts the kernel,
+ * so the pool is built exactly once at load and torn down exactly once at
+ * unload. The module refuses to load if the pool cannot be created. */
+static struct taskqueue *ox_deep_tq;
+static struct mtx	ox_deep_handoff_mtx;	/* worker-completion hand-off */
+static struct cv	ox_deep_cv;		/* signaled by the worker */
+static int		ox_deep_inited;	/* 1 once `oxidefs_deep_workqueue_init` succeeded */
+
+/* The taskqueue worker callback: called by a taskqueue thread on a fresh
+ * 8 KiB kernel stack. Runs the trampoline, stores the result, signals the
+ * waiting caller (`cv_broadcast` under the hand-off mutex). */
+static void
+ox_deep_work_fn(void *context, int pending)
+{
+	struct ox_deep_work *dw = context;
+
+	(void)pending;		/* the taskqueue callback `pending` count (1). */
+
+	/* Run the trampoline on *this* worker's 8 KiB stack. The caller's
+	 * stack pays only for the dispatch + `cv_wait` frame (a few hundred
+	 * bytes); the deep callee chain (open/sync/zio/child-zio) runs
+	 * here. */
+	dw->rc = dw->fn(dw->arg);
+
+	/* Signal the caller: set `done` + `cv_broadcast` under the
+	 * hand-off mutex (the caller's `cv_wait` waits on the same mutex,
+	 * so it sees `done=1` + `rc` before it resumes). The mutex is
+	 * already initialized (eager init at module load), so this is safe
+	 * even though the worker may run before the first caller. */
+	mtx_lock(&ox_deep_handoff_mtx);
+	dw->done = 1;
+	cv_broadcast(&ox_deep_cv);
+	mtx_unlock(&ox_deep_handoff_mtx);
+}
+
+/*
+ * oxidefs_deep_workqueue_init - create the deep-worker pool (at module
+ * load).
+ *
+ * Builds the dedicated-thread taskqueue + the completion hand-off mutex /
+ * condition variable, and starts `OX_DEEP_NWORKERS` worker threads (each
+ * on a fresh 8 KiB kernel stack). Called from `oxfs_init` in
+ * `oxidefs_cdev.c` after the engine is live. Returns 0 on success or a
+ * positive errno on failure — the caller (the module init) then unwinds
+ * and refuses the load, which is the correct behavior for a load-time
+ * resource (a deep worker that can't be spawned is a hard failure: the
+ * engine's deep paths would otherwise self-deadlock on a single worker).
+ *
+ * Idempotent: a second call is a no-op if the pool already exists.
+ */
+/*
+ * oxidefs_deep_worker_count - the number of deep workers in the pool
+ * (`OX_DEEP_NWORKERS`). Exposed so the module init log in `oxidefs_cdev.c`
+ * can report the actual count without duplicating the constant.
+ */
+int
+oxidefs_deep_worker_count(void)
+{
+	return (OX_DEEP_NWORKERS);
+}
+
+int
+oxidefs_deep_workqueue_init(void)
+{
+	struct taskqueue *tq;
+	int error;
+
+	if (ox_deep_inited) {
+		return (0);
+	}
+
+	/* Initialize the hand-off lock *before* any worker can run (a
+	 * worker acquires it to signal completion). */
+	mtx_init(&ox_deep_handoff_mtx, "oxdeeptask", NULL, MTX_DEF);
+	cv_init(&ox_deep_cv, "oxdeep");
+
+	/* `taskqueue_thread_enqueue` dereferences its context as
+	 * `struct taskqueue **tqp` (it does `tq = *tqp`) — the
+	 * `TASKQUEUE_DEFINE_THREAD` macro passes `&taskqueue_##name`
+	 * (the *address of the global pointer*). We pass `&ox_deep_tq`
+	 * (the address of our global pointer) so `tq = *tqp` reads
+	 * `ox_deep_tq`. The pointer is set immediately after creation,
+	 * *before* `taskqueue_start_threads`, so the workers'
+	 * `wakeup_any(tq)` sees the correct queue. */
+	tq = taskqueue_create("oxidefs_deep", M_WAITOK,
+	    taskqueue_thread_enqueue, &ox_deep_tq);
+	if (tq == NULL) {
+		mtx_destroy(&ox_deep_handoff_mtx);
+		cv_destroy(&ox_deep_cv);
+		return (ENOMEM);
+	}
+	ox_deep_tq = tq;
+	error = taskqueue_start_threads(&ox_deep_tq, OX_DEEP_NWORKERS, PWAIT,
+	    "oxidefs_deep%%d");
+	if (error != 0) {
+		taskqueue_free(ox_deep_tq);
+		ox_deep_tq = NULL;
+		mtx_destroy(&ox_deep_handoff_mtx);
+		cv_destroy(&ox_deep_cv);
+		return (error);
+	}
+	ox_deep_inited = 1;
+	return (0);
+}
+
+/*
+ * oxidefs_run_deep - run the "deep work" trampoline on a worker thread.
+ *
+ * Queues the trampoline on the deep-worker pool and blocks (bounded,
+ * 300 s) until a worker completes it on its own 8 KiB kernel stack. The
+ * caller's stack only pays for the dispatch + wait frame (a few hundred
+ * bytes), not for the deep callee chain.
+ *
+ * # Safety contract (R2/R3/R4, carried over from the Linux module)
+ *
+ * - The worker receives a heap-resident `Box<DeepArgs>` (the trampoline
+ *   reconstructs its `Arc<Zio>` / `&mut DslPool` from it).
+ * - The caller **never** drops its pool lock / device pin while the
+ *   worker may be running (the `UserPinGuard`/`ARef<Device>` at the
+ *   ioctl entry pins the module for the whole ioctl).
+ * - The worker **never** acquires any lock the caller holds (R4: the
+ *   deep body works on `&mut self` without re-locking).
+ * - On timeout: the work item is **leaked** (not freed — the worker is
+ *   still running it), the caller gets `-5` (`-EIO`), the box survives
+ *   (R3: no UAF on timeout).
+ *
+ * # Returns
+ *
+ * The trampoline's `isize` result (its exact meaning is
+ * trampoline-specific: the zio trampoline returns the `ZioError` deep
+ * code, the sync trampoline the errno, the open trampoline a heap-result
+ * pointer tagged with bit 0 for Err), or a negative errno on a dispatch
+ * failure (`-12` = `-ENOMEM`, `-5` = `-EIO`).
  */
 long
 oxidefs_run_deep(long (*fn_ptr)(void *), void *arg)
 {
-	long rc;
+	struct ox_deep_work *dw;
+	long ret;
 
-	sched_preempt(curthread);
-	rc = fn_ptr(arg);
-	sched_preempt(curthread);
-	return (rc);
+	/* The pool is initialized eagerly at module load
+	 * (`oxidefs_deep_workqueue_init`). If it is not inited (the module
+	 * load path failed to create it, or this was called during
+	 * teardown), the engine's deep paths would self-deadlock — fail
+	 * the dispatch with -EIO rather than run inline on the caller's
+	 * (possibly 8 KiB) stack. */
+	if (!ox_deep_inited || ox_deep_tq == NULL) {
+		printf("oxidefs: FATAL — deep dispatch requested but the "
+		    "worker pool is not initialized (module load failure?); "
+		    "returning -EIO\n");
+		return (-5);	/* -EIO */
+	}
+
+	dw = malloc(sizeof(*dw), M_OXIDEFS, M_WAITOK);
+	if (dw == NULL)
+		return (-12);	/* -ENOMEM */
+	dw->fn = fn_ptr;
+	dw->arg = arg;
+	dw->rc = 0;
+	dw->done = 0;
+	dw->leak = 0;
+	/* `PWAIT` (the dedicated-thread priority) — the taskqueue worker
+	 * threads run at `PWAIT`, so the task inherits that. */
+	TASK_INIT(&dw->t, PWAIT, ox_deep_work_fn, dw);
+
+	/* Enqueue the work item. The taskqueue's own lock protects the
+	 * pending bit; the enqueue is atomic. */
+	if (taskqueue_enqueue(ox_deep_tq, &dw->t) != 0) {
+		free(dw, M_OXIDEFS);
+		return (-12);	/* -ENOMEM */
+	}
+
+	/* Wait for the worker to complete (bounded, 300 s). The
+	 * `cv_timedwait` atomically releases the hand-off mutex + sleeps
+	 * on the `cv`; the worker's `cv_broadcast` (under the same
+	 * mutex) wakes it. On timeout the `cv_timedwait` reacquires the
+	 * mutex and returns nonzero. `cv_timedwait(cvp, lock, timo)`
+	 * takes `timo` in *ticks* (it multiplies by `tick_sbt`), so the
+	 * 300 s wedge detector is `OX_DEEP_TIMEOUT_S * hz` ticks. */
+	{
+		int ticks;
+
+		ticks = OX_DEEP_TIMEOUT_S * hz;
+		mtx_lock(&ox_deep_handoff_mtx);
+		while (dw->done == 0) {
+			if (cv_timedwait(&ox_deep_cv, &ox_deep_handoff_mtx,
+			    ticks) != 0) {
+				/* Timeout: the worker is still running
+				 * `fn`. Leak `dw` (the worker will
+				 * reference `arg` + `rc` when it
+				 * unwinds — freeing would be a UAF),
+				 * return -EIO, the box survives (R3). */
+				printf("oxidefs: FATAL — deep dispatch "
+				    "timed out after %d s (worker parked "
+				    "/ dead); returning -EIO (work item "
+				    "leaked, box survives)\n",
+				    OX_DEEP_TIMEOUT_S);
+				dw->leak = 1;
+				mtx_unlock(&ox_deep_handoff_mtx);
+				return (-5);	/* -EIO */
+			}
+		}
+		ret = dw->rc;
+		mtx_unlock(&ox_deep_handoff_mtx);
+	}
+
+	if (dw->leak == 0) {
+		free(dw, M_OXIDEFS);
+	}
+	/* `dw->leak == 1`: the worker is still running (it will set
+	 * `done` + `cv_broadcast` when it finishes — harmless, the caller
+	 * has already returned -EIO). The box survives. */
+	return (ret);
 }
 
 /*
- * oxidefs_deep_workqueue_destroy - flush + destroy the deep workqueue.
+ * oxidefs_deep_workqueue_destroy - flush + destroy the deep worker pool.
  *
- * On Linux this flushes + destroys the module's second kworker. On
- * FreeBSD 15 the "deep work" runs inline on the caller's stack (see
- * `oxidefs_run_deep` above), so there is no separate workqueue to
- * destroy — this is a no-op.
+ * Called at unload (before the pool / ctx are freed). `taskqueue_free`
+ * waits for in-flight work to complete + destroys the worker threads (the
+ * `destroy_workqueue` equivalent, which also waits for in-flight work).
+ * Safe to call when the pool was never inited (a no-op).
  */
 void
 oxidefs_deep_workqueue_destroy(void)
 {
-	/* No separate workqueue (inline dispatch) — nothing to destroy. */
+	if (!ox_deep_inited)
+		return;
+
+	/* `taskqueue_free` drains in-flight tasks + destroys the worker
+	 * threads (the `destroy_workqueue` pattern — waits for in-flight
+	 * work before freeing). No in-flight deep work can start after
+	 * this returns (the queue is gone). */
+	taskqueue_free(ox_deep_tq);
+	ox_deep_tq = NULL;
+	cv_destroy(&ox_deep_cv);
+	mtx_destroy(&ox_deep_handoff_mtx);
+	ox_deep_inited = 0;
 }
 
 /*

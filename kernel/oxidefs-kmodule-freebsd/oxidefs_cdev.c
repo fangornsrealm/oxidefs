@@ -293,6 +293,9 @@ static struct cdevsw oxfs_cdevsw = {
 extern int oxidefs_engine_init(void);
 extern int oxidefs_engine_shutdown(void);
 extern void oxidefs_engine_unload_begin(void);
+extern int  oxidefs_deep_workqueue_init(void);
+extern void oxidefs_deep_workqueue_destroy(void);
+extern int  oxidefs_deep_worker_count(void);
 
 /*
  * oxfs_init - the `MOD_LOAD` handler.
@@ -307,6 +310,13 @@ extern void oxidefs_engine_unload_begin(void);
  *   2. `make_dev_s` — register the `/dev/oxidefs` cdev.
  *   3. `oxidefs_engine_init` — allocate the `OxidefsContext` +
  *      `OxidefsKernelBackend` (the Rust side's `Box::new` calls).
+ *   4. `oxidefs_deep_workqueue_init` — create the deep-worker pool (the
+ *      15.18 seam: the engine's deep callee chains run on these worker
+ *      threads' fresh 8 KiB kernel stacks, not the caller's). Eagerly
+ *      built at load (no lazy init — a static uninitialized mutex
+ *      would be a kernel corruption bug); the module refuses to load
+ *      if the pool cannot be created (a missing deep worker would let
+ *      the engine's deep paths self-deadlock).
  *
  * If a later step fails, the steps before it are unwound.
  */
@@ -347,7 +357,29 @@ oxfs_init(void)
 		return (error);
 	}
 
-	printf("oxidefs: /dev/oxidefs registered (engine live)\n");
+	/* The deep-worker pool (the 15.18 seam). Eager init at load —
+	 * the engine's deep callee chains (open/sync/zio/child-zio) run
+	 * on these workers' fresh 8 KiB kernel stacks, so the ioctl
+	 * thread's own 8 KiB stack never sees them (the 2026-12-20
+	 * double-fault class). A pool-creation failure is a hard
+	 * load failure: unwinding now rather than self-deadlocking on
+	 * the first deep dispatch later. */
+	error = oxidefs_deep_workqueue_init();
+	if (error != 0) {
+		printf("oxidefs: FATAL — deep-worker pool init failed "
+		    "(%d); refusing to load\n", error);
+		oxidefs_engine_shutdown();
+		destroy_dev(oxfsdev);
+		oxfsdev = NULL;
+		if (oxfs_root_token != NULL) {
+			root_mount_rel(oxfs_root_token);
+			oxfs_root_token = NULL;
+		}
+		return (error);
+	}
+
+	printf("oxidefs: /dev/oxidefs registered (engine live, "
+	    "%d deep workers)\n", oxidefs_deep_worker_count());
 	return (0);
 }
 
@@ -360,12 +392,17 @@ oxfs_init(void)
  *   1. `oxidefs_engine_unload_begin` — set the `ox_unloading` flag the
  *      Rust OOM handler polls (so a task parked in the OOM handler can
  *      break out on unload instead of parking forever).
- *   2. `oxidefs_engine_shutdown` — drop the `OxidefsContext` +
+ *   2. `oxidefs_deep_workqueue_destroy` — flush + destroy the deep
+ *      worker pool (the 15.18 teardown, before the pools / ctx are
+ *      dropped — `taskqueue_free` drains in-flight deep work, so no
+ *      worker can still be running an engine trampoline that references
+ *      the `OxidefsContext` / pool we are about to free).
+ *   3. `oxidefs_engine_shutdown` — drop the `OxidefsContext` +
  *      `OxidefsKernelBackend` (returns `EBUSY` if pools are still open).
- *   3. `destroy_dev(oxfsdev)` — unregister the cdev (only if the engine
+ *   4. `destroy_dev(oxfsdev)` — unregister the cdev (only if the engine
  *      shutdown succeeded; a `EBUSY` means the module is in use and the
  *      device must stay for the pending work).
- *   4. `root_mount_rel` — release the root-mount hold.
+ *   5. `root_mount_rel` — release the root-mount hold.
  */
 static int
 oxfs_fini(void)
@@ -373,6 +410,7 @@ oxfs_fini(void)
 	int error;
 
 	oxidefs_engine_unload_begin();
+	oxidefs_deep_workqueue_destroy();
 	error = oxidefs_engine_shutdown();
 	if (error == 0) {
 		if (oxfsdev != NULL) {

@@ -232,16 +232,18 @@ pub fn HIST_count_wksp(
 }
 
 /// Port of `HIST_countFast` — the stack-allocated-workspace
-/// convenience wrapper.
+/// convenience wrapper. The 4 KiB parallel-stripe workspace is
+/// heap-allocated (2026-12-20 PANIC: it used to sit on the 8 KiB
+/// no-guard-page kernel stack and was one of the double-fault offenders).
 pub fn HIST_countFast(count: &mut [u32], maxSymbolValuePtr: &mut u32, src: &[u8]) -> usize {
-    let mut tmp = [0u32; HIST_WKSP_SIZE_U32];
+    let mut tmp = vec![0u32; HIST_WKSP_SIZE_U32];
     HIST_countFast_wksp(count, maxSymbolValuePtr, src, &mut tmp)
 }
 
 /// Port of `HIST_count` — the stack-allocated-workspace convenience
-/// wrapper.
+/// wrapper. Heap-allocated workspace (see `HIST_countFast`).
 pub fn HIST_count(count: &mut [u32], maxSymbolValuePtr: &mut u32, src: &[u8]) -> usize {
-    let mut tmp = [0u32; HIST_WKSP_SIZE_U32];
+    let mut tmp = vec![0u32; HIST_WKSP_SIZE_U32];
     HIST_count_wksp(count, maxSymbolValuePtr, src, &mut tmp)
 }
 

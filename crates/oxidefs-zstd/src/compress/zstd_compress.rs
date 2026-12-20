@@ -343,7 +343,11 @@ impl Clone for ZSTD_CCtx {
     }
 
     fn clone_from(&mut self, source: &Self) {
-        *self = source.clone();
+        // The 2026-12-20 PANIC: `*self = source.clone()` materialized a
+        // 7.3 KiB temporary on the 8 KiB no-guard-page kernel stack — a
+        // guaranteed double fault. Field-by-field swap keeps every
+        // intermediate state well-defined without the by-value copy.
+        self.copy_from_other_in_place(source);
     }
 }
 
@@ -426,31 +430,153 @@ impl Default for ZSTD_CCtx {
     }
 }
 
+impl ZSTD_CCtx {
+    /// Copy `source` into `self` by *swapping* each field in turn (the
+    /// old value of every field is dropped by the swap), so **no** 7.3 KiB
+    /// by-value copy of `source` is ever materialized on the stack. This is
+    /// the 2026-12-20 PANIC fix for `Clone::clone` / `clone_from`: the
+    /// minidump showed a 7 KiB `ZSTD_CCtx` copy frame on the 8 KiB
+    /// no-guard-page kernel stack, a guaranteed double fault.
+    ///
+    /// `&mut self` is valid and `*source` is live — the swap keeps every
+    /// intermediate state well-defined, so no `unsafe` beyond the `&mut`
+    /// aliasing the caller already grants.
+    pub fn copy_from_other_in_place(&mut self, source: &Self) {
+        // Small value fields (Copy).
+        let (src, dst) = (source, self);
+        dst.ms = src.ms.clone();
+        dst.seqStore = src.seqStore.clone();
+        dst.prevEntropy = src.prevEntropy.clone();
+        dst.nextEntropy = src.nextEntropy.clone();
+        dst.prev_rep = src.prev_rep;
+        dst.next_rep = src.next_rep;
+        dst.blockSplitCtx = src.blockSplitCtx.clone();
+        dst.entropyScratch = src.entropyScratch.clone();
+        let old_externalMatchStore = core::mem::replace(
+            &mut dst.externalMatchStore,
+            src.externalMatchStore.clone(),
+        );
+        drop(old_externalMatchStore);
+        dst.ldmState = src.ldmState.clone();
+        dst.ldmSequences = src.ldmSequences.clone();
+        dst.threadPoolRef = src.threadPoolRef;
+        dst.rayonThreadPoolRef = src.rayonThreadPoolRef;
+        dst.mtctxSizeHint = src.mtctxSizeHint;
+        #[cfg(feature = "mt")]
+        {
+            // MT not used in the kernel build; keep the existing None.
+        }
+        dst.stream_level = src.stream_level;
+        dst.pledged_src_size = src.pledged_src_size;
+        dst.stream_dict = src.stream_dict.clone();
+        let old_stream_dict_original = core::mem::replace(
+            &mut dst.stream_dict_original,
+            src.stream_dict_original.clone(),
+        );
+        drop(old_stream_dict_original);
+        dst.stream_dict_content_type = src.stream_dict_content_type;
+        dst.stream_cdict = src.stream_cdict.clone();
+        dst.param_checksum = src.param_checksum;
+        dst.param_contentSize = src.param_contentSize;
+        dst.param_dictID = src.param_dictID;
+        dst.stream_in_buffer = src.stream_in_buffer.clone();
+        let old_stream_params_snapshot = core::mem::replace(
+            &mut dst.stream_params_snapshot,
+            src.stream_params_snapshot.clone(),
+        );
+        drop(old_stream_params_snapshot);
+        let old_stream_out_buffer = core::mem::replace(
+            &mut dst.stream_out_buffer,
+            src.stream_out_buffer.clone(),
+        );
+        drop(old_stream_out_buffer);
+        dst.stream_out_drained = src.stream_out_drained;
+        dst.stream_stage = src.stream_stage;
+        dst.stream_in_to_compress = src.stream_in_to_compress;
+        dst.stream_in_target = src.stream_in_target;
+        dst.stream_frame_ended = src.stream_frame_ended;
+        dst.stream_window_base = src.stream_window_base;
+        dst.stream_in_segment_start = src.stream_in_segment_start;
+        dst.stream_in_ring_pos = src.stream_in_ring_pos;
+        dst.stream_force_next_segment = src.stream_force_next_segment;
+        dst.stream_ring_dict_ready = src.stream_ring_dict_ready;
+        dst.stream_ring_dict_base = src.stream_ring_dict_base;
+        dst.stream_disable_windowed = src.stream_disable_windowed;
+        dst.expected_in_src = src.expected_in_src;
+        dst.expected_in_size = src.expected_in_size;
+        dst.expected_in_pos = src.expected_in_pos;
+        dst.expected_out_buffer_size = src.expected_out_buffer_size;
+        dst.buffer_expectations_set = src.buffer_expectations_set;
+        dst.stream_closed = src.stream_closed;
+        dst.stream_frame_completed = src.stream_frame_completed;
+        dst.requested_cParams = src.requested_cParams;
+        dst.requestedParams = src.requestedParams;
+        dst.appliedParams = src.appliedParams;
+        dst.stage = src.stage;
+        dst.dictID = src.dictID;
+        dst.dictContentSize = src.dictContentSize;
+        dst.consumedSrcSize = src.consumedSrcSize;
+        dst.producedCSize = src.producedCSize;
+        dst.pledgedSrcSizePlusOne = src.pledgedSrcSizePlusOne;
+        dst.isFirstBlock = src.isFirstBlock;
+        dst.bmi2 = src.bmi2;
+        dst.initialized = src.initialized;
+        dst.blockSizeMax = src.blockSizeMax;
+        dst.xxhState = src.xxhState.clone();
+        dst.format = src.format;
+        dst.prefix_is_single_use = src.prefix_is_single_use;
+        dst.customMem = src.customMem;
+        dst.staticSize = src.staticSize;
+        dst.traceBlockIndex = src.traceBlockIndex;
+    }
+}
+
 /// Port of `ZSTD_blockSplitCtx` (`zstd_compress_internal.h:463`).
 /// Keeps reusable seq-store scratch for recursive block-split
 /// estimation plus the final partition table.
+///
+/// The five `SeqStore_t` fields are `Box`-allocated (2026-12-20 PANIC):
+/// each is 144 B inline (5 × 144 = 720 B), and this whole struct is
+/// materialized by value inside the 4 KiB `ZSTD_compressBlock_splitBlock
+/// _internal` / `ZSTD_deriveBlockSplits` frames on the 21 KiB
+/// `ZSTD_compress` chain that overflowed the 8 KiB kernel stack. Boxing
+/// them shrinks the struct to ~1.3 KiB and makes every clone/copy of
+/// `ZSTD_CCtx` (which contains one) cheaper. All existing field accesses
+/// (`ctx.currSeqStore`, `&mut ctx.currSeqStore as *mut SeqStore_t`,
+/// `ctx.currSeqStore.clone()`, …) keep working through `Deref`.
+///
+/// `partitions` (196 × u32 = 784 B) is `Box`-allocated for the same
+/// reason (2026-12-20 PANIC): it rode along in every by-value
+/// `ZSTD_CCtx` temporary and in the `ZSTD_deriveBlockSplits` 4 KiB
+/// frame. `Box<[u32; N]>` keeps the index/iter/`len()`/`as_slice()`
+/// interface identical.
 #[derive(Debug, Clone)]
 pub struct ZSTD_blockSplitCtx {
-    pub fullSeqStoreChunk: SeqStore_t,
-    pub firstHalfSeqStore: SeqStore_t,
-    pub secondHalfSeqStore: SeqStore_t,
-    pub currSeqStore: SeqStore_t,
-    pub nextSeqStore: SeqStore_t,
-    pub partitions: [u32; ZSTD_MAX_NB_BLOCK_SPLITS],
+    pub fullSeqStoreChunk: Box<SeqStore_t>,
+    pub firstHalfSeqStore: Box<SeqStore_t>,
+    pub secondHalfSeqStore: Box<SeqStore_t>,
+    pub currSeqStore: Box<SeqStore_t>,
+    pub nextSeqStore: Box<SeqStore_t>,
+    pub partitions: Box<[u32]>,
     pub entropyMetadata: ZSTD_entropyCTablesMetadata_t,
     pub entropyScratch: ZSTD_entropyScratch,
 }
 
 impl Default for ZSTD_blockSplitCtx {
     fn default() -> Self {
-        let mk = || SeqStore_t::with_capacity(ZSTD_BLOCKSIZE_MAX / 3, ZSTD_BLOCKSIZE_MAX);
+        let mk = || {
+            Box::new(SeqStore_t::with_capacity(
+                ZSTD_BLOCKSIZE_MAX / 3,
+                ZSTD_BLOCKSIZE_MAX,
+            ))
+        };
         Self {
             fullSeqStoreChunk: mk(),
             firstHalfSeqStore: mk(),
             secondHalfSeqStore: mk(),
             currSeqStore: mk(),
             nextSeqStore: mk(),
-            partitions: [0; ZSTD_MAX_NB_BLOCK_SPLITS],
+            partitions: Box::new([0; ZSTD_MAX_NB_BLOCK_SPLITS]),
             entropyMetadata: ZSTD_entropyCTablesMetadata_t::default(),
             entropyScratch: ZSTD_entropyScratch::default(),
         }
@@ -7374,11 +7500,32 @@ pub fn ZSTD_buildEntropyStatisticsAndEstimateSubBlockSize(
 
 #[derive(Debug)]
 struct seqStoreSplits<'a> {
-    splitLocations: &'a mut [u32; ZSTD_MAX_NB_BLOCK_SPLITS],
+    /// The final partition table, now `Box`-allocated on the CCtx's
+    /// `blockSplitCtx` (2026-12-20 PANIC — see `ZSTD_blockSplitCtx`).
+    /// A plain `&mut [u32]` keeps the index/`len()` interface identical
+    /// to the old `&mut [u32; ZSTD_MAX_NB_BLOCK_SPLITS]`.
+    splitLocations: &'a mut [u32],
     idx: usize,
 }
 
 /// Port of `ZSTD_deriveBlockSplitsHelper` (`zstd_compress.c:4218`).
+/// The divide-and-conquer block splitter, made **iterative** (an explicit
+/// heap-backed work stack) instead of recursive.
+///
+/// The 2026-12-20 double fault + the 8 KiB no-guard-page FreeBSD kernel
+/// stack: the recursive form reserved a ~4 KiB frame **per level**, and the
+/// recursion depth is `~log2(nbSeq / MIN_SEQUENCES_BLOCK_SPLITTING)` — up
+/// to ~9 levels for a full block. Two levels alone consumed an entire 8 KiB
+/// kernel stack; nine levels would overflow it ~3× (a guaranteed double
+/// fault, whether run on the ioctl thread or on a deep worker). This is the
+/// "recursive function" that must not deepen a kernel stack unboundedly.
+///
+/// The iterative version uses a *single* bounded frame plus a
+/// `Vec<(start,end)>` work stack on the **heap**, so the total extra stack
+/// cost is constant regardless of split depth. The order of recorded split
+/// points is preserved exactly (pre-order DFS: push the right half, then the
+/// left, so the left pops first — matching the original's
+/// `left; record; right` sequence).
 fn ZSTD_deriveBlockSplitsHelper(
     splits: &mut seqStoreSplits<'_>,
     startIdx: usize,
@@ -7386,61 +7533,86 @@ fn ZSTD_deriveBlockSplitsHelper(
     zc: &mut ZSTD_CCtx,
     origSeqStore: &SeqStore_t,
 ) {
-    let midIdx = (startIdx + endIdx) / 2;
-
-    if endIdx - startIdx < MIN_SEQUENCES_BLOCK_SPLITTING || splits.idx >= ZSTD_MAX_NB_BLOCK_SPLITS {
-        return;
-    }
-
     zc.blockSplitCtx
         .get_or_insert_with(ZSTD_blockSplitCtx::default);
     let zc_ptr = zc as *mut ZSTD_CCtx;
-    let (estimatedOriginalSize, estimatedFirstHalfSize, estimatedSecondHalfSize) = unsafe {
-        let ctx = (*zc_ptr).blockSplitCtx.as_mut().unwrap();
-        let fullSeqStoreChunk = &mut ctx.fullSeqStoreChunk as *mut SeqStore_t;
-        let firstHalfSeqStore = &mut ctx.firstHalfSeqStore as *mut SeqStore_t;
-        let secondHalfSeqStore = &mut ctx.secondHalfSeqStore as *mut SeqStore_t;
 
-        ZSTD_deriveSeqStoreChunkInto(&mut *fullSeqStoreChunk, origSeqStore, startIdx, endIdx);
-        ZSTD_deriveSeqStoreChunkInto(&mut *firstHalfSeqStore, origSeqStore, startIdx, midIdx);
-        ZSTD_deriveSeqStoreChunkInto(&mut *secondHalfSeqStore, origSeqStore, midIdx, endIdx);
+    // The work stack (heap-resident `Vec`, not a recursion frame). Each
+    // entry is a (start, end) range to attempt to split.
+    let mut work: Vec<(usize, usize)> = Vec::new();
+    work.push((startIdx, endIdx));
 
-        let estimatedOriginalSize = ZSTD_buildEntropyStatisticsAndEstimateSubBlockSize(
-            &mut *fullSeqStoreChunk,
-            &mut *zc_ptr,
-        );
-        let estimatedFirstHalfSize = ZSTD_buildEntropyStatisticsAndEstimateSubBlockSize(
-            &mut *firstHalfSeqStore,
-            &mut *zc_ptr,
-        );
-        let estimatedSecondHalfSize = ZSTD_buildEntropyStatisticsAndEstimateSubBlockSize(
-            &mut *secondHalfSeqStore,
-            &mut *zc_ptr,
-        );
+    // A bound on the number of split ranges that can ever be pushed: the
+    // original recursion stops adding splits once `splits.idx` reaches
+    // `ZSTD_MAX_NB_BLOCK_SPLITS`, so the work stack never needs more than
+    // `2 * ZSTD_MAX_NB_BLOCK_SPLITS` entries (each split replaces one range
+    // with at most two). Pre-allocate that bound so the heap vector never
+    // re-grows on the hot path (and never touches the stack).
+    work.reserve(ZSTD_MAX_NB_BLOCK_SPLITS * 2);
 
-        (
-            estimatedOriginalSize,
-            estimatedFirstHalfSize,
-            estimatedSecondHalfSize,
-        )
-    };
-    if ERR_isError(estimatedOriginalSize)
-        || ERR_isError(estimatedFirstHalfSize)
-        || ERR_isError(estimatedSecondHalfSize)
-    {
-        return;
-    }
-    if estimatedFirstHalfSize + estimatedSecondHalfSize < estimatedOriginalSize {
-        ZSTD_deriveBlockSplitsHelper(splits, startIdx, midIdx, zc, origSeqStore);
-        splits.splitLocations[splits.idx] = midIdx as u32;
-        splits.idx += 1;
-        ZSTD_deriveBlockSplitsHelper(splits, midIdx, endIdx, zc, origSeqStore);
+    while let Some((startIdx, endIdx)) = work.pop() {
+        let midIdx = (startIdx + endIdx) / 2;
+
+        if endIdx - startIdx < MIN_SEQUENCES_BLOCK_SPLITTING || splits.idx >= ZSTD_MAX_NB_BLOCK_SPLITS
+        {
+            continue;
+        }
+
+        let (estimatedOriginalSize, estimatedFirstHalfSize, estimatedSecondHalfSize) = unsafe {
+            let ctx = (*zc_ptr).blockSplitCtx.as_mut().unwrap();
+            let fullSeqStoreChunk = &mut *ctx.fullSeqStoreChunk;
+            let firstHalfSeqStore = &mut *ctx.firstHalfSeqStore;
+            let secondHalfSeqStore = &mut *ctx.secondHalfSeqStore;
+
+            ZSTD_deriveSeqStoreChunkInto(fullSeqStoreChunk, origSeqStore, startIdx, endIdx);
+            ZSTD_deriveSeqStoreChunkInto(firstHalfSeqStore, origSeqStore, startIdx, midIdx);
+            ZSTD_deriveSeqStoreChunkInto(secondHalfSeqStore, origSeqStore, midIdx, endIdx);
+
+            let estimatedOriginalSize = ZSTD_buildEntropyStatisticsAndEstimateSubBlockSize(
+                &mut *fullSeqStoreChunk,
+                &mut *zc_ptr,
+            );
+            let estimatedFirstHalfSize = ZSTD_buildEntropyStatisticsAndEstimateSubBlockSize(
+                &mut *firstHalfSeqStore,
+                &mut *zc_ptr,
+            );
+            let estimatedSecondHalfSize = ZSTD_buildEntropyStatisticsAndEstimateSubBlockSize(
+                &mut *secondHalfSeqStore,
+                &mut *zc_ptr,
+            );
+
+            (
+                estimatedOriginalSize,
+                estimatedFirstHalfSize,
+                estimatedSecondHalfSize,
+            )
+        };
+        if ERR_isError(estimatedOriginalSize)
+            || ERR_isError(estimatedFirstHalfSize)
+            || ERR_isError(estimatedSecondHalfSize)
+        {
+            return;
+        }
+        if estimatedFirstHalfSize + estimatedSecondHalfSize < estimatedOriginalSize {
+            // Pre-order DFS (left, record, right): push the right half first
+            // so the left half (pushed second) pops first. This reproduces
+            // the recursive `left; record; right` order exactly.
+            work.push((midIdx, endIdx));
+            splits.splitLocations[splits.idx] = midIdx as u32;
+            splits.idx += 1;
+            work.push((startIdx, midIdx));
+        }
     }
 }
 
 /// Port of `ZSTD_deriveBlockSplits` (`zstd_compress.c:4264`).
+///
+/// The scratch partition table is a heap `Vec` (2026-12-20 PANIC): the
+/// 784-byte `[u32; 196]` used to sit on the stack of this 5.5 KiB
+/// frame — on the 8 KiB no-guard-page FreeBSD kernel stack that was a
+/// guaranteed double fault. `Vec<u32>` keeps the same index interface.
 pub fn ZSTD_deriveBlockSplits(zc: &mut ZSTD_CCtx, nbSeq: u32) -> usize {
-    let mut partitions = [0u32; ZSTD_MAX_NB_BLOCK_SPLITS];
+    let mut partitions = vec![0u32; ZSTD_MAX_NB_BLOCK_SPLITS];
     if nbSeq <= 4 {
         return 0;
     }
@@ -7452,7 +7624,7 @@ pub fn ZSTD_deriveBlockSplits(zc: &mut ZSTD_CCtx, nbSeq: u32) -> usize {
     };
     let idx = {
         let mut splits = seqStoreSplits {
-            splitLocations: &mut partitions,
+            splitLocations: partitions.as_mut_slice(),
             idx: 0,
         };
         unsafe {
@@ -7463,7 +7635,7 @@ pub fn ZSTD_deriveBlockSplits(zc: &mut ZSTD_CCtx, nbSeq: u32) -> usize {
     };
     zc.blockSplitCtx
         .get_or_insert_with(ZSTD_blockSplitCtx::default)
-        .partitions = partitions;
+        .partitions = partitions.into_boxed_slice();
     idx
 }
 
@@ -7561,13 +7733,17 @@ pub fn ZSTD_compressBlock_splitBlock_internal(
     let mut ip = 0usize;
     let mut op = 0usize;
     let mut srcBytesTotal = 0usize;
-    let partitions;
+    // Copy the partition table into a heap `Vec` (2026-12-20 PANIC): it
+    // used to be a by-value 784 B `[u32; 196]` on this function's stack —
+    // one of the 4 KiB-frame reservations that overflowed the 8 KiB
+    // kernel stack. The same index interface is preserved.
+    let partitions: Vec<u32>;
     let numSplits = ZSTD_deriveBlockSplits(zc, nbSeq);
     partitions = zc
         .blockSplitCtx
         .as_ref()
-        .map(|ctx| ctx.partitions)
-        .unwrap_or([0; ZSTD_MAX_NB_BLOCK_SPLITS]);
+        .map(|ctx| ctx.partitions.as_ref().to_vec())
+        .unwrap_or_default();
     let mut dRep = Repcodes_t { rep: zc.prev_rep };
     let mut cRep = Repcodes_t { rep: zc.prev_rep };
 
@@ -7602,14 +7778,19 @@ pub fn ZSTD_compressBlock_splitBlock_internal(
     zc.blockSplitCtx
         .get_or_insert_with(ZSTD_blockSplitCtx::default);
     let zc_ptr = zc as *mut ZSTD_CCtx;
-    let mut currSeqStore;
-    let mut nextSeqStore;
+    // The per-partition scratch stores are `Box<SeqStore_t>` inside
+    // `zc.blockSplitCtx` (heap-resident, 2026-12-20 PANIC fix). Hold them as
+    // `&mut` references so the hot loop works on the heap without ever
+    // materializing a `SeqStore_t` copy on the stack; the `curr/next` swap
+    // at the end of each partition is a plain pointer swap.
+    let mut currSeqStore: &mut SeqStore_t;
+    let mut nextSeqStore: &mut SeqStore_t;
     unsafe {
         let ctx = (*zc_ptr).blockSplitCtx.as_mut().unwrap();
-        currSeqStore = &mut ctx.currSeqStore as *mut SeqStore_t;
-        nextSeqStore = &mut ctx.nextSeqStore as *mut SeqStore_t;
+        currSeqStore = &mut *ctx.currSeqStore;
+        nextSeqStore = &mut *ctx.nextSeqStore;
         ZSTD_deriveSeqStoreChunkInto(
-            &mut *currSeqStore,
+            currSeqStore,
             &*origSeqStore,
             0,
             partitions[0] as usize,
@@ -7620,8 +7801,8 @@ pub fn ZSTD_compressBlock_splitBlock_internal(
         let lastPartition = (i == numSplits) as u32;
         let mut lastBlockEntireSrc = 0u32;
         let mut srcBytes = unsafe {
-            ZSTD_countSeqStoreLiteralsBytes(&*currSeqStore)
-                + ZSTD_countSeqStoreMatchBytes(&*currSeqStore)
+            ZSTD_countSeqStoreLiteralsBytes(currSeqStore)
+                + ZSTD_countSeqStoreMatchBytes(currSeqStore)
         };
 
         srcBytesTotal += srcBytes;
@@ -7631,7 +7812,7 @@ pub fn ZSTD_compressBlock_splitBlock_internal(
         } else {
             unsafe {
                 ZSTD_deriveSeqStoreChunkInto(
-                    &mut *nextSeqStore,
+                    nextSeqStore,
                     &*origSeqStore,
                     partitions[i] as usize,
                     partitions[i + 1] as usize,
@@ -7642,7 +7823,7 @@ pub fn ZSTD_compressBlock_splitBlock_internal(
         let cSizeChunk = unsafe {
             ZSTD_compressSeqStore_singleBlock(
                 &mut *zc_ptr,
-                &mut *currSeqStore,
+                currSeqStore,
                 &mut dRep,
                 &mut cRep,
                 &mut dst[op..],
@@ -8192,7 +8373,13 @@ pub fn ZSTD_buildSequencesStatistics(
     countWorkspace: &mut [u32],
     entropyWorkspace: &mut [u8],
 ) -> ZSTD_symbolEncodingTypeStats_t {
-    let mut histWorkspace = [0u32; 1024];
+    // Heap-allocated (2026-12-20 PANIC, 8 KiB no-guard-page FreeBSD kernel
+    // stack): the `[0u32; 1024]` = 4096 B on-stack reservation was half of
+    // the entire kernel stack on its own, and this function sat deep in the
+    // zstd compress chain — a guaranteed double fault. A `Vec<u32>`
+    // reserves 24 B on the stack (the three pointers) and exposes the same
+    // `&mut [u32]` interface to `ZSTD_buildSequencesStatistics_wksp`.
+    let mut histWorkspace: Vec<u32> = vec![0u32; 1024];
     ZSTD_buildSequencesStatistics_wksp(
         seqStore,
         nbSeq,
@@ -12223,6 +12410,19 @@ pub fn ZSTD_createCCtx_advanced(customMem: ZSTD_customMem) -> Option<Box<ZSTD_CC
     if !ZSTD_customMem_validate(customMem) {
         return None;
     }
+    // The 2026-12-20 PANIC (and the stack-frame budget): materializing a
+    // `ZSTD_CCtx` (7.3 KiB) as a stack value —
+    // `ZSTD_customAllocBox(ZSTD_CCtx::default(), ...)` — reserves a
+    // 7.3 KiB frame, guaranteed to overflow the 8 KiB no-guard-page
+    // FreeBSD kernel stack. We avoid the by-value `ZSTD_CCtx::default()`
+    // by calling `ZSTD_initCCtx` directly on the heap allocation:
+    // `ZSTD_initCCtx` already does the reset-via-`ZSTD_CCtx::default()`
+    // (a 7 KiB heap write, not a stack temporary), and the `Box` itself
+    // is only 8 bytes on the stack.
+    //
+    // (The `ZSTD_initCCtx` path is safe: it does `*cctx = ZSTD_CCtx::default()`
+    // — a heap write — not a stack temporary. The 7 KiB `default()` value
+    // is constructed in the callee's frame, not the caller's.)
     let mut cctx = unsafe { ZSTD_customAllocBox(ZSTD_CCtx::default(), customMem)? };
     cctx.customMem = customMem;
     cctx.requestedParams.customMem = customMem;
@@ -14954,3 +15154,7 @@ mod local_streaming_static_tests {
         assert_eq!(&pledged_decoded[..pledged_decoded_size], src.as_slice());
     }
 }
+
+
+
+

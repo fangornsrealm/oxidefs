@@ -199,10 +199,14 @@ pub fn HUF_optimalTableLog_internal(
     let minTableLog = HUF_minTableLog(symbolCardinality);
     let mut optSize = usize::MAX - 1;
     let mut optLog = maxTableLog;
-    let mut probe = [0u8; HUF_CTABLEBOUND];
+    // Heap-allocated (2026-12-20 PANIC): the probe workspaces below (2 KiB
+    // build + 1.8 KiB write) used to sit on the stack — this function sits
+    // on the 21 KiB `ZSTD_compress` chain that overflowed the 8 KiB kernel
+    // stack.
+    let mut probe = vec![0u8; HUF_CTABLEBOUND];
 
     for optLogGuess in minTableLog..=maxTableLog {
-        let mut build_wksp = [0u32; HUF_CTABLE_WORKSPACE_SIZE_U32];
+        let mut build_wksp = vec![0u32; HUF_CTABLE_WORKSPACE_SIZE_U32];
         let maxBits =
             HUF_buildCTable_wksp(table, count, maxSymbolValue, optLogGuess, &mut build_wksp);
         if crate::common::error::ERR_isError(maxBits) {
@@ -213,7 +217,8 @@ pub fn HUF_optimalTableLog_internal(
             break;
         }
 
-        let mut write_wksp = [0u8; HUF_WRITE_CTABLE_WORKSPACE_SIZE + HUF_WORKSPACE_MAX_ALIGNMENT];
+        let mut write_wksp =
+            vec![0u8; HUF_WRITE_CTABLE_WORKSPACE_SIZE + HUF_WORKSPACE_MAX_ALIGNMENT];
         let hSize = HUF_writeCTable_wksp(
             &mut probe,
             table,
@@ -1013,7 +1018,10 @@ pub fn HUF_buildCTable(
     maxSymbolValue: u32,
     maxNbBits: u32,
 ) -> usize {
-    let mut wksp = [0u32; HUF_CTABLE_WORKSPACE_SIZE_U32];
+    // 2 KiB build workspace: heap-allocated (the 2026-12-20 PANIC moved
+    // every workspace in this codec off the 8 KiB no-guard-page kernel
+    // stack — see `FSE_buildDTable_internal` in `common/fse_decompress.rs`).
+    let mut wksp = vec![0u32; HUF_CTABLE_WORKSPACE_SIZE_U32];
     HUF_buildCTable_wksp(ct, count, maxSymbolValue, maxNbBits, &mut wksp)
 }
 
@@ -1874,7 +1882,7 @@ pub fn HUF_compress_internal(
     if (flags & crate::decompress::huf_decompress::HUF_flags_suspectUncompressible) != 0
         && srcSize >= (SUSPECT_INCOMPRESSIBLE_SAMPLE_SIZE * SUSPECT_INCOMPRESSIBLE_SAMPLE_RATIO)
     {
-        let mut count = [0u32; HUF_SYMBOLVALUE_MAX as usize + 1];
+        let mut count = vec![0u32; HUF_SYMBOLVALUE_MAX as usize + 1];
         let mut maxSymbolValueBegin = maxSymbolValue;
         let largestBegin = crate::compress::hist::HIST_count_simple(
             &mut count,
@@ -1893,9 +1901,11 @@ pub fn HUF_compress_internal(
         }
     }
 
-    // Histogram.
-    let mut count = [0u32; HUF_SYMBOLVALUE_MAX as usize + 1];
-    let mut hist_wksp = [0u32; crate::compress::hist::HIST_WKSP_SIZE_U32];
+    // Histogram. Heap-allocated 1 KiB count + 4 KiB parallel-stripe
+    // workspace: the 2026-12-20 PANIC moved every workspace in this codec
+    // off the 8 KiB no-guard-page kernel stack.
+    let mut count = vec![0u32; HUF_SYMBOLVALUE_MAX as usize + 1];
+    let mut hist_wksp = vec![0u32; crate::compress::hist::HIST_WKSP_SIZE_U32];
     let largest = HIST_count_wksp(&mut count, &mut maxSymbolValue, src, &mut hist_wksp);
     if crate::common::error::ERR_isError(largest) {
         return largest;
@@ -1924,8 +1934,9 @@ pub fn HUF_compress_internal(
         }
     }
 
-    // Build fresh CTable.
-    let mut ctable = [HUF_CElt::default(); HUF_SYMBOLVALUE_MAX as usize + 2];
+    // Build fresh CTable. 1 KiB table (258 × usize): heap-allocated
+    // (2026-12-20 kernel-stack budget — see `HIST_countFast`).
+    let mut ctable = vec![HUF_CElt::default(); HUF_SYMBOLVALUE_MAX as usize + 2];
     huffLog =
         HUF_optimalTableLog_internal(huffLog, srcSize, maxSymbolValue, &mut ctable, &count, flags);
     let maxBits = HUF_buildCTable(&mut ctable, &count, maxSymbolValue, huffLog);

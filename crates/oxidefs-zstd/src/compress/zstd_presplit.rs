@@ -41,11 +41,23 @@ fn hash2(p: &[u8], hashLog: u32) -> usize {
     ((v.wrapping_mul(KNUTH)) >> (32 - hashLog)) as usize
 }
 
-/// Port of `Fingerprint`.
+/// Port of `Fingerprint`. The 4 KiB `events` histogram is heap-backed
+/// (2026-12-20 PANIC: two of these plus a third in `ZSTD_splitBlock`
+/// materialized a 12 KiB frame on the 8 KiB no-guard-page kernel stack —
+/// the exact failure class of the box's double fault).
 #[derive(Debug, Clone)]
 struct Fingerprint {
-    events: [u32; HASHTABLESIZE],
+    events: Vec<u32>,
     nbEvents: usize,
+}
+
+impl Fingerprint {
+    fn new() -> Self {
+        Self {
+            events: vec![0u32; HASHTABLESIZE],
+            nbEvents: 0,
+        }
+    }
 }
 
 /// Port of `FPStats`.
@@ -55,18 +67,18 @@ struct FPStats {
     newEvents: Fingerprint,
 }
 
+impl FPStats {
+    fn new() -> Self {
+        Self {
+            pastEvents: Fingerprint::new(),
+            newEvents: Fingerprint::new(),
+        }
+    }
+}
+
 /// Port of `initStats`.
 fn initStats(fpstats: &mut FPStats) {
-    *fpstats = FPStats {
-        pastEvents: Fingerprint {
-            events: [0u32; HASHTABLESIZE],
-            nbEvents: 0,
-        },
-        newEvents: Fingerprint {
-            events: [0u32; HASHTABLESIZE],
-            nbEvents: 0,
-        },
-    }
+    *fpstats = FPStats::new();
 }
 
 /// Port of `addEvents` (zstd_preSplit.c). Walks `src` at stride
@@ -212,16 +224,7 @@ fn ZSTD_splitBlock_byChunks(block: &[u8], level: i32) -> usize {
     let level = level as usize;
     let record_f = RECORDS_FS[level];
     let hashLog = HASH_PARAMS[level];
-    let mut fpstats = FPStats {
-        pastEvents: Fingerprint {
-            events: [0u32; HASHTABLESIZE],
-            nbEvents: 0,
-        },
-        newEvents: Fingerprint {
-            events: [0u32; HASHTABLESIZE],
-            nbEvents: 0,
-        },
-    };
+    let mut fpstats = FPStats::new();
     let mut penalty = THRESHOLD_PENALTY;
     initStats(&mut fpstats);
     record_f(&mut fpstats.pastEvents, &block[..CHUNKSIZE], CHUNKSIZE);
@@ -252,16 +255,7 @@ fn ZSTD_splitBlock_fromBorders(block: &[u8]) -> usize {
     const SEGMENT_SIZE: usize = 512;
     debug_assert_eq!(block.len(), 128 << 10);
 
-    let mut fpstats = FPStats {
-        pastEvents: Fingerprint {
-            events: [0u32; HASHTABLESIZE],
-            nbEvents: 0,
-        },
-        newEvents: Fingerprint {
-            events: [0u32; HASHTABLESIZE],
-            nbEvents: 0,
-        },
-    };
+    let mut fpstats = FPStats::new();
     initStats(&mut fpstats);
     HIST_add(&mut fpstats.pastEvents.events, &block[..SEGMENT_SIZE]);
     HIST_add(
@@ -274,10 +268,7 @@ fn ZSTD_splitBlock_fromBorders(block: &[u8]) -> usize {
         return block.len();
     }
     // Probe the middle.
-    let mut middle = Fingerprint {
-        events: [0u32; HASHTABLESIZE],
-        nbEvents: 0,
-    };
+    let mut middle = Fingerprint::new();
     let mid = block.len() / 2;
     HIST_add(
         &mut middle.events,
@@ -391,10 +382,7 @@ mod tests {
 
     #[test]
     fn addEvents_counts_partial_final_stride_like_c_loop() {
-        let mut fp = Fingerprint {
-            events: [0u32; HASHTABLESIZE],
-            nbEvents: 0,
-        };
+        let mut fp = Fingerprint::new();
         let src = [7; CHUNKSIZE];
         addEvents_generic(&mut fp, &src, 43, 8);
         assert_eq!(fp.nbEvents, (CHUNKSIZE - 1) / 43);
@@ -403,16 +391,7 @@ mod tests {
 
     #[test]
     fn flushEvents_copies_new_into_past_and_zeros_new() {
-        let mut stats = FPStats {
-            pastEvents: Fingerprint {
-                events: [0u32; HASHTABLESIZE],
-                nbEvents: 0,
-            },
-            newEvents: Fingerprint {
-                events: [0u32; HASHTABLESIZE],
-                nbEvents: 0,
-            },
-        };
+        let mut stats = FPStats::new();
         stats.newEvents.events[7] = 3;
         stats.newEvents.events[99] = 11;
         stats.newEvents.nbEvents = 14;
@@ -428,14 +407,8 @@ mod tests {
 
     #[test]
     fn removeEvents_subtracts_bucketwise() {
-        let mut acc = Fingerprint {
-            events: [0u32; HASHTABLESIZE],
-            nbEvents: 0,
-        };
-        let mut slice = Fingerprint {
-            events: [0u32; HASHTABLESIZE],
-            nbEvents: 0,
-        };
+        let mut acc = Fingerprint::new();
+        let mut slice = Fingerprint::new();
         acc.events[3] = 9;
         acc.events[8] = 5;
         acc.nbEvents = 14;

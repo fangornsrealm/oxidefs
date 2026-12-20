@@ -310,14 +310,18 @@ fn dispatch(
     // trivially copyable (POD), so the raw byte copy constructs a valid
     // `ZfsCmdWire`.
     let mut wire: Box<ZfsCmdWire> = {
-        let boxed = Box::<ZfsCmdWire>::new_uninit();
+        // `ManuallyDrop` keeps the source `Box<MaybeUninit<ZfsCmdWire>>` from
+        // being dropped (which would free the same memory that
+        // `Box::from_raw(raw)` below takes ownership of).
+        let mut boxed = core::mem::ManuallyDrop::new(Box::<ZfsCmdWire>::new_uninit());
+        let raw: *mut ZfsCmdWire = core::ptr::addr_of_mut!(*boxed) as *mut _ as *mut ZfsCmdWire;
         unsafe {
             core::ptr::copy_nonoverlapping(
                 zc,
-                boxed.as_mut_ptr().cast::<u8>(),
+                raw.cast::<u8>(),
                 core::mem::size_of::<ZfsCmdWire>(),
             );
-            Box::from_raw(boxed)
+            Box::from_raw(raw)
         }
     };
 
