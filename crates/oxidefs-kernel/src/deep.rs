@@ -52,6 +52,14 @@ mod host {
     /// body is identical, only the dispatch is a no-op).
     pub type DeepFn = unsafe extern "C" fn(*mut core::ffi::c_void) -> isize;
 
+    /// The function-pointer type for the **sync** pool (mirrors the kernel
+    /// `oxidefs_sync_fn`): an `extern "C" fn(*mut c_void) -> isize`. Same
+    /// ABI as `DeepFn` — the trampoline shape is identical; only the
+    /// pool it's dispatched onto differs (the sync worker, not the deep
+    /// worker). See `oxidefs_backend.c` for the `oxidefs_sync_workqueue_*`
+    /// pool and `oxidefs_run_sync` dispatch.
+    pub type SyncFn = unsafe extern "C" fn(*mut core::ffi::c_void) -> isize;
+
     /// Run the deep work **inline** (the host build).
     ///
     /// This is the no-op dispatch: the work runs on the caller's stack (a
@@ -81,8 +89,17 @@ mod host {
         unsafe { f(arg) }
     }
 
+    /// Run the sync work **inline** (the host build) — a no-op dispatch
+    /// (the host tests assume inline execution, R7).
+    pub fn run_sync_raw(f: SyncFn, arg: *mut core::ffi::c_void) -> isize {
+        unsafe { f(arg) }
+    }
+
     /// Destroy the deep workqueue (host: no-op).
     pub fn deep_workqueue_destroy() {}
+
+    /// Destroy the sync workqueue (host: no-op).
+    pub fn sync_workqueue_destroy() {}
 }
 
 #[cfg(not(feature = "no_std"))]
@@ -101,6 +118,13 @@ mod kernel {
     /// trampoline a heap-result pointer tagged with bit 0 for Err).
     pub type DeepFn = unsafe extern "C" fn(*mut core::ffi::c_void) -> isize;
 
+    /// The function-pointer type for the **sync** pool (mirrors the C
+    /// `oxidefs_sync_fn`): an `extern "C" fn(*mut c_void) -> isize`
+    /// (C `long`, 8 bytes on x86-64). Same ABI as `DeepFn` — the trampoline
+    /// shape is identical; only the pool it's dispatched onto differs (the
+    /// sync worker, not the deep worker).
+    pub type SyncFn = unsafe extern "C" fn(*mut core::ffi::c_void) -> isize;
+
     extern "C" {
         /// Provided by `kernel/oxidefs-kmodule/backend.c`. Queues the
         /// trampoline on the deep workqueue and waits for it to complete
@@ -115,6 +139,19 @@ mod kernel {
         /// destroys the deep workqueue (at rmmod, called from
         /// `EngineFree::drop`).
         fn oxidefs_deep_workqueue_destroy();
+
+        /// Provided by `kernel/oxidefs-kmodule/backend.c`. Queues the
+        /// trampoline on the **sync** workqueue (1 dedicated worker) and
+        /// waits for it to complete (bounded, 300 s). Same semantics as
+        /// `oxidefs_run_deep`; dispatches onto the `dp_sync_taskq`
+        /// equivalent pool. See `oxidefs_backend.c` for the pool globals.
+        fn oxidefs_run_sync(fn_ptr: SyncFn, arg: *mut core::ffi::c_void) -> isize;
+
+        /// Flushes + destroys the sync workqueue (at rmmod, called from
+        /// `EngineFree::drop` *before* `oxidefs_deep_workqueue_destroy`
+        /// — a sync worker may be in a cross-pool wait on the deep pool's
+        /// `Zio::execute`, so the sync workers must drain first).
+        fn oxidefs_sync_workqueue_destroy();
     }
 
     /// Run the deep work on the **second kworker** (the kernel build).
@@ -147,9 +184,35 @@ mod kernel {
         unsafe { oxidefs_run_deep(f, arg) }
     }
 
+    /// Run the sync work on the **dedicated sync worker** (the kernel
+    /// build).
+    ///
+    /// Queues the trampoline on `ox_sync_tq` (1 worker, fresh 8 KiB
+    /// kernel stack) and blocks in `cv_timedwait(300 s)`. The caller's
+    /// stack only pays for the dispatch + wait frame, not for the callee
+    /// chain (`DslPool::sync → write_dataset → DslExecutor → Objset /
+    /// Dnode → ArcCache` — 10–17 KiB of chain).
+    ///
+    /// # Safety
+    ///
+    /// Same safety contract as [`run_deep_raw`] (R2/R3/R4, no lock
+    /// acquisition in the worker). The trampoline receives a
+    /// heap-resident `Box<SyncArgs>` (the `&mut Spa` / `&dyn TimeSource`
+    /// references are `Send` — verified at the `Spa::sync` call site).
+    pub fn run_sync_raw(f: SyncFn, arg: *mut core::ffi::c_void) -> isize {
+        unsafe { oxidefs_run_sync(f, arg) }
+    }
+
     /// Destroy the deep workqueue (at rmmod).
     pub fn deep_workqueue_destroy() {
         unsafe { oxidefs_deep_workqueue_destroy() }
+    }
+
+    /// Destroy the sync workqueue (at rmmod, *before* the deep pool —
+    /// a sync worker may be in a cross-pool wait on the deep pool's
+    /// `Zio::execute`).
+    pub fn sync_workqueue_destroy() {
+        unsafe { oxidefs_sync_workqueue_destroy() }
     }
 }
 

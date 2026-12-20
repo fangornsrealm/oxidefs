@@ -228,10 +228,11 @@ def main() -> int:
     calls = call_graph(ko)
     edges = sum(len(v) for v in calls.values())
 
-    barrier = {n for n in peak if n == "oxidefs_run_deep"
-               or "run_deep_raw" in n}
+    barrier = {n for n in peak if n in ("oxidefs_run_deep", "oxidefs_run_sync")
+               or "run_deep_raw" in n or "run_sync_raw" in n}
     if not barrier:
-        print("stack-chain-guard: WARNING — no oxidefs_run_deep barrier "
+        print("stack-chain-guard: WARNING — no oxidefs_run_deep / "
+              "oxidefs_run_sync barrier "
               "found in the module; the deep-work path will be counted "
               "inline (worst-case bound).")
 

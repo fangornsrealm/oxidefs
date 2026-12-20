@@ -737,6 +737,177 @@ oxidefs_run_deep(long (*fn_ptr)(void *), void *arg)
 }
 
 /*
+ * ─────────────────────────────────────────────────────────────────────
+ * Sync-worker pool (the `dp_sync_taskq` equivalent).
+ *
+ * The 2026-12-20 double-fault class: the deep callee chains
+ * (`Spa::sync → DslPool::sync → write_dataset → DslExecutor → Objset /
+ * Dnode → ArcCache`) are 10–17 KiB of real, single-execution-path stack
+ * depth (measured with `stack-chain-guard.py`). The deep pool above is the
+ * `spa_zio_taskq` equivalent (the transform + I/O leaf); the sync pool
+ * here is the `dp_sync_taskq` equivalent (the MOS / DSL / label commit).
+ * `Spa::sync`'s deep body runs on the sync worker's fresh 8 KiB kernel
+ * stack, so the caller's stack only pays for the dispatch + wait frame —
+ * exactly the split ZFS uses (C `spa_sync`: `dsl_pool_sync` on
+ * `dp->dp_sync_taskq`, `vdev_config_sync` / `Zio::execute` on
+ * `spa->spa_zio_taskq`).
+ *
+ * One worker is enough and is the safe choice: a caller can *always*
+ * dispatch to a single-worker pool (it never waits behind itself — the
+ * sync body never re-dispatches to the sync pool, so the only deadlock
+ * a single worker could cause is self-dispatch, which does not happen).
+ * Multiple workers would just be wasted kernel stacks for what is
+ * inherently per-pool serialized work (`Spa` is `!Sync` — at most one
+ * sync in flight per pool, and pools are rare).
+ */
+#define OX_SYNC_NWORKERS	1
+#define OX_SYNC_TIMEOUT_S	300
+
+static struct taskqueue *ox_sync_tq;
+static struct mtx	ox_sync_handoff_mtx;
+static struct cv	ox_sync_cv;
+static int		ox_sync_inited;
+
+static void
+ox_sync_work_fn(void *context, int pending)
+{
+	struct ox_deep_work *dw = context;
+
+	(void)pending;
+	/* Same body as `ox_deep_work_fn` (the trampoline ABI is shared):
+	 * run the fn, then hand the result back to the waiting caller.
+	 * Separate hand-off mutex / cv from the deep pool so the two
+	 * pools don't share a wakeup source (a deep worker finishing would
+	 * needlessly wake a sync waiter, and vice versa). */
+	dw->rc = dw->fn(dw->arg);
+
+	mtx_lock(&ox_sync_handoff_mtx);
+	dw->done = 1;
+	cv_broadcast(&ox_sync_cv);
+	mtx_unlock(&ox_sync_handoff_mtx);
+}
+
+/* The public C API: `oxidefs_cdev.c` inits + destroys at module
+ * load/unload. The sync pool is torn down *before* the deep pool at
+ * unload: a sync worker might be running a `Spa::sync` body that calls
+ * into the deep pool's `Zio::execute` (a cross-pool wait), so the deep
+ * pool must stay live until all sync workers are drained.
+ * `taskqueue_free` drains in-flight work, so by the time
+ * `oxidefs_sync_workqueue_destroy` returns no sync worker can be in a
+ * cross-pool wait, and the deep pool can then be safely freed. */
+int
+oxidefs_sync_workqueue_init(void)
+{
+	struct taskqueue *tq;
+	int error;
+
+	if (ox_sync_inited) {
+		return (0);
+	}
+
+	mtx_init(&ox_sync_handoff_mtx, "oxsynctask", NULL, MTX_DEF);
+	cv_init(&ox_sync_cv, "oxsync");
+
+	tq = taskqueue_create("oxidefs_sync", M_WAITOK,
+	    taskqueue_thread_enqueue, &ox_sync_tq);
+	if (tq == NULL) {
+		mtx_destroy(&ox_sync_handoff_mtx);
+		cv_destroy(&ox_sync_cv);
+		return (ENOMEM);
+	}
+	ox_sync_tq = tq;
+	error = taskqueue_start_threads(&ox_sync_tq, OX_SYNC_NWORKERS, PWAIT,
+	    "oxidefs_sync%%d");
+	if (error != 0) {
+		taskqueue_free(ox_sync_tq);
+		ox_sync_tq = NULL;
+		mtx_destroy(&ox_sync_handoff_mtx);
+		cv_destroy(&ox_sync_cv);
+		return (error);
+	}
+	ox_sync_inited = 1;
+	return (0);
+}
+
+void
+oxidefs_sync_workqueue_destroy(void)
+{
+	if (!ox_sync_inited)
+		return;
+	/* Must run *before* `oxidefs_deep_workqueue_destroy` (see the
+	 * ordering comment above the `init` fn). */
+	taskqueue_free(ox_sync_tq);
+	ox_sync_tq = NULL;
+	cv_destroy(&ox_sync_cv);
+	mtx_destroy(&ox_sync_handoff_mtx);
+	ox_sync_inited = 0;
+}
+
+/*
+ * oxidefs_run_sync - run the "sync work" trampoline on the sync worker.
+ *
+ * Same semantics as `oxidefs_run_deep` (heap-resident `Box<SyncArgs>`,
+ * 300 s bounded wait, timeout → leak the work item + return -EIO), but
+ * dispatches on the dedicated sync pool (one worker, `PWAIT`). The
+ * caller's stack only pays the dispatch + wait frame.
+ */
+long
+oxidefs_run_sync(long (*fn_ptr)(void *), void *arg)
+{
+	struct ox_deep_work *dw;
+	long ret;
+
+	if (!ox_sync_inited || ox_sync_tq == NULL) {
+		printf("oxidefs: FATAL — sync dispatch requested but the "
+		    "sync worker pool is not initialized (module load "
+		    "failure?); returning -EIO\n");
+		return (-5);	/* -EIO */
+	}
+
+	dw = malloc(sizeof(*dw), M_OXIDEFS, M_WAITOK);
+	if (dw == NULL)
+		return (-12);	/* -ENOMEM */
+	dw->fn = fn_ptr;
+	dw->arg = arg;
+	dw->rc = 0;
+	dw->done = 0;
+	dw->leak = 0;
+	TASK_INIT(&dw->t, PWAIT, ox_sync_work_fn, dw);
+
+	if (taskqueue_enqueue(ox_sync_tq, &dw->t) != 0) {
+		free(dw, M_OXIDEFS);
+		return (-12);	/* -ENOMEM */
+	}
+
+	{
+		int ticks;
+
+		ticks = OX_SYNC_TIMEOUT_S * hz;
+		mtx_lock(&ox_sync_handoff_mtx);
+		while (dw->done == 0) {
+			if (cv_timedwait(&ox_sync_cv, &ox_sync_handoff_mtx,
+			    ticks) != 0) {
+				printf("oxidefs: FATAL — sync dispatch "
+				    "timed out after %d s (worker parked "
+				    "/ dead); returning -EIO (work item "
+				    "leaked, box survives)\n",
+				    OX_SYNC_TIMEOUT_S);
+				dw->leak = 1;
+				mtx_unlock(&ox_sync_handoff_mtx);
+				return (-5);	/* -EIO */
+			}
+		}
+		ret = dw->rc;
+		mtx_unlock(&ox_sync_handoff_mtx);
+	}
+
+	if (dw->leak == 0) {
+		free(dw, M_OXIDEFS);
+	}
+	return (ret);
+}
+
+/*
  * oxidefs_deep_workqueue_destroy - flush + destroy the deep worker pool.
  *
  * Called at unload (before the pool / ctx are freed). `taskqueue_free`

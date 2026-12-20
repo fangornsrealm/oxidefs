@@ -296,6 +296,8 @@ extern void oxidefs_engine_unload_begin(void);
 extern int  oxidefs_deep_workqueue_init(void);
 extern void oxidefs_deep_workqueue_destroy(void);
 extern int  oxidefs_deep_worker_count(void);
+extern int  oxidefs_sync_workqueue_init(void);
+extern void oxidefs_sync_workqueue_destroy(void);
 
 /*
  * oxfs_init - the `MOD_LOAD` handler.
@@ -378,8 +380,33 @@ oxfs_init(void)
 		return (error);
 	}
 
+	/* The sync-worker pool (the 2026-12-20 stack-frame class, the
+	 * `dp_sync_taskq` equivalent): the `Spa::sync` deep body
+	 * (`DslPool::sync → write_dataset → DslExecutor → Objset / Dnode
+	 * → ArcCache`, 10–17 KiB of chain) runs on its fresh 8 KiB
+	 * worker stack, so the ioctl thread's own 8 KiB stack only pays
+	 * the dispatch + wait frame. Same load-failure contract as the
+	 * deep pool: a missing sync worker would let the engine's sync
+	 * paths self-deadlock on a single busy worker, so a pool-creation
+	 * failure is a hard load failure. */
+	error = oxidefs_sync_workqueue_init();
+	if (error != 0) {
+		printf("oxidefs: FATAL — sync-worker pool init failed "
+		    "(%d); refusing to load\n", error);
+		oxidefs_deep_workqueue_destroy();
+		oxidefs_engine_shutdown();
+		destroy_dev(oxfsdev);
+		oxfsdev = NULL;
+		if (oxfs_root_token != NULL) {
+			root_mount_rel(oxfs_root_token);
+			oxfs_root_token = NULL;
+		}
+		return (error);
+	}
+
 	printf("oxidefs: /dev/oxidefs registered (engine live, "
-	    "%d deep workers)\n", oxidefs_deep_worker_count());
+	    "%d deep workers, 1 sync worker)\n",
+	    oxidefs_deep_worker_count());
 	return (0);
 }
 
@@ -410,6 +437,11 @@ oxfs_fini(void)
 	int error;
 
 	oxidefs_engine_unload_begin();
+	/* Order: sync pool *before* deep pool (the sync worker may be in
+	 * a cross-pool wait on the deep pool's `Zio::execute` at unload;
+	 * `taskqueue_free` drains in-flight sync work first, so by the
+	 * time the deep pool is freed no worker can reference it). */
+	oxidefs_sync_workqueue_destroy();
 	oxidefs_deep_workqueue_destroy();
 	error = oxidefs_engine_shutdown();
 	if (error == 0) {

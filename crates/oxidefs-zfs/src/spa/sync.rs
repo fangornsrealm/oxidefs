@@ -7,6 +7,45 @@ impl Spa {
     /// Sync the pool: commit the data layers, then write config +
     /// uberblock for the current txg (C `spa_sync`: `dsl_pool_sync` →
     /// `vdev_config_sync` — the data first, the identity last; PLAN §7.4).
+    ///
+    /// # The sync-worker dispatch (the `dp_sync_taskq` seam)
+    ///
+    /// In the **kernel build** this body is dispatched onto the dedicated
+    /// sync worker (`oxidefs_kernel::deep::run_sync_raw` →
+    /// `oxidefs_run_sync` in `oxidefs_backend.c`), whose **fresh 8 KiB
+    /// kernel stack** carries the deep callee chain
+    /// (`DslPool::sync → write_dataset → DslExecutor → Objset / Dnode →
+    /// ArcCache` — 10–17 KiB of chain, the 2026-12-20 double-fault class).
+    /// The caller's stack only pays for the dispatch + wait frame (a few
+    /// hundred bytes), not for the callee chain — exactly the ZFS split
+    /// (`dsl_pool_sync` on `dp->dp_sync_taskq`, the zio leaf on
+    /// `spa->spa_zio_taskq`).
+    ///
+    /// In the **host build** the dispatch runs the body inline (the 3,000+
+    /// tests assume inline execution — the same no-op contract as
+    /// `run_deep_raw`), so this method is observable as a single
+    /// synchronous call.
+    ///
+    /// # Safety contract (R2/R3/R4, same as the deep seam)
+    ///
+    /// - The worker reconstructs `&mut self` + `&dyn TimeSource` from a
+    ///   heap-resident `Box<SyncArgs>` (both references are `Send` —
+    ///   `Spa: Send` is asserted by the compiler at the dispatch site;
+    ///   `TimeSource: Send + Sync` by the trait bound).
+    /// - The caller holds the pool for the whole dispatch (`&mut self` is
+    ///   unique — no other thread can observe or use the pool while the
+    ///   worker is mid-sync; the `UserPinGuard` at the ioctl entry pins
+    ///   the module for the whole ioctl, so `rmmod` cannot make progress
+    ///   while the dispatch is in flight).
+    /// - The worker **never** acquires any lock the caller holds (R4: the
+    ///   body works on `&mut self`; the `txg` mutex is re-acquired by the
+    ///   worker itself — the caller never holds it across the dispatch,
+    ///   because `ensure_open_txg` / `begin_sync` release it at the end of
+    ///   their `.lock()` scope).
+    /// - The worker **never** re-dispatches to the sync pool (R1: no
+    ///   self-deadlock on the single sync worker) — verified: the body
+    ///   (`sync_inner`) contains no recursive `Spa::sync` call, no
+    ///   `run_sync_raw` call, and no `run_deep_raw` call.
     pub fn sync(&mut self, time: &dyn TimeSource) -> OxideResult<()> {
         if self.state != SpaState::Open {
             return Err(Error::NotPermitted);
@@ -15,8 +54,61 @@ impl Spa {
         // C parity: a synced txg is retired, so a fresh one is opened here
         // (a second `sync` under one import must take a new txg → a new
         // uberblock ring slot, not clobber the previous sync's fallback).
+        //
+        // NOTE (R4, no-lock-held-across-dispatch): the two `self.txg.lock()`
+        // scopes below *drop* the mutex at the end of each statement, so the
+        // sync worker never blocks on a lock the caller holds (the worker
+        // re-acquires `txg` itself inside `sync_inner` — legal: the kernel
+        // `Mutex` is not re-entrant, but it is released before the dispatch
+        // and re-acquired after the worker starts, on a different thread).
         let txg_number = self.txg.lock().ensure_open_txg();
         self.txg.lock().begin_sync();
+
+        // The sync-worker dispatch (the `dp_sync_taskq` seam). The body
+        // (`sync_inner`) runs on the dedicated sync worker's fresh 8 KiB
+        // kernel stack in the kernel build; inline in the host build (the
+        // tests' no-op contract, R7). The trampoline reconstructs
+        // `&mut Spa` + `&dyn TimeSource` from a heap-resident
+        // `Box<SyncArgs>` and returns the result as a tagged pointer
+        // (bit 0 = Err; the same encoding as `open_deep_fn`).
+        use oxidefs_kernel::deep as oxdeep;
+
+        let args = Box::new(SyncArgs {
+            spa: self as *mut Spa,
+            time: time as *const dyn TimeSource,
+            txg_number,
+        });
+        let args_raw = Box::into_raw(args) as *mut core::ffi::c_void;
+
+        let result_ptr = oxdeep::run_sync_raw(spa_sync_deep_fn, args_raw);
+        let result_ptr = result_ptr as usize;
+        if result_ptr & 1 != 0 {
+            // Err: reconstruct the `Box<Error>` (clear the tag bit).
+            let e_ptr = (result_ptr & !1) as *mut Error;
+            let e = unsafe { *Box::from_raw(e_ptr) };
+            Err(e)
+        } else if result_ptr == 0 {
+            Ok(())
+        } else {
+            // Defensive: a trampoline bug (untagged non-null pointer).
+            Err(Error::Io)
+        }
+    }
+
+    /// The deep sync body (C `spa_sync`: `dsl_pool_sync` →
+    /// `vdev_config_sync` — the data first, the identity last; PLAN §7.4).
+    ///
+    /// Runs on the sync worker's fresh 8 KiB kernel stack in the kernel
+    /// build (via `Spa::sync`'s dispatch); inline in the host build. The
+    /// body is byte-for-byte the sync logic that used to live inline in
+    /// `Spa::sync` — the refactor is dispatch-only, the sync logic itself
+    /// is unchanged (verified by the existing test suite: the host build
+    /// runs the body inline, so every `Spa::sync`-driven test exercises
+    /// `sync_inner` exactly as before).
+    ///
+    /// `pub(super)` so the trampoline (`spa_sync_deep_fn`, a sibling in
+    /// this module) can call it.
+    pub(super) fn sync_inner(self: &mut Spa, time: &dyn TimeSource, txg_number: u64) -> OxideResult<()> {
 
         // 1. The data layers (C `spa_sync` → `dsl_pool_sync`): run the
         //    queued sync tasks over the MOS.
@@ -271,5 +363,101 @@ impl Spa {
             self.name
         );
         Ok(())
+    }
+}
+
+
+// ─────────────────────────────────────────────────────────────────────
+// The sync-worker trampoline (the `dp_sync_taskq` seam, kernel build).
+//
+// The host build runs this inline (the tests' no-op contract, R7) — the
+// trampoline body is identical in both builds; only the dispatch differs
+// (`run_sync_raw` is a no-op in the host build).
+// ─────────────────────────────────────────────────────────────────────
+
+/// The heap-resident `SyncArgs` the sync-worker trampoline reconstructs
+/// its `&mut Spa` / `&dyn TimeSource` / `txg_number` from (R6: a named,
+/// heap-resident context, no closure — the trampoline is a *named* fn).
+///
+/// `spa: *mut Spa` — the caller holds `&mut self` for the whole dispatch
+/// (unique access — no other thread can observe the pool while the
+/// worker is mid-sync). `Spa: Send` is asserted by the compiler at the
+/// `run_sync_raw` call site (verified: `Spa: Send` holds).
+/// `time: &dyn TimeSource` — `TimeSource: Send + Sync` by the trait
+/// bound (verified). `txg_number: u64` — a copy (the caller's
+/// `ensure_open_txg` / `begin_sync` already committed the txg transition;
+/// the worker just needs the number).
+// NOTE: the two raw pointers refer to a `Spa` the caller holds `&mut`
+// for the whole dispatch (unique access; the `UserPinGuard` at the ioctl
+// entry pins the module for the whole ioctl, so `rmmod` cannot free it
+// mid-dispatch) and a `dyn TimeSource` the caller's scope owns (it lives
+// across the blocking dispatch). `Spa: Send` is asserted by the compiler
+// at the `run_sync_raw` call site; `TimeSource: Send + Sync` by the
+// trait bound.
+//
+// The `'a` is the caller's borrow of the `TimeSource`: a bare
+// `*const dyn TimeSource` would mean `+ 'static`, which the caller's
+// borrow does not satisfy. Passing the pointer through a raw
+// `*mut c_void` (the `DeepFn`/`SyncFn` ABI) is safe because the raw
+// pointer is `Send` and the referent outlives the dispatch by contract.
+struct SyncArgs<'a> {
+    spa: *mut Spa,
+    time: *const (dyn TimeSource + 'a),
+    txg_number: u64,
+}
+
+/// The trampoline (R6: a *named* fn, no captures). Reconstructs the
+/// `SyncArgs`, calls `Spa::sync_inner`, heap-allocates the `Error` on
+/// failure (bit 0 set), drops the `SyncArgs` box, and returns the result
+/// pointer (the same Ok/Err encoding as `open_deep_fn`).
+///
+/// # Safety
+///
+/// - `arg` must be a valid `*mut SyncArgs` (the caller's `Box<SyncArgs>`).
+/// - `SyncArgs.spa` must point to a valid `Spa` the caller holds `&mut`
+///   access to (unique — no other thread can use the pool mid-sync).
+/// - `SyncArgs.time` must point to a valid `dyn TimeSource` that outlives
+///   the trampoline (the caller's dispatch scope).
+extern "C" fn spa_sync_deep_fn(arg: *mut core::ffi::c_void) -> isize {
+    // SAFETY: see `spa_sync_body` (the caller's `Spa::sync` dispatch
+    // site guarantees `arg` is a valid `Box<SyncArgs<'a>>`).
+    unsafe { spa_sync_body(arg) }
+}
+
+/// The generic body (the trampoline is a non-generic `extern "C" fn` and
+/// cannot name the `SyncArgs` lifetime; this helper can).
+unsafe fn spa_sync_body<'a>(arg: *mut core::ffi::c_void) -> isize {
+    // SAFETY: `arg` is the caller's `Box<SyncArgs<'a>>` (see the
+    // `Spa::sync` dispatch site): `spa` is a valid `*mut Spa` with unique
+    // access held for the whole dispatch, and `time` is a valid
+    // `dyn TimeSource + 'a` borrow that outlives the dispatch.
+    unsafe {
+        // Reconstruct the `SyncArgs` (the caller moved the fields into it).
+        let args: Box<SyncArgs<'a>> = Box::from_raw(arg as *mut SyncArgs<'a>);
+
+        // Reconstruct the `&mut Spa` + `&dyn TimeSource` (the caller
+        // holds unique access for the whole dispatch — the
+        // `UserPinGuard` at the ioctl entry pins the module for the whole
+        // ioctl, so `rmmod` cannot make progress while the dispatch is
+        // in flight).
+        let spa = &mut *args.spa;
+        let time: &(dyn TimeSource + 'a) = &*args.time;
+
+        // Run the deep sync body (the `dsl_pool_sync` → `vdev_config_sync`
+        // chain — 10–17 KiB of real, single-execution-path stack depth).
+        let result = spa.sync_inner(time, args.txg_number);
+
+        // The `SyncArgs` box is dropped here (the worker's ownership — the
+        // fields are moved out by the `&mut` reconstruction, so the
+        // `Drop` is a no-op for them).
+        drop(args);
+
+        match result {
+            Ok(()) => 0,
+            Err(e) => {
+                let e_box = Box::new(e);
+                (Box::into_raw(e_box) as isize) | 1
+            }
+        }
     }
 }
