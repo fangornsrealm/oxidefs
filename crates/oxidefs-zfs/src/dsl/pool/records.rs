@@ -554,6 +554,63 @@ impl DslPool {
     /// - [`Error::DatasetNotFound`] — no dataset with `dsobj`;
     /// - the mapped ZIO error on a write failure.
     pub fn write_dataset(&mut self, dsobj: u64, txg: Txg) -> OxideResult<()> {
+        // The 2026-12-20 double-fault class (8 KiB kernel stack, no guard
+        // page): this body's callee chain
+        // (`Objset::open → Dnode::dnode_sync → ArcCache::commit →
+        // ArcCache read/write` — 3.6 KiB of real, single-execution-path
+        // depth) plus the caller's stack (the ioctl `dispatch →
+        // destroy_dataset → free_dataset` frames, ~6 KiB) exceeds the 8 KiB
+        // stack. `write_dataset` is the **shared leaf** every over-budget
+        // chain (ioctl destroy, create, open, sync) passes through, so this
+        // one dispatch fixes them all: the body runs on a **deep-worker**'s
+        // fresh 8 KiB stack (the `spa_zio_taskq` equivalent — the MOS I/O
+        // leaf), and the caller's stack only pays the dispatch + wait frame.
+        //
+        // Dispatch to the **deep** pool (16 workers), not the sync pool (1
+        // worker): `write_dataset` is itself called *from* the sync worker
+        // (via `Spa::sync` → `DslPool::sync`) and *from* deep workers
+        // (create/open), so it must find a free worker on a different pool.
+        // The deep pool's 16 workers guarantee one (the realistic
+        // concurrent depth is ~4). Verified: the body never re-dispatches
+        // (no `run_deep_raw` / `run_sync_raw` call), so no self-deadlock.
+        use oxidefs_kernel::deep as oxdeep;
+
+        let args = Box::new(WriteDatasetArgs {
+            pool: self as *mut DslPool,
+            dsobj,
+            txg,
+        });
+        let args_raw = Box::into_raw(args) as *mut core::ffi::c_void;
+
+        let result_ptr = oxdeep::run_deep_raw(write_dataset_deep_fn, args_raw);
+        let result_ptr = result_ptr as usize;
+        if result_ptr & 1 != 0 {
+            // Err: reconstruct the `Box<Error>` (clear the tag bit).
+            let e_ptr = (result_ptr & !1) as *mut Error;
+            let e = unsafe { *Box::from_raw(e_ptr) };
+            Err(e)
+        } else if result_ptr == 0 {
+            Ok(())
+        } else {
+            // Defensive: a trampoline bug (untagged non-null pointer).
+            Err(Error::Io)
+        }
+    }
+
+    /// The deep `write_dataset` body (C `dsl_dataset_sync` → the MOS bonus /
+    /// record write). Runs on a deep worker's fresh 8 KiB kernel stack in
+    /// the kernel build (via `write_dataset`'s dispatch); inline in the
+    /// host build (the tests' no-op contract, R7). Byte-for-byte the sync
+    /// logic that used to live inline in `write_dataset` — the refactor is
+    /// dispatch-only.
+    ///
+    /// `pub(super)` so the trampoline (a sibling free fn in this module) can
+    /// call it.
+    pub(super) fn write_dataset_inner(
+        self: &mut DslPool,
+        dsobj: u64,
+        txg: Txg,
+    ) -> OxideResult<()> {
         if self.layout == DslLayout::New {
             let (ds_bytes, dd_bytes, dir_obj, resume) = {
                 let ds = self.datasets.get(&dsobj).ok_or(Error::DatasetNotFound)?;
@@ -622,6 +679,63 @@ pub(super) fn zap_remove_tolerant(
         Ok(()) => Ok(()),
         Err(Error::NotFound) => Ok(()),
         Err(e) => Err(e),
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// The `write_dataset` deep-worker trampoline (the 2026-12-20 stack-frame
+// fix, the `spa_zio_taskq` equivalent — the MOS I/O leaf).
+//
+// The host build runs this inline (the tests' no-op contract, R7) — the
+// trampoline body is identical in both builds; only the dispatch differs
+// (`run_deep_raw` is a no-op in the host build).
+// ─────────────────────────────────────────────────────────────────────
+
+/// The heap-resident `WriteDatasetArgs` the deep-worker trampoline
+/// reconstructs its `&mut DslPool` / `dsobj` / `txg` from (R6: a named,
+/// heap-resident context, no closure).
+///
+/// `pool: *mut DslPool` — the caller holds `&mut self` for the whole
+/// dispatch (unique access; the `UserPinGuard` at the ioctl entry pins
+/// the module for the whole ioctl, so `rmmod` cannot free it
+/// mid-dispatch). `DslPool: Send` is asserted by the compiler at the
+/// `run_deep_raw` call site. `dsobj` / `txg` are copies.
+struct WriteDatasetArgs {
+    pool: *mut DslPool,
+    dsobj: u64,
+    txg: Txg,
+}
+
+/// The trampoline (R6: a *named* fn, no captures). Reconstructs the
+/// `WriteDatasetArgs`, calls `DslPool::write_dataset_inner`,
+/// heap-allocates the `Error` on failure (bit 0 set), drops the
+/// `WriteDatasetArgs` box, and returns the result pointer (the same
+/// Ok/Err encoding as `open_deep_fn`).
+///
+/// # Safety
+///
+/// - `arg` must be a valid `*mut WriteDatasetArgs` (the caller's
+///   `Box<WriteDatasetArgs>`).
+/// - `WriteDatasetArgs.pool` must point to a valid `DslPool` the caller
+///   holds `&mut` access to (unique — no other thread can use the pool
+///   mid-write).
+extern "C" fn write_dataset_deep_fn(arg: *mut core::ffi::c_void) -> isize {
+    // SAFETY: see `write_dataset_deep_fn`'s caller (`DslPool::write_dataset`
+    // dispatch site): `arg` is a valid `Box<WriteDatasetArgs>` with unique
+    // `&mut DslPool` access held for the whole dispatch.
+    unsafe {
+        let args: Box<WriteDatasetArgs> =
+            Box::from_raw(arg as *mut WriteDatasetArgs);
+        let pool = &mut *args.pool;
+        let result = pool.write_dataset_inner(args.dsobj, args.txg);
+        drop(args);
+        match result {
+            Ok(()) => 0,
+            Err(e) => {
+                let e_box = Box::new(e);
+                (Box::into_raw(e_box) as isize) | 1
+            }
+        }
     }
 }
 
