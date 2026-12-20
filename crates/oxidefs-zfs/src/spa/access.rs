@@ -287,10 +287,75 @@ impl Spa {
 
     /// Destroy a dataset of the pool at the current txg (C
     /// `zfs destroy` → `dsl_dataset_destroy`).
+    ///
+    /// The 2026-12-20 double-fault class (8 KiB kernel stack, no guard
+    /// page): `DslPool::destroy_dataset` is the heaviest record op (C
+    /// `dsl_dataset_destroy` → `free_dataset` → `destroy_deadlist` → the
+    /// MOS I/O leaf — a single-execution path of ~6.7 KiB *below* the
+    /// ioctl's `dispatch → BorrowedNvlist → Spa` frames, ~7.3 KiB). Running
+    /// it inline on the ioctl thread (2664 + 3032 + … + 6.7 KiB) is the
+    /// 14.5 KiB `oxidefs_engine_dispatch` chain that double-faults. This
+    /// wrapper therefore dispatches the body to a **deep worker** (16
+    /// workers, fresh 8 KiB kernel stack) — the C `dp_sync_taskq`
+    /// equivalent — exactly as [`Self::open`]/[`Self::create`] already do
+    /// (`open_deep_fn` / `create_deep_fn`). The ioctl thread only pays the
+    /// dispatch + wait frame; the worker's fresh stack runs the destroy
+    /// body + leaf.
+    ///
+    /// Deadlock-free: the destroy body runs inline I/O
+    /// (`z.execute(executor)`, no worker barrier) and never re-dispatches,
+    /// so the deep worker cannot self-wait. `Spa: Send` is asserted by the
+    /// compiler at the `run_deep_raw` call site (the `*mut Spa` hand-off
+    /// is the same model as [`Self::sync`]). The host build runs the
+    /// trampoline inline (the tests' no-op contract, R7), so the 1507-test
+    /// suite exercises the body exactly as before.
     pub fn destroy_dataset(&mut self, name: &str, recursive: bool, defer: bool) -> OxideResult<()> {
         if self.state != SpaState::Open {
             return Err(Error::NotPermitted);
         }
+
+        use oxidefs_kernel::deep as oxdeep;
+
+        // The heap-resident hand-off (R6: a named, heap-resident context,
+        // no closure). `spa: *mut Spa` — the caller holds `&mut self` for
+        // the whole dispatch (unique access; the `UserPinGuard` at the
+        // ioctl entry pins the module, so `rmmod` cannot free it
+        // mid-dispatch). `name` is owned by the worker (the caller moves
+        // it in). `Spa: Send` is asserted by the compiler at the
+        // `run_deep_raw` call site (the same model as `Spa::sync`).
+        // `name` is owned by the worker (the caller borrows it here; the
+        // `String::from` copies it across the thread hand-off — the same
+        // model as `Spa::sync`'s `time: &dyn TimeSource` hand-off).
+        let args = Box::new(DeepDestroyArgs {
+            spa: self as *mut Spa,
+            name: String::from(name),
+            recursive,
+            defer,
+        });
+        let args_raw = Box::into_raw(args) as *mut core::ffi::c_void;
+
+        let result_ptr = oxdeep::run_deep_raw(destroy_dataset_deep_fn, args_raw);
+        let result_ptr = result_ptr as usize;
+        if result_ptr & 1 != 0 {
+            // Err: reconstruct the `Box<Error>` (clear the tag bit).
+            let e_ptr = (result_ptr & !1) as *mut Error;
+            let e = unsafe { *Box::from_raw(e_ptr) };
+            Err(e)
+        } else if result_ptr == 0 {
+            Ok(())
+        } else {
+            // Defensive: a trampoline bug (untagged non-null pointer).
+            Err(Error::Io)
+        }
+    }
+
+    /// The deep `Spa::destroy_dataset` body — byte-for-byte the C
+    /// `dsl_dataset_destroy` record op that used to live inline in
+    /// `destroy_dataset`. Runs on a deep worker's fresh 8 KiB kernel stack
+    /// in the kernel build (via the wrapper's dispatch); inline in the
+    /// host build (the tests' no-op contract, R7). The refactor is
+    /// dispatch-only — the logic is unchanged.
+    pub(super) fn destroy_dataset_inner(&mut self, name: &str, recursive: bool, defer: bool) -> OxideResult<()> {
         self.dsl.destroy_dataset(
             name,
             Txg::from_u64(self.txg.lock().ensure_open_txg()),
@@ -545,5 +610,60 @@ impl Spa {
             self.sync(time)?;
         }
         Ok(enabled)
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// The `Spa::destroy_dataset` deep-worker trampoline (the 2026-12-20
+// stack-frame fix — the C `dp_sync_taskq` equivalent for the heaviest
+// record op, `dsl_dataset_destroy`).
+//
+// The host build runs this inline (the tests' no-op contract, R7) — the
+// trampoline body is identical in both builds; only the dispatch differs
+// (`run_deep_raw` is a no-op in the host build).
+// ─────────────────────────────────────────────────────────────────────
+
+/// The heap-resident `DeepDestroyArgs` the deep-worker trampoline
+/// reconstructs its `&mut Spa` / `name` / `recursive` / `defer` from
+/// (R6: a named, heap-resident context, no closure).
+///
+/// `spa: *mut Spa` — the caller holds `&mut self` for the whole dispatch
+/// (unique access; the `UserPinGuard` at the ioctl entry pins the module
+/// for the whole ioctl, so `rmmod` cannot free it mid-dispatch).
+/// `name: String` is owned by the worker. `Spa: Send` is asserted by the
+/// compiler at the `run_deep_raw` call site.
+struct DeepDestroyArgs {
+    spa: *mut Spa,
+    name: String,
+    recursive: bool,
+    defer: bool,
+}
+
+/// The trampoline (R6: a *named* fn, no captures). Reconstructs the
+/// `DeepDestroyArgs`, calls `Spa::destroy_dataset_inner`, and returns the
+/// result as a tagged heap pointer (the same Ok/Err encoding as
+/// `open_deep_fn` / `spa_sync_deep_fn`): Ok = 0, Err = a `Box<Error>`
+/// pointer tagged with bit 0.
+///
+/// # Safety
+///
+/// - `arg` must be a valid `*mut DeepDestroyArgs` (the caller's
+///   `Box<DeepDestroyArgs>`).
+/// - `DeepDestroyArgs.spa` must point to a valid `Spa` the caller holds
+///   `&mut` access to (unique — no other thread can use the pool
+///   mid-destroy).
+extern "C" fn destroy_dataset_deep_fn(arg: *mut core::ffi::c_void) -> isize {
+    // SAFETY: see `destroy_dataset_deep_fn`'s caller (`Spa::destroy_dataset`
+    // dispatch site): `arg` is a valid `Box<DeepDestroyArgs>` with unique
+    // `&mut Spa` access held for the whole dispatch.
+    unsafe {
+        let a: Box<DeepDestroyArgs> = Box::from_raw(arg as *mut DeepDestroyArgs);
+        let spa = &mut *a.spa;
+        let result = spa.destroy_dataset_inner(&a.name, a.recursive, a.defer);
+        drop(a);
+        match result {
+            Ok(()) => 0,
+            Err(e) => (Box::into_raw(Box::new(e)) as isize) | 1,
+        }
     }
 }

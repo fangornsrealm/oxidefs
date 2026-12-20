@@ -547,7 +547,14 @@ impl Dnode {
         // promotes the tree; a freshly inserted interior slot (a
         // `dnode_increase_indirection` ancestor) is not in it, so add it now
         // (post-promotion) so its (re)serialization below is not skipped.
-        let indblkptrs64_exp = Self::indblkptrs(&self.phys());
+        // M3 kernel-stack budget (2026-12-20): hold ONE `DnodePhys` by-value
+        // (512 B) instead of the 3 separate `self.phys()` temporaries the
+        // original made (lines that read `indblkptrs`, `tail_nblkptr`, and
+        // the top-level `nblkptr`) — 3 × 512 B of redundant stack spills
+        // were the bloat in this 1.5 KiB frame (the disasm of the DslExecutor
+        // monomorphization shows the max rsp offset at 1216 B).
+        let phys = self.phys();
+        let indblkptrs64_exp = Self::indblkptrs(&phys);
         let mut dirty = dirty.clone();
         let level0: Vec<u64> = dirty
             .iter()
@@ -565,7 +572,7 @@ impl Dnode {
         // each interior block it (re)serializes carries `indblkptrs` child
         // blkptrs (oxide's default shift 17 → 1024; a C-origin object at
         // the shift-12 minimum → 32).
-        let indblkptrs = Self::indblkptrs(&self.phys()) as usize;
+        let indblkptrs = Self::indblkptrs(&phys) as usize;
         if indblkptrs == 0 {
             return Err(Error::Corrupt);
         }
@@ -619,7 +626,7 @@ impl Dnode {
         //    bonus-holding dnode exposes only `blkptr[0]` in the tail.
         let ntop = (tree.level_maxblkid(top) + 1)
             .min(DN_MAX_NBLKPTR as u64)
-            .min(Self::tail_nblkptr(self.phys().dn_bonuslen)) as usize;
+            .min(Self::tail_nblkptr(phys.dn_bonuslen)) as usize;
         let mut top_bps = Vec::with_capacity(ntop);
         for i in 0..ntop {
             top_bps.push(self.block(top, i as u64).unwrap_or(BlkPtr::ZERO));
@@ -633,7 +640,7 @@ impl Dnode {
         //    (a drained space map, freed slots still mapped as holes)
         //    reads `dn_used == 0` through this branch.
         let maxblkid = tree.level_maxblkid(0);
-        let used = self.space(true) - self.phys().dn_bonuslen as u64;
+        let used = self.space(true) - phys.dn_bonuslen as u64;
         let mut inner = self.inner.lock();
         inner.phys.dn_nlevels = (top + 1) as u8;
         for (i, bp) in top_bps.iter().enumerate() {
