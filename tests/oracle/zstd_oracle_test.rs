@@ -171,8 +171,23 @@ fn compile_oracle() -> Option<PathBuf> {
     // while we were waiting for the lock).
     if !is_fresh(&src, &out) {
         let compiler = find_c_compiler();
-
+        // On some systems (notably FreeBSD with a /usr/local libzstd from
+        // pkg) the libzstd **dev** files (`zstd.h`, `libzstd.so`) live in a
+        // non-default prefix. If the header is there, pass -I/-L for the
+        // prefix so the parity gate runs instead of skipping.
+        let mut extra_args: Vec<String> = Vec::new();
+        let prefixes = ["/usr/local", "/opt/local", "/usr/local/opt/zstd"];
+        for p in prefixes {
+            if std::path::Path::new(&format!("{p}/include/zstd.h")).exists() {
+                extra_args.push(format!("-I{p}/include"));
+                extra_args.push(format!("-L{p}/lib"));
+                break;
+            }
+        }
         let mut cmd = Command::new(&compiler);
+        for a in &extra_args {
+            cmd.arg(a);
+        }
         cmd.arg(&src)
             .arg("-o")
             .arg(&out)
@@ -189,10 +204,7 @@ fn compile_oracle() -> Option<PathBuf> {
             let stdout = String::from_utf8_lossy(&output.stdout).to_string();
             // A *missing-dev-files* build failure (no `zstd.h` / no `-lzstd`)
             // means this machine cannot run the oracle → skip it, not fail.
-            // (On e.g. this FreeBSD box the libzstd dev files are in a
-            // non-default prefix like /usr/local; the oracle parity gate
-            // simply isn't available there.) Any *other* failure is a real
-            // `zstd_golden.c` bug → fail the test.
+            // Any *other* failure is a real `zstd_golden.c` bug → fail.
             let missing_dev_files = stderr.contains("zstd.h")
                 || stderr.contains("No such file")
                 || stderr.contains("cannot find")
@@ -205,6 +217,9 @@ fn compile_oracle() -> Option<PathBuf> {
                      machine (compiler output: {stderr}{stdout}). The \
                      Rust-side zstd unit/proptest coverage still runs."
                 );
+                unsafe {
+                    libc::flock(lock_file.as_raw_fd(), libc::LOCK_UN);
+                }
                 return None;
             }
             panic!(
@@ -328,7 +343,10 @@ fn c_decompress_line(binary: &Path, block: &[u8], out_len: usize) -> BTreeMap<St
 /// decode (level, version) must match what the C oracle reports.
 #[test]
 fn c_compress_then_rust_decompress_is_byte_identical() {
-    let bin = compile_oracle();
+    let Some(bin) = compile_oracle() else {
+        eprintln!("note: zstd C-oracle unavailable on this machine; skipping");
+        return;
+    };
     let payload = test_payload();
     let hexfile = write_hex_file(&payload);
     for &level in [1u8, 3, 19, 103].iter() {
@@ -382,7 +400,10 @@ fn c_compress_then_rust_decompress_is_byte_identical() {
 /// oracle reports from the header must be the enum level Rust was given.
 #[test]
 fn rust_compress_then_c_decompress_is_byte_identical() {
-    let bin = compile_oracle();
+    let Some(bin) = compile_oracle() else {
+        eprintln!("note: zstd C-oracle unavailable on this machine; skipping");
+        return;
+    };
     let payload = test_payload();
     for &level in [1u8, 3, 19, 103].iter() {
         let block = zstd_compress(&payload, level)
@@ -411,7 +432,10 @@ fn rust_compress_then_c_decompress_is_byte_identical() {
 /// positions (0, 1, 2, 3) and the no-zero-byte fallback.
 #[test]
 fn hdrmeta_parity_with_c() {
-    let bin = compile_oracle();
+    let Some(bin) = compile_oracle() else {
+        eprintln!("note: zstd C-oracle unavailable on this machine; skipping");
+        return;
+    };
     let vectors: [u32; 6] = [
         0x0300_28A5, // level 3, v1.4.5 — shift 1 (the header-comment example)
         0x0028_A503, // the big-endian legacy layout — shift 0
@@ -449,7 +473,10 @@ fn hdrmeta_parity_with_c() {
 /// oracle) for the **entire** `u8` range.
 #[test]
 fn enum_to_level_parity_with_c_full_range() {
-    let bin = compile_oracle();
+    let Some(bin) = compile_oracle() else {
+        eprintln!("note: zstd C-oracle unavailable on this machine; skipping");
+        return;
+    };
     let args: Vec<String> = std::iter::once("enumtolevel".to_string())
         .chain((0u8..=255).map(|n| n.to_string()))
         .collect();
@@ -491,7 +518,10 @@ fn enum_to_level_parity_with_c_full_range() {
 /// a short header, and a wrong expected length.
 #[test]
 fn c_and_rust_reject_the_same_corrupt_blocks() {
-    let bin = compile_oracle();
+    let Some(bin) = compile_oracle() else {
+        eprintln!("note: zstd C-oracle unavailable on this machine; skipping");
+        return;
+    };
     let payload = test_payload();
     let block = zstd_compress(&payload, 3).expect("compress must succeed");
 
@@ -575,7 +605,10 @@ fn c_and_rust_reject_the_same_corrupt_blocks() {
 /// expand a padded Rust block to exactly the payload.
 #[test]
 fn c_tolerates_trailing_padding_on_rust_block() {
-    let bin = compile_oracle();
+    let Some(bin) = compile_oracle() else {
+        eprintln!("note: zstd C-oracle unavailable on this machine; skipping");
+        return;
+    };
     let payload = test_payload();
     let mut block = zstd_compress(&payload, 3).expect("compress must succeed");
     block.extend_from_slice(&[0xAA; 16]);
@@ -603,7 +636,10 @@ fn c_tolerates_trailing_padding_on_rust_block() {
 /// uncompressed"), and Rust must agree with `None` on the same input.
 #[test]
 fn c_and_rust_agree_small_incompressible_is_stored_uncompressed() {
-    let bin = compile_oracle();
+    let Some(bin) = compile_oracle() else {
+        eprintln!("note: zstd C-oracle unavailable on this machine; skipping");
+        return;
+    };
 
     // 100 pseudo-random bytes (LCG stream): incompressible, and too small
     // for the frame to fit in `s_len - 8` at any level.
