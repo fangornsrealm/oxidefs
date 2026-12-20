@@ -203,6 +203,15 @@ OXLTREE := $(notdir $(abspath $(KDIR)))
 # ─────────────────────────────────────────────────────────────────────
 .PHONY: all oxlibs clean insmod rmmod
 
+# Stack-frame budget gate: the max bytes any one function may reserve
+# (`subq $N, %rsp`). 1 KiB default: the Linux kworker stack is 16 KiB
+# (THREAD_SIZE) and the FreeBSD kernel stack is 8 KiB (KSTACK_PAGES=2, no
+# guard page) — a single 2–4 KiB frame plus a normal dispatch chain is a
+# double fault on either. Override with STACK_FRAME_BUDGET=<bytes>.
+STACK_FRAME_BUDGET ?= 1024
+STACK_GUARD_PY ?= $(shell command -v python3.12 || command -v python3 || command -v python)
+STACK_GUARD ?= ../oxidefs-kmodule-freebsd/stack-frame-guard.py
+
 oxlibs:
 	@echo "== engine closure: rust/build-libs.sh against $(KDIR) -> $(OXLDIR)"
 	sh "$(PWD)/rust/build-libs.sh" "$(KDIR)" "$(OXLDIR)"
@@ -215,6 +224,15 @@ all: oxlibs
 	    RUSTFLAGS_MODULE='$(RUSTFLAGS) $(OX_ENGINE_RUSTFLAGS)' EXTRA_CFLAGS='$(OX_CFLAGS)' \
 	    OXLTREE='$(OXLTREE)' \
 	    modules
+	# Stack-frame budget gate (the 2026-12-12 Linux "bluescreen" was the same
+	# failure class as the 2026-12-20 FreeBSD double fault: a 13 KiB
+	# `ZfsCmdWire` / 4 KiB zstd frame walked the 16 KiB kworker stack into its
+	# guard page). The kworker stack is THREAD_SIZE = 16 KiB, but a single
+	# function frame should stay small so the *chain* fits — same 1 KiB
+	# per-frame rule as the FreeBSD module (STACK_FRAME_BUDGET to override).
+	# A regression is a BUILD ERROR here, not a VM reboot on `insmod`.
+	$(if $(wildcard $(PWD)/oxidefs.ko),, $(error oxidefs.ko not found after modules build))
+	@$(STACK_GUARD_PY) "$(STACK_GUARD)" "$(PWD)/oxidefs.ko" "$(STACK_FRAME_BUDGET)"
 
 clean:
 	$(MAKE) -C "$(KDIR)" M="$(PWD)" clean

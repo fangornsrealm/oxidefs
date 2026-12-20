@@ -161,8 +161,18 @@ def main():
     # (process_one_work, worker_thread, ret_from_fork, exception bookkeeping).
     eff = budget - 1584
 
-    out = subprocess.run(["rust-objdump", "-d", "--reloc", ko],
-                         capture_output=True, text=True).stdout
+    out = None
+    for tool in ("rust-objdump", "llvm-objdump", "objdump"):
+        try:
+            r = subprocess.run([tool, "-d", "--reloc", ko],
+                               capture_output=True, text=True, timeout=600)
+            if r.returncode == 0 and r.stdout.strip():
+                out = r.stdout
+                break
+        except (FileNotFoundError, OSError):
+            continue
+    if out is None:
+        raise SystemExit("FATAL: no usable objdump (rust-objdump/llvm-objdump/objdump)")
     chunks = collections.OrderedDict()
     cur, buf = None, []
     for line in out.splitlines():

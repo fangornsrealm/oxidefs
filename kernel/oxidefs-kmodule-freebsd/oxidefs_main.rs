@@ -294,15 +294,32 @@ fn dispatch(
     let name = IOC_TABLE[vecnum].ok_or(ENOTTY)?;
 
     // 3. Reconstitute the `ZfsCmdWire` from the kernel buffer `zc`.
-    //    `ZfsCmdWire` is `#[repr(transparent)]` over the `#[repr(C)]`
-    //    `ZfsCmd` byte array (no `Drop`), so the `read_unaligned` is
-    //    sound.
+    //    `ZfsCmd` is pure POD (only `[c_char; N]` arrays + integers, no
+    //    `Drop`), so `copy_nonoverlapping` into a fresh `Box` is sound and
+    //    — critically — never materializes the 13 848-byte value as a stack
+    //    temporary. `read_unaligned` would: its return value is the whole
+    //    struct, and the 2026-12-20 PANIC was exactly that 13 KiB stack
+    //    local (+ the engine frames below) overflowing the 8 KiB FreeBSD
+    //    kernel stack on the ioctl path. A `copy_nonoverlapping` keeps
+    //    `dispatch`'s frame tiny (just the two heap-backed `Vec<u8>` nvlist
+    //    scratch buffers below).
     // SAFETY: `zc` is a valid, readable buffer of at least
     // `size_of::<ZfsCmdWire>()` bytes (the C-shim's
     // `malloc(OXFS_ZFS_CMD_T_SIZE)` — the size const assert in
-    // `oxidefs-kmod-adapter/src/wire.rs` pins the two equal).
-    let mut wire: ZfsCmdWire =
-        unsafe { core::ptr::read_unaligned(zc as *const ZfsCmdWire) };
+    // `oxidefs-kmod-adapter/src/wire.rs` pins the two equal); `ZfsCmd` is
+    // trivially copyable (POD), so the raw byte copy constructs a valid
+    // `ZfsCmdWire`.
+    let mut wire: Box<ZfsCmdWire> = {
+        let boxed = Box::<ZfsCmdWire>::new_uninit();
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                zc,
+                boxed.as_mut_ptr().cast::<u8>(),
+                core::mem::size_of::<ZfsCmdWire>(),
+            );
+            Box::from_raw(boxed)
+        }
+    };
 
     // 4. `zc_name` NUL-termination check (the C `zfs_namecheck`): the
     //    first `MAXNAMELEN` bytes of the wire must contain a NUL byte

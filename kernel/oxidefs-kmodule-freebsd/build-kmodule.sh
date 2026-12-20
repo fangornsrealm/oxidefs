@@ -229,6 +229,16 @@ done
     "$OBJ_DIR/oxidefs_libcalls.o" \
     $OBJS
 
+log "checking the stack-frame budget (8 KiB kernel stack, no guard page — PANIC-2026-12-20)"
+# The 2026-12-20 double fault: one 4 KiB zstd frame + the rest of the ioctl
+# chain exhausted KSTACK_PAGES (2 pages, no guard page) and the box rebooted.
+# The budget is 1 KiB per function frame (STACK_FRAME_BUDGET to override):
+# ~7 KiB left for the whole call chain on the 8 KiB stack. A regression is
+# now a BUILD ERROR, not a host panic.
+STACK_FRAME_BUDGET=${STACK_FRAME_BUDGET:-1024}
+PY=$(command -v python3.12 || command -v python3 || command -v python)
+"$PY" "$SELF/stack-frame-guard.py" "$MODULE" "$STACK_FRAME_BUDGET"
+
 log "verifying the relocation surface (no R_X86_64_GOTPCREL — the loader's type-9 reject)"
 # `grep -c` exits 1 on zero matches, so guard it under `set -e`.
 GOTPCREL=$(readelf -r "$MODULE" 2>/dev/null | grep -c R_X86_64_GOTPCREL || true)
