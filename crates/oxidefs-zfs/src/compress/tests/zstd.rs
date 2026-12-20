@@ -1,13 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! zstd tests (all gated on the opt-in `zstd` feature).
+//! zstd tests (unconditional — the `zstd` feature gate is gone).
 
-#[cfg(feature = "zstd")]
 use super::*;
-#[cfg(feature = "zstd")]
 use alloc::vec;
 
 #[test]
-#[cfg(feature = "zstd")]
 fn zstd_roundtrip_is_byte_identical() {
     // The parity gate: decompressed data must be byte-for-byte identical
     // to the original (the compressed frame bytes need not match OpenZFS).
@@ -37,7 +34,6 @@ fn zstd_roundtrip_is_byte_identical() {
 }
 
 #[test]
-#[cfg(feature = "zstd")]
 fn zstd_roundtrip_random_data() {
     // Pseudo-random (incompressible) data: the frame does not fit in the
     // C `s_len - 8` bound, so the C writer stores the block **uncompressed**
@@ -61,7 +57,6 @@ fn zstd_roundtrip_random_data() {
 }
 
 #[test]
-#[cfg(feature = "zstd")]
 fn zstd_compress_has_the_openzfs_8_byte_header() {
     // The on-disk form is **not** a raw ZSTD frame: it is
     // `[c_len: BE32][raw_version_level: BE32][magicless frame]`.
@@ -98,13 +93,11 @@ fn zstd_compress_has_the_openzfs_8_byte_header() {
 }
 
 #[test]
-#[cfg(feature = "zstd")]
 fn zstd_empty_is_none() {
     assert!(zstd_compress(b"", ZIO_ZSTD_LEVEL_DEFAULT).is_none());
 }
 
 #[test]
-#[cfg(feature = "zstd")]
 fn zstd_compress_rejects_invalid_levels() {
     // `zstd_enum_to_level` is the single valid-level gate (C: invalid
     // level → compress skips, decompress fails). Invalid enum values:
@@ -130,7 +123,6 @@ fn zstd_compress_rejects_invalid_levels() {
 }
 
 #[test]
-#[cfg(feature = "zstd")]
 fn zstd_rejects_corrupt_block() {
     let data: Vec<u8> = (0..256u16).map(|i| (i % 7) as u8).collect();
     let good = zstd_compress(&data, ZIO_ZSTD_LEVEL_DEFAULT).expect("compressible");
@@ -163,7 +155,6 @@ fn zstd_rejects_corrupt_block() {
 }
 
 #[test]
-#[cfg(feature = "zstd")]
 fn zstd_trailing_bytes_after_frame_are_tolerated() {
     // The C reader reads exactly `c_len` frame bytes; padding after the
     // frame (e.g. block-alignment slack) is **tolerated**.
@@ -176,7 +167,6 @@ fn zstd_trailing_bytes_after_frame_are_tolerated() {
 }
 
 #[test]
-#[cfg(feature = "zstd")]
 fn zstd_legacy_header_variants_decode_identically() {
     // `zfs_get_hdrmeta` handles all four zero-byte positions of the
     // historical bitfield layouts. Pin the decode of the two layouts
@@ -218,7 +208,6 @@ fn zstd_legacy_header_variants_decode_identically() {
 }
 
 #[test]
-#[cfg(feature = "zstd")]
 fn zstd_enum_to_level_table_matches_c() {
     // The exact `zstd_levels[]` mapping of `module/zstd/zfs_zstd.c`.
     // 1..=19: identity.
@@ -271,7 +260,6 @@ fn zstd_enum_to_level_table_matches_c() {
 }
 
 #[test]
-#[cfg(feature = "zstd")]
 fn zstd_level_variants_roundtrip() {
     // Different levels (including a FAST level) produce different (valid)
     // frames but identical decompressed data; the header must store the
@@ -286,9 +274,8 @@ fn zstd_level_variants_roundtrip() {
     }
 }
 
-// ── zstd property tests (opt-in, std-only `zstd` feature) ───────
+// ── zstd property tests (unconditional) ─────────────────────────
 
-#[cfg(feature = "zstd")]
 mod zstd_proptests {
     use super::*;
     use proptest::prelude::*;

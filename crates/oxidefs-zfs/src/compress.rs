@@ -13,9 +13,8 @@
 //!   `no_std` (like lz4).
 //! - **zstd is implemented** (rule #10) behind the same transform slot, via
 //!   the `oxidefs-zstd` crate — a pure-Rust, **`no_std` + `alloc`** port of
-//!   the C libzstd compressor and decompressor — behind the opt-in `zstd`
-//!   feature (works in every build, including `no_std`; see below). When the
-//!   feature is off, `zstd` stays recognized-and-rejected.
+//!   the C libzstd compressor and decompressor — **unconditionally** (works
+//!   in every build, including `no_std`; see below).
 //! - **gzip is implemented** (rule #10) behind the same transform slot, as a
 //!   self-contained pure-Rust port of `module/zfs/gzip.c`: an in-crate
 //!   DEFLATE codec (lazy LZ77 + fixed Huffman blocks, with a stored-block
@@ -98,18 +97,17 @@
 //!   identity (the decode direction is pinned against C-zlib reference
 //!   vectors).
 //!
-//! ## The `zstd` feature (`no_std`-safe backend)
+//! ## The `zstd` codec (`no_std`-safe, unconditional)
 //!
 //! The `zstd` codec lives in the in-tree `oxidefs-zstd` crate — a
 //! pure-Rust port of the C libzstd compressor and decompressor built on
 //! `core` + `alloc` only, with **no** `std` linkage (the §5 "does it use std
-//! anyway?" guard passes). It is wired behind the opt-in `zstd` feature as a
-//! pure compile gate (the crate itself is a mandatory dependency, like
-//! `sha2` / `lz4_flex`), so the feature can be enabled in **every** build,
-//! including the kernel (`no_std`) one — zstd is no longer std-only. The
-//! std build (unit tests) enables it with `cargo test --features zstd`; the
-//! kernel build enables it together with `no_std`. (`gzip` needs no such
-//! feature: its pure-Rust port links nothing beyond `core` + `alloc`.)
+//! anyway?" guard passes). It is wired in **unconditionally** (the crate is
+//! a mandatory dependency, like `sha2` / `lz4_flex`), so zstd is available
+//! in **every** build, including the kernel (`no_std`) one. The historical
+//! opt-in `zstd` Cargo feature was a leftover from when the codec was not
+//! `no_std`-compliant; it is gone. (`gzip` is likewise unconditional: its
+//! pure-Rust port links nothing beyond `core` + `alloc`.)
 
 use core::fmt;
 
@@ -159,9 +157,8 @@ pub enum ZioCompress {
     /// **LZ4 (implemented — `lz4_flex` `no_std` crate, rule #10; the OpenZFS
     /// pool default).**
     Lz4 = 15,
-    /// **Zstandard (implemented — `oxidefs-zstd` `no_std` crate behind the
-    /// opt-in `zstd` feature, rule #10; works in every build including
-    /// `no_std`; recognized-and-rejected when the feature is off).**
+    /// **Zstandard (implemented — `oxidefs-zstd` `no_std` crate, rule #10;
+    /// unconditional, works in every build including `no_std`).**
     Zstd = 16,
     /// Sentinel: the number of real compression values (not selectable).
     Functions = 17,
@@ -225,9 +222,8 @@ impl ZioCompress {
     /// backed by the `lz4_flex` `no_std` crate; `Zle`, `Lzjb`, and the nine
     /// `Gzip*` levels are self-contained pure-Rust ports (no `std` dependency,
     /// so they are implemented in every build, including `no_std`); `Zstd`
-    /// is backed by the `oxidefs-zstd` `no_std` crate and is implemented
-    /// whenever the opt-in `zstd` feature is enabled — in every build,
-    /// including `no_std`. Every other value is recognized but rejected,
+    /// is backed by the `oxidefs-zstd` `no_std` crate and is likewise
+    /// unconditional. Every other value is recognized but rejected,
     /// never silently misread.
     #[must_use]
     pub const fn is_implemented(self) -> bool {
@@ -245,7 +241,6 @@ impl ZioCompress {
             | ZioCompress::Gzip8
             | ZioCompress::Gzip9
             | ZioCompress::Gzip10 => true,
-            #[cfg(feature = "zstd")]
             ZioCompress::Zstd => true,
             _ => false,
         }
@@ -320,9 +315,9 @@ impl fmt::Display for ZioCompress {
 /// `on` / `uncompressed` / `empty` rows carry a NULL decompressor (C returns
 /// `EINVAL`) and a corrupt frame returns `EIO` — this port squashes both to
 /// [`ZioError::Io`] (this layer's error class has no `EINVAL`; the C stage
-/// records `SET_ERROR(EIO)` for both). `zstd` is decompressed only when the
-/// opt-in `zstd` feature is enabled (rule #10: recognized-and-rejected
-/// otherwise, never misread).
+/// records `SET_ERROR(EIO)` for both). `zstd` is decompressed
+/// unconditionally (rule #10; the codec is `no_std` + `alloc`, so it is
+/// present in every build).
 #[must_use]
 pub fn zio_decompress_data(
     compress: ZioCompress,
@@ -348,12 +343,9 @@ pub fn zio_decompress_data(
         | ZioCompress::Gzip8
         | ZioCompress::Gzip9
         | ZioCompress::Gzip10 => gzip_decompress(block, lsize).map_err(|_| ZioError::Io),
-        // `zstd`: only with the feature on (the codec lives in the
-        // `oxidefs-zstd` crate behind the `zstd` feature).
-        #[cfg(feature = "zstd")]
+        // `zstd`: unconditional (the codec lives in the `no_std` + `alloc`
+        // `oxidefs-zstd` crate, so it is present in every build).
         ZioCompress::Zstd => zstd_decompress(block, lsize).map_err(|_| ZioError::Io),
-        #[cfg(not(feature = "zstd"))]
-        ZioCompress::Zstd => Err(ZioError::Io),
     }
 }
 
@@ -366,14 +358,12 @@ mod gzip;
 mod lz4;
 mod lzjb;
 mod zle;
-#[cfg(feature = "zstd")]
 mod zstd;
 
 pub use gzip::*;
 pub use lz4::*;
 pub use lzjb::*;
 pub use zle::*;
-#[cfg(feature = "zstd")]
 pub use zstd::*;
 
 #[cfg(test)]
@@ -388,7 +378,7 @@ mod tests;
 //   `cargo test -p oxidefs-zfs --features no_std,zstd`
 // ─────────────────────────────────────────────────────────────────────
 
-#[cfg(all(test, feature = "no_std", feature = "zstd"))]
+#[cfg(all(test, feature = "no_std"))]
 mod no_std_tests {
     use super::*;
     use alloc::vec;

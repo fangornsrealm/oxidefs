@@ -40,12 +40,11 @@ fn compression_implemented_set() {
         ZioCompress::Lzjb.is_implemented(),
         "lzjb must be implemented"
     );
-    // `zstd` is implemented only under the opt-in, std-only `zstd` feature;
-    // in the `no_std` / default build it stays recognized-and-rejected.
-    #[cfg(feature = "zstd")]
+    // `zstd` is implemented in **every** build (the codec is `no_std` +
+    // `alloc`); the historical opt-in feature gate is gone.
     assert!(
         ZioCompress::Zstd.is_implemented(),
-        "zstd must be implemented when the `zstd` feature is enabled"
+        "zstd must be implemented in every build"
     );
     // `gzip` is a pure-Rust port (no `std` dependency), like zle + lzjb,
     // so all nine levels are implemented in every build, including
@@ -69,11 +68,8 @@ fn compression_implemented_set() {
         !ZioCompress::Empty.is_implemented(),
         "empty must stay recognized-and-rejected"
     );
-    #[cfg(not(feature = "zstd"))]
-    assert!(
-        !ZioCompress::Zstd.is_implemented(),
-        "zstd must be rejected (feature off)"
-    );
+    // (The old `#[cfg(not(feature = "zstd"))]` "zstd must be rejected"
+    // assertion is gone: zstd is now unconditional.)
     assert!(!ZioCompress::Off.needs_transform());
     assert!(ZioCompress::Lz4.needs_transform());
 }

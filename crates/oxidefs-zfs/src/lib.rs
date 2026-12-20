@@ -108,9 +108,9 @@ pub use zstd::{
 };
 // The high-level ZFS zstd wrappers: `zstd_compress` / `zstd_decompress`
 // both use the `no_std` `oxidefs-zstd` crate (a pure-Rust port of the C
-// libzstd compressor and decompressor), gated by the opt-in `zstd`
-// feature, which works in every build — including `no_std`.
-#[cfg(feature = "zstd")]
+// libzstd compressor and decompressor), **unconditionally** — available in
+// every build, including `no_std` (the historical opt-in `zstd` Cargo
+// feature is gone).
 pub use compress::{zstd_compress, zstd_decompress, ZstdError, ZIO_COMPRESS_ZSTD_ON_VALUE};
 pub use ddt::{Ddt, DdtEntry, DdtInsert, DdtKey, DdtStats};
 pub use dmu::dbuf::DmuBuf;

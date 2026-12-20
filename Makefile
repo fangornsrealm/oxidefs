@@ -38,9 +38,10 @@ check-data:
 #   hkdf_keywrap_golden.c -> golden/hkdf_keywrap.txt
 #   eck_golden.c          -> golden/eck.txt
 # zstd is intentionally NOT regenerated here: it depends on the system
-# libzstd, and the no_std zstd codec (T4b/T4c) is deferred — the
-# `zstd_oracle` integration test pins it instead (`cargo test -p oxidefs-zfs
-# --features zstd`). Requires gcc/cc + OpenSSL headers (-lcrypto).
+# libzstd, and the no_std zstd codec (T4b/T4c) is pinned by the
+# `zstd_oracle` integration test instead (`cargo test -p oxidefs-zfs
+# --test zstd_oracle` — the codec is now unconditional, no feature flag).
+# Requires gcc/cc + OpenSSL headers (-lcrypto).
 golden:
 	python3 tests/oracle/generate_golden.py
 	git diff --exit-code \

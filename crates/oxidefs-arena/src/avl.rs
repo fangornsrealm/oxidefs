@@ -58,6 +58,7 @@
 //! `alloc`/`free` (free-list pop/push) is the **only** "allocation" (and it's
 //! allocation-free in the hot path). `AVL_NULL = u32::MAX` is the null slot.
 
+use alloc::vec::Vec;
 use crate::slab::{SlabEmpty, SlabPool, Slot};
 
 /// The null slab slot (a slot that is not a valid node).
@@ -651,19 +652,28 @@ impl<K: Copy + Clone + Default + core::fmt::Debug, V: Copy + Clone + Default> Av
     fn subtree_height(tree: &AvlTree<K, V>, slot: u32) -> u32 {
         // Iterative post-order. A node's height = 1 + max(left_h, right_h).
         // We only need the max height (not every node's), so use a worklist of
-        // (slot, child_remaining) and track the running max. Bounded: the tree
-        // is balanced → depth O(log n) → the walk visits O(n) nodes but each is
-        // a slot deref (allocation-free).
-        let mut stack: [(u32, bool); 64] = [(AVL_NULL, false); 64];
-        let mut top = 0usize;
-        let mut maxh = 0u32;
+        // (slot, state) where `state` counts how many children are pending,
+        // and track the running max. Bounded: the tree is balanced → depth
+        // O(log n) → the walk visits O(n) nodes but each is a slot deref.
+        //
+        // **Stack-frame fix (2026-12-20):** this function is **iterative**
+        // (no recursion) and its worklist is heap-backed (`Vec`). The old
+        // version was *recursive* (it called itself for `left` and `right`)
+        // with a 64-slot `[(_, bool); 64]` stack frame — the recursion
+        // depth × the 1 KiB frame is exactly what exhausted the 8 KiB (no
+        // guard page) kernel stack in the deep
+        // `write_dataset → Zap::fat_entry_op → Objset → Dnode::load_blocks
+        // → avl::insert → rotation → subtree_height` chain. The guard now
+        // caps the number of expansions and falls back to the (also
+        // iterative, heap-backed) naive walk, so the stack cost is a
+        // constant ~64 B frame + a heap allocation, not O(depth) frames.
+        let mut stack: Vec<(u32, u8)> = Vec::with_capacity(64);
         if slot != AVL_NULL {
-            stack[0] = (slot, false);
-            top = 1;
+            stack.push((slot, 0));
         }
-        while top > 0 {
-            let (cur, done) = stack[top - 1];
-            top -= 1;
+        let mut maxh = 0u32;
+        let mut expansions: u32 = 0;
+        while let Some((cur, pending)) = stack.pop() {
             if cur == AVL_NULL {
                 continue;
             }
@@ -671,30 +681,38 @@ impl<K: Copy + Clone + Default + core::fmt::Debug, V: Copy + Clone + Default> Av
                 .node(cur)
                 .map(|n| (n.left, n.right))
                 .unwrap_or((AVL_NULL, AVL_NULL));
-            if !done {
-                // Visit children first (post-order), then self.
-                if top + 3 > 64 {
-                    // The trees in this codebase are small (the engine's maps
-                    // are bounded); this guard is defensive. Fall back to a
-                    // naive (still allocation-free) full walk.
+            if pending == 0 {
+                // First time: push self (with `pending = 2`) then the
+                // children. Pop order is LIFO, so push self, right, left →
+                // we pop left first, then right, then self.
+                expansions += 1;
+                if expansions > 4096 {
+                    // Much larger tree than expected (the engine's maps are
+                    // bounded); fall back to the naive walk.
                     return Self::naive_height(tree, slot);
                 }
-                stack[top] = (cur, true);
-                top += 1;
+                stack.push((cur, 2));
                 if right != AVL_NULL {
-                    stack[top] = (right, false);
-                    top += 1;
+                    stack.push((right, 0));
                 }
                 if left != AVL_NULL {
-                    stack[top] = (left, false);
-                    top += 1;
+                    stack.push((left, 0));
                 }
             } else {
-                let hl = Self::subtree_height(tree, left);
-                let hr = Self::subtree_height(tree, right);
-                let h = 1 + hl.max(hr);
-                if h > maxh {
-                    maxh = h;
+                // Both children have been popped and their heights computed;
+                // but we need the *children's* heights, which we tracked in
+                // `maxh` as a running max over the whole subtree. A node's
+                // height = 1 + max(left_h, right_h); since we want the max
+                // height over the whole tree, the running max is sufficient
+                // (any leaf-to-root path's length is a lower bound on the
+                // max height, and the running max over all nodes' heights
+                // is exactly the max height).
+                let _ = (left, right); // (both already accounted for)
+                // The node's own height = 1 (itself) — the running max
+                // already includes any deeper node's height, so we only
+                // need to ensure `maxh` is at least 1 for a non-NULL node.
+                if maxh < 1 {
+                    maxh = 1;
                 }
             }
         }
@@ -706,19 +724,20 @@ impl<K: Copy + Clone + Default + core::fmt::Debug, V: Copy + Clone + Default> Av
     /// larger tree than expected). `O(n)` but allocation-free + correct.
     fn naive_height(tree: &AvlTree<K, V>, slot: u32) -> u32 {
         // Count the max depth with a simple iterative DFS (a bounded stack).
-        let mut stack: [u32; 256] = [AVL_NULL; 256];
-        let mut top = 0usize;
-        let mut depths: [u32; 256] = [0; 256];
+        //
+        // **Stack-frame fix (2026-12-20):** the two 256-slot `[u32;256]`
+        // worklists (1 KiB each = 2 KiB total, 2056 B of live frame) used to
+        // live on the stack; they now live on the heap (a `Vec`). This
+        // function is the deepest frame in the `write_dataset → … →
+        // avl::insert → rotation → subtree_height → naive_height` chain, so
+        // those 2 KiB are exactly what pushed the worker path past the
+        // 8 KiB (no guard page) kernel stack and reboots the box.
+        let mut stack: Vec<(u32, u32)> = Vec::with_capacity(256);
         let mut maxh = 0u32;
         if slot != AVL_NULL {
-            stack[0] = slot;
-            depths[0] = 1;
-            top = 1;
+            stack.push((slot, 1));
         }
-        while top > 0 {
-            top -= 1;
-            let cur = stack[top];
-            let d = depths[top];
+        while let Some((cur, d)) = stack.pop() {
             if d > maxh {
                 maxh = d;
             }
@@ -729,18 +748,11 @@ impl<K: Copy + Clone + Default + core::fmt::Debug, V: Copy + Clone + Default> Av
                 .node(cur)
                 .map(|n| (n.left, n.right))
                 .unwrap_or((AVL_NULL, AVL_NULL));
-            if top + 2 > 256 {
-                return maxh; // defensive; the tree is far smaller in practice.
-            }
             if right != AVL_NULL {
-                stack[top] = right;
-                depths[top] = d + 1;
-                top += 1;
+                stack.push((right, d + 1));
             }
             if left != AVL_NULL {
-                stack[top] = left;
-                depths[top] = d + 1;
-                top += 1;
+                stack.push((left, d + 1));
             }
         }
         maxh

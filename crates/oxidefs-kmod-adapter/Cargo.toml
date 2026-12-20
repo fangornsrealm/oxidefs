@@ -22,9 +22,6 @@ no_std = [
     "oxidefs-nvpair/no_std",
     "oxidefs-zfs/no_std",
 ]
-# Forward the zstd feature to the engine (opt-in compression codec).
-zstd = ["oxidefs-zfs/zstd"]
-
 [dependencies]
 oxidefs-core = { workspace = true }
 oxidefs-kernel = { workspace = true }

@@ -29,7 +29,6 @@ use crate::compress::{
     gzip_compress, lz4_compress, lz4_stored_size, lzjb_compress, zio_decompress_data, zle_compress,
     ZioCompress, ZIO_COMPRESS_LZ4_ON_VALUE,
 };
-#[cfg(feature = "zstd")]
 use crate::compress::{zstd_compress, ZIO_ZSTD_LEVEL_DEFAULT};
 
 /// Debug trace for checksum verification failures (parity forensics):
@@ -885,7 +884,6 @@ impl Zio {
             ZioCompress::Lz4 => self.lz4_transform(dir),
             ZioCompress::Zle => self.zle_transform(dir),
             ZioCompress::Lzjb => self.lzjb_transform(dir),
-            #[cfg(feature = "zstd")]
             ZioCompress::Zstd => self.zstd_transform(dir),
             ZioCompress::Gzip1
             | ZioCompress::Gzip2
@@ -950,12 +948,11 @@ impl Zio {
 
     /// The zstd transform (OpenZFS `zio_do_compress` /
     /// `zfs_zstd_decompress_level_buf`) via the `oxidefs-zstd` `no_std`
-    /// crate (rule #10, opt-in `zstd` feature). The on-disk form is the
+    /// crate (rule #10; unconditional, `no_std` + `alloc`). The on-disk form is the
     /// OpenZFS zstd block: `[c_len: BE32][raw_version_level: BE32][magicless
     /// ZSTD frame]`. The *compressed bytes* need not match OpenZFS's C zstd
     /// (different implementation / version); the decompressed data is
     /// byte-for-byte identical (the parity gate, pinned by tests).
-    #[cfg(feature = "zstd")]
     fn zstd_transform(&self, dir: TransformDir) -> Result<(), ZioError> {
         match dir {
             TransformDir::Apply => {
@@ -2846,10 +2843,9 @@ mod tests {
         assert_eq!(stored, data);
     }
 
-    // ── zstd (opt-in, std-only `zstd` feature) ─────────────────────
+    // ── zstd (unconditional; the `no_std` + `alloc` codec) ──────────
 
     #[test]
-    #[cfg(feature = "zstd")]
     fn zstd_compress_write_read_roundtrip() {
         let mem = MockExecutor::new(1 << 16);
         let lsize: usize = 4096;
@@ -2942,7 +2938,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "zstd")]
     fn zstd_incompressible_stored_uncompressed() {
         let mem = MockExecutor::new(1 << 16);
         let lsize: usize = 4096;

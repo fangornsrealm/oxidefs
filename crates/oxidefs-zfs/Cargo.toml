@@ -22,15 +22,12 @@ no_std = [
     "oxidefs-safe/no_std",
     "oxidefs-zstd/no_std",
 ]
-# `zstd` compression (rule #10). Backed by the **`no_std` + `alloc`**
-# `oxidefs-zstd` crate (a pure-Rust port of the C libzstd compressor and
-# decompressor), so this is an opt-in feature that works in **every** build,
-# including the `no_std` / kernel build (no `std` linkage — the §5 "does it
-# use std anyway?" guard passes). When disabled, the `zstd` option stays
-# recognized-and-rejected (matching `lz4` etc.). The std build (unit tests)
-# enables it with `cargo test --features zstd`; the kernel build can enable
-# it together with `no_std` (the two features are independent).
-zstd = []
+# zstd compression (rule #10) is **unconditional**: it is backed by the
+# `no_std` + `alloc` `oxidefs-zstd` crate (a pure-Rust port of the C libzstd
+# compressor and decompressor), so it compiles in **every** build — the
+# `no_std` / kernel build included (no `std` linkage — the §5 "does it use
+# std anyway?" guard passes). The historical opt-in `zstd` Cargo feature was
+# a leftover from when the codec was not `no_std`-compliant; it is gone.
 
 [dependencies]
 oxidefs-arena = { workspace = true }
@@ -60,7 +57,6 @@ serde_json = { workspace = true }
 [[test]]
 name = "zstd_oracle"
 path = "../../tests/oracle/zstd_oracle_test.rs"
-required-features = ["zstd"]
 
 [[test]]
 name = "enum_tables"

@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! zstd codec (the `oxidefs-zstd` crate behind the opt-in `zstd` feature, rule #10).
+//! zstd codec (the `oxidefs-zstd` crate, unconditional — `no_std` + `alloc`, rule #10).
 
 use super::*;
 use alloc::vec;
 
 /// `ZIO_COMPRESS_ZSTD_ON_VALUE` (`include/sys/zio.h`) — what compression "on"
 /// resolves to when the `zstd_compress` pool feature is active.
-#[cfg(feature = "zstd")]
 pub const ZIO_COMPRESS_ZSTD_ON_VALUE: ZioCompress = ZioCompress::Zstd;
 
 /// `ZIO_ZSTD_LEVEL_DEFAULT` (`include/sys/zio_compress.h`) — `3`
@@ -15,17 +14,14 @@ pub const ZIO_COMPRESS_ZSTD_ON_VALUE: ZioCompress = ZioCompress::Zstd;
 /// stored in the on-disk header for L2ARC compatibility, see
 /// `zfs_zstd_compress_impl`); a real pool passes the dataset's `zstd-N`
 /// level here.
-#[cfg(feature = "zstd")]
 pub const ZIO_ZSTD_LEVEL_DEFAULT: u8 = 3;
 
 /// The length of the on-disk zstd header, in bytes
 /// (`sizeof (zfs_zstdhdr_t)` in `zfs_zstd_compress_impl`).
-#[cfg(feature = "zstd")]
 pub const ZSTD_HDR_LEN: usize = 8;
 
 /// Errors from [`zstd_decompress`] — a corrupt on-disk zstd block
 /// (OpenZFS `zfs_zstd_decompress_buf` → `EIO`).
-#[cfg(feature = "zstd")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ZstdError {
     /// The block is not a valid OpenZFS zstd block (bad header, invalid
@@ -34,7 +30,6 @@ pub enum ZstdError {
     Corrupt,
 }
 
-#[cfg(feature = "zstd")]
 impl fmt::Display for ZstdError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -54,7 +49,6 @@ impl fmt::Display for ZstdError {
 /// the block) and simply skips compression on the compress path (returns the
 /// source length, i.e. "store uncompressed").
 #[must_use]
-#[cfg(feature = "zstd")]
 pub fn zstd_enum_to_level(level: u8) -> Option<i16> {
     match level {
         1..=19 => Some(level as i16),
@@ -99,7 +93,6 @@ pub fn zstd_enum_to_level(level: u8) -> Option<i16> {
 /// handler. (A word with **no** zero byte decodes to `(0, 0)`, as in the C
 /// `default` arm.)
 #[must_use]
-#[cfg(feature = "zstd")]
 pub fn zstd_get_hdrmeta(raw: u32) -> (u8, u32) {
     let mut shift = 4;
     for s in 0..4 {
@@ -146,7 +139,6 @@ pub fn zstd_get_hdrmeta(raw: u32) -> (u8, u32) {
 /// reader — "as soon as any incompatibility occurs, it has to be handled
 /// accordingly").
 #[must_use]
-#[cfg(feature = "zstd")]
 pub fn zstd_header(block: &[u8]) -> Option<(u32, u8, u32)> {
     if block.len() < ZSTD_HDR_LEN {
         return None;
@@ -189,7 +181,6 @@ pub fn zstd_header(block: &[u8]) -> Option<(u32, u8, u32)> {
 /// the caller stores the data uncompressed (mirroring the C `return s_len`
 /// path).
 #[must_use]
-#[cfg(feature = "zstd")]
 pub fn zstd_compress(data: &[u8], level: u8) -> Option<Vec<u8>> {
     use oxidefs_zstd::common::zstd_common::ZSTD_VERSION_NUMBER;
     use oxidefs_zstd::{
@@ -257,7 +248,6 @@ pub fn zstd_compress(data: &[u8], level: u8) -> Option<Vec<u8>> {
 /// (guaranteed by the ZSTD spec and pinned by the tests). Any violation is
 /// a corrupt block ([`ZstdError::Corrupt`] → `EIO` on the I/O path).
 #[must_use]
-#[cfg(feature = "zstd")]
 pub fn zstd_decompress(block: &[u8], out_len: usize) -> Result<Vec<u8>, ZstdError> {
     use oxidefs_zstd::ZSTD_MAGICNUMBER;
     use oxidefs_zstd::{ZSTD_decompress, ZSTD_isError};

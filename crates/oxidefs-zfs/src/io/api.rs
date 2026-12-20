@@ -657,7 +657,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "zstd")]
     #[test]
     fn zio_decompress_roundtrips_zstd() {
         let data = compressible_block(8 * 1024);
