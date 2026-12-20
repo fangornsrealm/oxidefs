@@ -92,13 +92,68 @@ esac
 if [ "$(id -u)" -eq 0 ]; then
     SUDO_CMD=""
 else
-    SUDO_BIN="$(command -v sudo || true)"
-    [ -n "$SUDO_BIN" ] || { printf 'root required for the zfs backend (no sudo)\n' >&2; exit 1; }
+    # FreeBSD uses doas (sudo is not part of base); Linux uses sudo. Take
+    # whichever is present so the suite runs on both hosts.
+    SUDO_BIN="$(command -v sudo || command -v doas || true)"
+    [ -n "$SUDO_BIN" ] || { printf 'root required for the zfs backend (no sudo/doas)\n' >&2; exit 1; }
     SUDO_CMD="$SUDO_BIN"
 fi
 # The lib's `SUDO=( ${SUDO_CMD:-} )` ran at source-time, BEFORE this block
 # set SUDO_CMD — re-derive now (bash arrays do not update retroactively).
 SUDO=( ${SUDO_CMD:-} )
+
+# ── portable kernel-module management (Linux lsmod/insmod/rmmod ↔
+#    FreeBSD kldstat/kldload/kldunload) ─────────────────────────────────
+# Defined BEFORE the driver resolution (which calls lc_mod_present). The
+# `uname -s` gate selects the kld verbs; the module is the same oxidefs
+# engine either way, so the leg logic is identical — only the verbs differ.
+lc_os() { uname -s; }
+lc_mod_loaded() { # 0 if the oxidefs module is loaded on this host
+    if [ "$(lc_os)" = FreeBSD ]; then
+        # kldstat -v: field 5 is the loaded-object name (oxidefs.ko).
+        kldstat -v 2>/dev/null | awk '$5=="oxidefs.ko"' | grep -q .
+    else
+        lsmod 2>/dev/null | awk '{print $1}' | grep -qx oxidefs
+    fi
+}
+lc_mod_present() { # module loaded OR a built .ko present on this host
+    lc_mod_loaded && return 0
+    [ -f "$ROOT/kernel/oxidefs-kmodule-freebsd/build/oxidefs.ko" ] || \
+    [ -f "$ROOT/kernel/oxidefs-kmodule/oxidefs.ko" ]
+}
+lc_mod_count() { # reference count of the loaded module ("" if not loaded)
+    if [ "$(lc_os)" = FreeBSD ]; then
+        # kldstat -v: field 2 is the reference count (the "1" in
+        # "  8  1  0x…  45b4fc  oxidefs.ko  (…)").
+        kldstat -v 2>/dev/null | awk 'NF>=6 && $5=="oxidefs.ko" {print $2; exit}'
+    else
+        lsmod 2>/dev/null | awk '$1=="oxidefs" {print $3; exit}'
+    fi
+}
+lc_mod_load() { # <path-to-ko> — load if not already loaded
+    if ! lc_mod_loaded; then
+        if [ "$(lc_os)" = FreeBSD ]; then
+            "${SUDO[@]}" kldload "$1"
+        else
+            "${SUDO[@]}" insmod "$1"
+        fi
+    fi
+}
+lc_mod_unload() {
+    if [ "$(lc_os)" = FreeBSD ]; then
+        "${SUDO[@]}" kldunload -v oxidefs 2>/dev/null || "${SUDO[@]}" kldunload oxidefs
+    else
+        "${SUDO[@]}" rmmod oxidefs
+    fi
+}
+lc_ko_path() { # the module object to load, if a fresh one is built
+    for p in \
+        "$ROOT/kernel/oxidefs-kmodule-freebsd/build/oxidefs.ko" \
+        "$ROOT/kernel/oxidefs-kmodule/oxidefs.ko"; do
+        [ -f "$p" ] && { printf '%s' "$p"; return 0; }
+    done
+    return 1
+}
 
 # ── driver resolution (M3: the fuse|kernel|auto leg) ─────────────────────
 # Explicit fuse/kernel honor the choice; auto prefers FUSE (the full
@@ -111,13 +166,17 @@ case "$LC_DRIVER" in
     fusefull) LC_RESOLVED_DRIVER=fusefull ;;
     kernel) LC_RESOLVED_DRIVER=kernel ;;
     freebsd)
-        # The FreeBSD oxidefs kernel-module driver — the option exists so the
-        # suite is ready the moment the module lands; it is NOT YET AVAILABLE.
-        if [ "$(uname -s)" = FreeBSD ] && [ -d /sys/module/oxidefs ]; then
-            # (future: insmod oxidefs.ko here and drive it like the kernel leg)
+        # The FreeBSD oxidefs kernel-module driver — `--driver=freebsd` runs
+        # the in-kernel module leg exactly like `--driver=kernel` does on
+        # Linux, but detects + manages the module through the FreeBSD
+        # interfaces (kldstat/kldload/kldunload + doas) instead of
+        # lsmod/insmod/rmmod + sudo. Resolves to the kernel leg when the
+        # module is loaded (or loadable) on this host; SKIPs the oxide leg
+        # only when the module genuinely is not present.
+        if lc_mod_present; then
             LC_RESOLVED_DRIVER=kernel
         else
-            printf 'driver freebsd: the FreeBSD oxidefs kernel-module driver is NOT YET AVAILABLE on this host (%s)\n' "$(uname -s)"
+            printf 'driver freebsd: the oxidefs kernel module is not present on this host (%s)\n' "$(uname -s)"
             printf '  the oxide leg will run as a documented SKIP (freebsd-kmod-not-available); the zfs leg still runs\n'
             LC_RESOLVED_DRIVER=freebsd
         fi
@@ -125,10 +184,10 @@ case "$LC_DRIVER" in
     auto)
         if [ -e /dev/fuse ]; then
             LC_RESOLVED_DRIVER=fuse
-        elif [ -d /sys/module/oxidefs ] && [ -e "$LC_KERNEL_DEV" ]; then
+        elif lc_mod_present; then
             LC_RESOLVED_DRIVER=kernel
         else
-            printf 'auto: no driver available (/dev/fuse absent and oxidefs.ko not loaded) — pass --driver=fuse|kernel, or load the module first (make -C kernel/oxidefs-kmodule insmod)\n' >&2
+            printf 'auto: no driver available (/dev/fuse absent and oxidefs.ko not loaded) — pass --driver=fuse|kernel, or load the module first\n' >&2
             exit 1
         fi
         ;;
@@ -146,14 +205,36 @@ printf '== driver: %s (resolved: %s) ==\n' "$LC_DRIVER" "$LC_RESOLVED_DRIVER"
 LC_KERNEL_LOADED_BY_US=0
 LC_KERNEL_TEARDOWN_DONE=0
 lc_kernel_refcount() {
-    "${SUDO[@]}" lsmod 2>/dev/null | awk '$1 == "oxidefs" {print $3; exit}'
+    lc_mod_count
 }
 lc_kernel_teardown() {
     [ "$LC_KERNEL_TEARDOWN_DONE" = 1 ] && return 0
     LC_KERNEL_TEARDOWN_DONE=1
     [ "$LC_RESOLVED_DRIVER" = kernel ] || return 0
+    if [ "$(lc_os)" = FreeBSD ]; then
+        # FreeBSD: the kld's OWN reference is 1 (kldstat shows "1" for a
+        # loaded module with no open fds), so a "refcount != 0" check is a
+        # false positive here. The real "device busy" check is `kldunload`
+        # itself — it refuses (EBUSY) if a /dev/oxidefs fd is held. So for
+        # a pre-loaded module we leave it in place (the user's teardown);
+        # for one THIS run loaded we kldunload and let the success be the
+        # proof the engine handle is closed.
+        if [ "$LC_KERNEL_LOADED_BY_US" = 1 ]; then
+            printf '  kernel teardown: kldunload oxidefs (this run loaded it)\n'
+            if ! lc_mod_unload; then
+                printf '  FAIL  kldunload oxidefs failed — a /dev/oxidefs fd is still open (an op leaked the engine handle)\n'
+                printf 'kernel-leg: kldunload oxidefs failed (open /dev/oxidefs fd)\n' >> "$RESULTS/FAILURES"
+                return 1
+            fi
+            printf '  ok    oxidefs module unloaded (kldunload succeeded — no leaked fd)\n'
+        else
+            printf '  ok    oxidefs pre-loaded module left in place (user teardown)\n'
+        fi
+        return 0
+    fi
+    # Linux: lsmod refcount 0 = no open fds (a live fd keeps the count up).
     local ref
-    ref="$(lc_kernel_refcount)"
+    ref="$(lc_mod_count)"
     if [ -n "$ref" ] && [ "$ref" -ne 0 ]; then
         printf '  FAIL  oxidefs module refcount %s at exit — a /dev/oxidefs fd is still open (an op leaked the engine handle)\n' "$ref"
         printf 'kernel-leg: oxidefs module refcount %s at exit (open /dev/oxidefs fd)\n' "$ref" >> "$RESULTS/FAILURES"
@@ -161,7 +242,7 @@ lc_kernel_teardown() {
     fi
     if [ "$LC_KERNEL_LOADED_BY_US" = 1 ]; then
         printf '  kernel teardown: rmmod oxidefs (this run loaded it)\n'
-        if ! "${SUDO[@]}" rmmod oxidefs; then
+        if ! lc_mod_unload; then
             printf '  FAIL  rmmod oxidefs failed\n'
             printf 'kernel-leg: rmmod oxidefs failed\n' >> "$RESULTS/FAILURES"
             return 1
@@ -174,16 +255,15 @@ lc_kernel_teardown() {
 }
 trap 'lc_kernel_teardown' EXIT
 # Per-iteration form (the --repeat stress driver calls this every cycle):
-# insmod only when the module is ABSENT, and reset the teardown one-shot so
-# this iteration's rmmod runs. A pre-loaded module is left in place (its
+# load the module only when it is ABSENT, and reset the teardown one-shot so
+# this iteration's unload runs. A pre-loaded module is left in place (its
 # teardown is the user's, not the harness').
 lc_kernel_preflight() {
     [ "$LC_RESOLVED_DRIVER" = kernel ] || return 0
-    if [ ! -d /sys/module/oxidefs ]; then
-        KO="$ROOT/kernel/oxidefs-kmodule/oxidefs.ko"
-        [ -f "$KO" ] || { printf 'kernel leg: oxidefs.ko missing — build it first (make -C kernel/oxidefs-kmodule)\n' >&2; exit 1; }
-        printf '  kernel preflight: insmod oxidefs.ko (teardown will rmmod it)\n'
-        "${SUDO[@]}" insmod "$KO" || { printf 'kernel leg: insmod failed\n' >&2; exit 1; }
+    if ! lc_mod_loaded; then
+        KO="$(lc_ko_path)" || { printf 'kernel leg: oxidefs.ko missing — build it first (KEEP=1 sh build-kmodule.sh)\n' >&2; exit 1; }
+        printf '  kernel preflight: load %s (teardown will unload it)\n' "$KO"
+        lc_mod_load "$KO" || { printf 'kernel leg: module load failed\n' >&2; exit 1; }
         LC_KERNEL_LOADED_BY_US=1
     fi
     [ -e "$LC_KERNEL_DEV" ] || { printf 'kernel leg: %s missing after module load\n' "$LC_KERNEL_DEV" >&2; exit 1; }
