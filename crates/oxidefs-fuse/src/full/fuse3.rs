@@ -49,12 +49,30 @@
 //!
 //! The engine does **not** implement symlinks / `mknod` / xattrs /
 //! POSIX locks / BSD `flock` / `ioctl` / `poll` / `fallocate` /
-//! `copy_file_range` / `lseek` / `statx` / the `write_buf` / `read_buf`
-//! (buffered) I/O path — those callbacks return `-ENOSYS` (libfuse then
-//! reports the operation as "not supported" to userspace, matching the
-//! engine's `Error::NotSupported` → `ENOSYS` convention in the Linux
-//! path). This is a faithful mapping of the engine's capabilities, not a
-//! gap in the front-end.
+//! `copy_file_range` / `lseek` / `statx` — those callbacks return
+//! `-ENOSYS` (libfuse reports the operation as "not supported" to
+//! userspace, matching the engine's `Error::NotSupported` → `ENOSYS`
+//! convention in the Linux path). This is a faithful mapping of the
+//! engine's capabilities, not a gap in the front-end.
+//!
+//! The `write_buf` / `read_buf` (splice / buffered I/O) slots are left
+//! **NULL** in the ops table rather than wired to an `-ENOSYS` stub: a
+//! non-NULL pointer advertises the capability to the kernel, which then
+//! routes data I/O through `FUSE_WRITE_BUF` / `FUSE_READ_BUF` (a
+//! `struct fuse_bufvec` API) and bypasses the plain `read` / `write`
+//! callbacks the engine is built for. Leaving them empty tells the
+//! kernel the capability is unavailable, so every I/O request arrives as
+//! a plain `read` / `write`.
+//!
+//! ## errno
+//!
+//! The `-ENOSYS` (and other) errno numbers used by the stubs come from
+//! `libc` (the host value: `ENOSYS` is 38 on Linux, **78** on FreeBSD).
+//! They must never be hard-coded to one platform's number: on FreeBSD the
+//! Linux value 38 is `ENOTSOCK`, which libfuse would report to the kernel
+//! as "socket operation on non-socket" *and* (for the `read_buf` /
+//! `write_buf` path) would prevent its `-ENOSYS` fallback to plain
+//! `read` / `write`.
 
 use std::os::raw::{c_char, c_int, c_void};
 use std::sync::Mutex;
@@ -404,8 +422,10 @@ extern "C" fn op_rmdir(path: *const c_char) -> c_int {
     ok_or(with_session(|s| s.rmdir_path(&p.to_string_lossy())))
 }
 
-/// `rename(from, to) -> int`.
-extern "C" fn op_rename(from: *const c_char, to: *const c_char) -> c_int {
+/// `rename(from, to, flags) -> int`. `flags` is a `RENAME_*` flag mask
+/// (libfuse3 3.9+ passes it; we ignore it — the engine's `rename_path`
+/// does not support atomic exchange / no-replace semantics).
+extern "C" fn op_rename(from: *const c_char, to: *const c_char, _flags: u32) -> c_int {
     let f = unsafe { std::ffi::CStr::from_ptr(from) }.to_string_lossy();
     let t = unsafe { std::ffi::CStr::from_ptr(to) }.to_string_lossy();
     ok_or(with_session(|s| s.rename_path(&f, &t)))
@@ -418,20 +438,24 @@ extern "C" fn op_link(oldname: *const c_char, newname: *const c_char) -> c_int {
     ok_or(with_session(|s| s.link_path(&o, &n)))
 }
 
-/// `chmod(path, mode) -> int`.
-extern "C" fn op_chmod(path: *const c_char, mode: u32) -> c_int {
+/// `chmod(path, mode, fi) -> int`. `fi` is a libfuse3 3.9+ addition (the
+/// open file info, or NULL); the engine's chmod is path-based, so we
+/// ignore it.
+extern "C" fn op_chmod(path: *const c_char, mode: u32, _fi: *mut CFileinfo) -> c_int {
     let p = unsafe { std::ffi::CStr::from_ptr(path) }.to_string_lossy();
     ok_or(with_session(|s| s.chmod_path(&p, mode)))
 }
 
-/// `chown(path, uid, gid) -> int`.
-extern "C" fn op_chown(path: *const c_char, uid: u32, gid: u32) -> c_int {
+/// `chown(path, uid, gid, fi) -> int`. `fi` is a libfuse3 3.9+ addition;
+/// ignored (the engine's chown is path-based).
+extern "C" fn op_chown(path: *const c_char, uid: u32, gid: u32, _fi: *mut CFileinfo) -> c_int {
     let p = unsafe { std::ffi::CStr::from_ptr(path) }.to_string_lossy();
     ok_or(with_session(|s| s.chown_path(&p, uid, gid)))
 }
 
-/// `truncate(path, size) -> int`.
-extern "C" fn op_truncate(path: *const c_char, size: i64) -> c_int {
+/// `truncate(path, size, fi) -> int`. `fi` is a libfuse3 3.9+ addition;
+/// ignored (the engine's truncate is path-based).
+extern "C" fn op_truncate(path: *const c_char, size: i64, _fi: *mut CFileinfo) -> c_int {
     let p = unsafe { std::ffi::CStr::from_ptr(path) }.to_string_lossy();
     ok_or(with_session(|s| s.truncate_path(&p, size as u64)))
 }
@@ -579,8 +603,15 @@ extern "C" fn op_destroy(_data: *mut c_void) {
 // The FUSE convention: a callback returning -ENOSYS means "this operation
 // is not supported", which libfuse reports to userspace as ENOSYS (the
 // same convention the Linux path uses for `Error::NotSupported`).
-
-const ENOSYS: c_int = 38;
+//
+// `libc::ENOSYS` is the **host** errno number: 38 on Linux, **78** on
+// FreeBSD. It must not be hard-coded (the Linux value 38 is
+// `ENOTSOCK` on FreeBSD, which would be reported to the kernel as
+// "socket operation on non-socket" — and, for the `read_buf` /
+// `write_buf` callbacks, would also prevent libfuse from falling back
+// to the plain `read` / `write` path, since it only falls back on
+// exactly `-ENOSYS`).
+const ENOSYS: c_int = libc::ENOSYS as c_int;
 
 extern "C" fn _stub_readlink(_path: *const c_char, _buf: *mut c_char, _size: usize) -> isize {
     -(ENOSYS as isize)
@@ -618,12 +649,14 @@ extern "C" fn _stub_ioctl(_path: *const c_char, _cmd: u32, _arg: *mut c_void, _f
 extern "C" fn _stub_poll(_path: *const c_char, _fi: *mut CFileinfo, _ph: *mut c_void, _reventsp: *mut u32) -> c_int {
     -ENOSYS
 }
-extern "C" fn _stub_write_buf(_path: *const c_char, _buf: *mut c_void, _off: i64, _fi: *mut CFileinfo) -> c_int {
-    -ENOSYS
-}
-extern "C" fn _stub_read_buf(_path: *const c_char, _bufp: *mut *mut c_void, _size: usize, _off: i64, _fi: *mut CFileinfo) -> c_int {
-    -ENOSYS
-}
+// `write_buf` / `read_buf` are intentionally **not** provided (the ops
+// table sets those slots to null — see the `run` body). A non-null pointer
+// advertises the splice / buffered I/O capability to the kernel, which then
+// routes data I/O through `FUSE_WRITE_BUF` / `FUSE_READ_BUF` (a
+// `struct fuse_bufvec` API this engine has no byte-buffer view of) and
+// bypasses the plain `read` / `write` callbacks. Leaving the slots empty
+// tells the kernel the capability is unavailable, so every I/O request
+// arrives as a plain `read` / `write` — the path the engine is built for.
 extern "C" fn _stub_flock(_path: *const c_char, _fi: *mut CFileinfo, _op: c_int) -> c_int {
     -ENOSYS
 }
@@ -718,8 +751,12 @@ pub fn run(
         bmap: _stub_bmap as *mut c_void,
         ioctl: _stub_ioctl as *mut c_void,
         poll: _stub_poll as *mut c_void,
-        write_buf: _stub_write_buf as *mut c_void,
-        read_buf: _stub_read_buf as *mut c_void,
+        // NULL — see the note next to the (absent) `write_buf` /
+        // `read_buf` stubs above: a non-NULL pointer advertises the
+        // splice / buffered I/O capability to the kernel and routes data
+        // I/O away from the plain `read` / `write` callbacks.
+        write_buf: std::ptr::null_mut(),
+        read_buf: std::ptr::null_mut(),
         flock: _stub_flock as *mut c_void,
         fallocate: _stub_fallocate as *mut c_void,
         copy_file_range: _stub_copy_file_range as *mut c_void,
@@ -778,5 +815,21 @@ mod tests {
     #[test]
     fn cstatvfs_is_88_bytes() {
         assert_eq!(std::mem::size_of::<CStatvfs>(), 88);
+    }
+
+    /// The stub errno must be the **host** `ENOSYS`. A hard-coded Linux
+    /// value (38) would be reported to the kernel as `ENOTSOCK`
+    /// ("socket operation on non-socket") on FreeBSD and would break
+    /// libfuse's `-ENOSYS` fallback for the `read_buf` / `write_buf`
+    /// path. Pinned to the platform-specific number to catch a regression
+    /// to a single-platform constant.
+    #[test]
+    fn stub_enosys_is_host_value() {
+        #[cfg(target_os = "freebsd")]
+        let expected: i32 = 78; // ENOSYS on FreeBSD
+        #[cfg(not(target_os = "freebsd"))]
+        let expected: i32 = 38; // ENOSYS on Linux x86_64
+        assert_eq!(ENOSYS, expected);
+        assert_eq!(ENOSYS, libc::ENOSYS as c_int, "stub errno must be the host ENOSYS");
     }
 }

@@ -39,7 +39,7 @@ use oxidefs_fuse::full::fuse3;
 #[cfg(target_os = "freebsd")]
 use std::ffi::CString;
 #[cfg(target_os = "freebsd")]
-use std::os::raw::c_char;
+use std::os::raw::{c_char, c_int};
 
 /// Default dataset size for `--create` when `--size` is not given (8 MiB —
 /// enough for the ZPL bootstrap + a modest tree; a real mount should pass a
@@ -101,6 +101,13 @@ struct Args {
     /// Enable debug logging to stderr.
     #[arg(short = 'D', long)]
     debug: bool,
+
+    /// Allow users other than the mounting one to access the mount
+    /// (`-o allow_other`). Needed when the daemon runs as root (a mount
+    /// requires root) and a regular user should read / write the
+    /// filesystem.
+    #[arg(long)]
+    allow_other: bool,
 }
 
 fn default_root() -> PathBuf {
@@ -276,13 +283,24 @@ fn main() -> Result<()> {
         let mp_c = CString::new(mountpoint.to_string_lossy().into_owned())
             .unwrap_or_else(|_| CString::new("/tmp").unwrap());
         // libfuse3's `fuse_main` reads `argv[1]` as the mountpoint (after
-        // `argv[0]`, the program name); the trailing null terminates.
-        let mut argv: Vec<*mut c_char> = vec![
-            prog_c.as_ptr() as *mut c_char, // argv[0]
-            mp_c.as_ptr() as *mut c_char,   // argv[1] — the mountpoint
-            std::ptr::null_mut(),           // argv[2] — terminator
-        ];
-        let argc = 2; // (argv[0], argv[1])
+        // `argv[0]`, the program name), then parses any `-o <opts>` that
+        // follow. The trailing null terminates.
+        //
+        let mut argv_cstrings: Vec<CString> = vec![prog_c, mp_c];
+        if args.allow_other {
+            // `-o allow_other` (the FreeBSD `fusefs` mount option — verified:
+            // adding `allow_root` *breaks* non-root access with EACCES, while
+            // plain `allow_other` works). The daemon runs as root (a mount
+            // needs root); `allow_other` is what lets a regular user read /
+            // write the mount. (On Linux the user passes this themselves via
+            // `fusermount3 -s -o allow_other`, so this flag is a no-op there.)
+            argv_cstrings.push(CString::new("-o").unwrap());
+            argv_cstrings.push(CString::new("allow_other").unwrap());
+        }
+        let mut argv: Vec<*mut c_char> =
+            argv_cstrings.iter().map(|s| s.as_ptr() as *mut c_char).collect();
+        argv.push(std::ptr::null_mut());
+        let argc = (argv.len() - 1) as c_int;
 
         log::info!(
             "oxidefsd: FreeBSD libfuse3 front-end; mounting {} (fusefs)",

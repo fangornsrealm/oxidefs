@@ -26,6 +26,13 @@ oxidefs-server = { workspace = true }
 # The ZFS engine (Zfs VFS ops) — the backing store for the full FUSE driver.
 oxidefs-zfs = { workspace = true }
 
+# `libc` — the OS-specific errno values for the platform FUSE front-end.
+# The FreeBSD `fuse3` module (the libfuse3 / `fusefs` path) needs the
+# **host** errno numbers (`libc::ENOSYS` is 38 on Linux but 78 on
+# FreeBSD), which the platform-agnostic `oxidefs_kernel::errno` table
+# (pinned to the Linux x86_64 numbers) intentionally does not provide.
+libc = { workspace = true }
+
 log = { workspace = true }
 
 [dev-dependencies]
