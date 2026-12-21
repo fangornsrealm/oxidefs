@@ -384,6 +384,15 @@ lc_op_create_pool() {
             assert_rc 0 "$RC" "add cache vdev $POOL"
         fi
     else
+        # Idempotency: the kernel leg has no "unregister on crash/abandon" —
+        # a same-named pool left in the engine's registry by a PRIOR run
+        # (this leg's export/destroy ops are SKIP'd once an earlier op hit
+        # the 99/SKIP contract, so the pool is never cleaned up) makes the
+        # fresh create come back EEXIST (17). Best-effort destroy of any
+        # leftover same-name pool first (rc 0/1/99/18 all fine — a missing
+        # pool is the desired state).
+        "${SUDO[@]}" env -u OFS_ROOT "$BIN/opool" --driver=kernel --dev "$LC_KERNEL_DEV" \
+            destroy "$POOL" >/dev/null 2>&1 || true
         case "$LC_VDEV" in
             single) lc_opool create "$POOL" "${DEVS[0]}" ;;
             mirror) lc_opool create "$POOL" "${DEVS[0]}" "${DEVS[1]}" --mirror ;;
@@ -712,7 +721,15 @@ lc_op_change_permissions() {
         local mp; mp="$(lc_zfs_mp)"
         lc_run sudo chmod 640 "$mp/d1/file_a.txt"
         assert_rc 0 "$RC" "chmod 640 d1/file_a.txt"
-        lc_run sudo stat -c %a "$mp/d1/file_a.txt"
+        # `stat -c %a` is GNU-only; FreeBSD's `stat` uses `-f %Lp`. Pick the
+        # native form (the `lc_run sudo` boundary means this must be a plain
+        # command string, not a shell function — `lc_os()` is the portable
+        # uname wrapper defined in lifecycle_run.sh).
+        if [ "$(lc_os)" = FreeBSD ]; then
+            lc_run sudo stat -f %Lp "$mp/d1/file_a.txt"
+        else
+            lc_run sudo stat -c %a "$mp/d1/file_a.txt"
+        fi
         assert_eq "mode is 640 after chmod" "640" "$(printf '%s' "$OUT" | tr -d '[:space:]')"
     else
         local fmp; fmp="$(lc_fusefull_mp)"
@@ -722,7 +739,7 @@ lc_op_change_permissions() {
             # cannot see the FUSE session's tree after the renames (ENOENT).
             chmod 640 "$fmp/d1/file_a.txt" 2>"$WORK/err.txt" \
                 || fail "fusefull chmod d1/file_a.txt (err=$(cat "$WORK/err.txt"))"
-            [ "$(stat -c %a "$fmp/d1/file_a.txt")" = 640 ] \
+            [ "$(lc_stat_mode "$fmp/d1/file_a.txt")" = 640 ] \
                 || fail "fusefull: mode is not 640 after chmod"
             ok "chmod 640 d1/file_a.txt (live FUSE mount, mode verified)"
         else
@@ -739,16 +756,22 @@ lc_op_change_permissions() {
 lc_op_change_timestamps() {
     if [ "$BACKEND" = zfs ]; then
         local mp; mp="$(lc_zfs_mp)"
-        lc_run sudo touch -d '2020-01-01 00:00:00 UTC' "$mp/d1/file_a.txt"
+        # `touch -d` is GNU-only; FreeBSD's `touch` uses `-t YYYYMMDDhhmm`.
+        if [ "$(lc_os)" = FreeBSD ]; then
+            lc_run sudo sh -c 'TZ=UTC0 touch -t 202001010000 "$1"' _ "$mp/d1/file_a.txt"
+            lc_run sudo stat -f %m "$mp/d1/file_a.txt"
+        else
+            lc_run sudo touch -d '2020-01-01 00:00:00 UTC' "$mp/d1/file_a.txt"
+            lc_run sudo stat -c %Y "$mp/d1/file_a.txt"
+        fi
         assert_rc 0 "$RC" "utime 2020-01-01Z d1/file_a.txt"
-        lc_run sudo stat -c %Y "$mp/d1/file_a.txt"
         assert_eq "mtime is 2020-01-01Z after touch" "1577836800" "$(printf '%s' "$OUT" | tr -d '[:space:]')"
     else
         local fmp; fmp="$(lc_fusefull_mp)"
         if [ -n "$fmp" ]; then
             # fusefull leg: SETATTR (utime) over the LIVE FUSE mount (same
             # stale-in-process-view rationale as change_permissions).
-            touch -d '2020-01-01 00:00:00 UTC' "$fmp/d1/file_a.txt" 2>"$WORK/err.txt" \
+            lc_touch_date "$fmp/d1/file_a.txt" 2>"$WORK/err.txt" \
                 || fail "fusefull utime d1/file_a.txt (err=$(cat "$WORK/err.txt"))"
             [ "$(stat -c %Y "$fmp/d1/file_a.txt")" = 1577836800 ] \
                 || fail "fusefull: mtime is not 2020-01-01Z after touch"

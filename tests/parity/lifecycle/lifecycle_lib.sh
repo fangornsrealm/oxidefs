@@ -38,6 +38,22 @@ mkdir -p "$WORK" 2>/dev/null || true
 
 SUDO=( ${SUDO_CMD:-} )
 
+# ── portable stat/touch (GNU `stat -c` / `touch -d` ↔ BSD `stat -f` /
+#    `touch -t`) — the zfs control leg reads modes/mtimes off a live C-ZFS
+#    mount; the box is FreeBSD, so these helpers pick the native flags.
+lc_stat_mode() {  # octal mode (e.g. 640)
+    if stat -c %a "$1" 2>/dev/null; then return; fi
+    stat -f %Lp "$1"
+}
+lc_stat_mtime() {  # epoch mtime
+    if stat -c %Y "$1" 2>/dev/null; then return; fi
+    stat -f %m "$1"
+}
+lc_touch_date() {  # set mtime to 2020-01-01 00:00:00 UTC (1577836800)
+    if touch -d '2020-01-01 00:00:00 UTC' "$1" 2>/dev/null; then return; fi
+    TZ=UTC0 touch -t 202001010000 "$1"
+}
+
 # ── driver leg (18_PLAN §4.1 + 19_FUSE_full_driver) ─────────────────────────
 # lifecycle_run.sh resolves LC_DRIVER (fuse|fusefull|kernel|freebsd|auto) into
 # LC_RESOLVED_DRIVER before any op runs. The default (fuse = the in-process
@@ -424,12 +440,16 @@ lc_fp_files() {
         mp="$(lc_zfs_mp)"
         [ -d "$mp" ] || fail "fingerprint files (zfs): mountpoint $mp missing"
         # (exclude .zfs — the snapshot pseudo-tree is not part of the live inventory)
+        # `stat -c` is GNU-only; FreeBSD's `stat` uses `-f` with BSD format
+        # words (%z = size, %Lp = octal mode — GNU's %s / %a).
+        local st_flag st_size st_mode
+        if [ "$(lc_os)" = FreeBSD ]; then st_flag=-f; st_size=%z; st_mode=%Lp; else st_flag=-c; st_size=%s; st_mode=%a; fi
         "${SUDO[@]}" find "$mp" -type f -not -path "$mp/.zfs/*" | LC_ALL=C sort | while IFS= read -r f; do
             rel="${f#"$mp"/}"
             printf '%s|%s|%s|%s\n' \
                 "$rel" \
-                "$("${SUDO[@]}" stat -c %s "$f")" \
-                "$("${SUDO[@]}" stat -c %a "$f")" \
+                "$("${SUDO[@]}" stat $st_flag "$st_size" "$f")" \
+                "$("${SUDO[@]}" stat $st_flag "$st_mode" "$f")" \
                 "$("${SUDO[@]}" md5sum "$f" | cut -d' ' -f1)"
         done
     else

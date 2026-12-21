@@ -86,6 +86,91 @@
 #include <sys/sysctl.h>
 #include <sys/module.h>
 #include <sys/ioccom.h>
+#include <machine/fpu.h>	/* fpu_kern_enter/leave + FPU_KERN_NOCTX (the
+			       FPU-claim for the SSE engine dispatch; the
+			       aesni.c:676 / ZFS simd_x86.h kfpu_begin
+			       pattern) */
+
+/*
+ * oxfs_fpu_claim / oxfs_fpu_release - register FPU/SSE use for the current
+ * thread for a bounded critical section (the Rust engine closure is
+ * compiled for the host target, so *any* engine code — `Vec`, `memcpy`,
+ * `Box` bookkeeping — vectorizes to SSE).
+ *
+ * The kernel panics on an SSE instruction from a thread without
+ * `PCB_KERNFPU` (`trap.c` `T_DNA` →
+ * `panic("Unregistered use of FPU in kernel")` — the 2026-12-20
+ * `vmcore.4` crash). `fpu_kern_enter(td, NULL, FPU_KERN_NOCTX)` is the
+ * kernel's intended way to claim the FPU for kernel use on the *current*
+ * thread (it saves the thread's user FPU state, restores a clean kernel
+ * state, sets `PCB_KERNFPU|PCB_FPUNOSAVE|PCB_FPUINITDONE`; `leave`
+ * undoes it). The same pattern the kernel's own crypto (aesni.c:676)
+ * and OpenZFS (simd_x86.h `kfpu_begin`) use on FreeBSD.
+ *
+ * `oxfs_fpu_claim` returns 1 if it claimed (release needed), 0 if it
+ * didn't (already a registered kernel-FPU thread — the worker pool,
+ * which uses `fpu_kern_thread`). The `is_fpu_kern_thread` check mirrors
+ * ZFS's `kfpu_begin` and also skips on non-kthread contexts where the
+ * claim would be wrong (the module loader path is a kthread, so it
+ * does claim).
+ */
+/*
+ * The NOCTX claim model (the original `fpu_kern_enter(td, NULL,
+ * FPU_KERN_NOCTX)`) is UNSAFE for the ioctl path: `fpu_kern_enter(NOCTX)`
+ * calls `critical_enter()` and `fpu_kern_leave(NOCTX)` never calls
+ * `critical_exit()` — the thread stays in a non-sleepable critical section
+ * (`td_critnest > 0`) for the *entire* claimed window. While the FPU claim
+ * wraps the whole engine dispatch, that window includes the user-memory
+ * `copyin` (the source nvlist) and `copyout` (the reply nvlist). A page
+ * fault on the CLI's demand-paged buffer is a *normal, recoverable* event —
+ * but `trap_pfault` (trap.c) does `if (td->td_critnest != 0) trap_fatal()`,
+ * i.e. a page fault in a critical section is an immediate PANIC, BEFORE the
+ * `copyout`'s `pcb_onfault` (EFAULT) path is ever consulted. That is the
+ * 2026-12-21 06:49 crash (vmcore.5): a valid user buffer
+ * (`0x44abc9d0d040`, in opool's RW mapping) whose physical page simply was
+ * not faulted in yet.
+ *
+ * The ctx-based model (`fpu_kern_alloc_ctx` + `fpu_kern_enter(td, ctx,
+ * FPU_KERN_NORMAL)`) is the API the kernel provides for exactly this case
+ * (a *process* thread claiming kernel FPU): `enter` brackets its state
+ * save/switch in its own critical section and leaves the thread with
+ * `PCB_KERNFPU` set and `td_critnest` back at 0; `fpu_kern_leave` +
+ * `fpu_kern_free_ctx` restore the user state. With the thread NOT in a
+ * critical section, a page fault during `uaccess.read` / `uaccess.write`
+ * goes through the normal `copyout` fault path and returns EFAULT — the
+ * ioctl fails cleanly and the CLI (or a retry) proceeds.
+ *
+ * `oxfs_fpu_claim` returns the context to pass to `oxfs_fpu_release`, or
+ * 0 when no claim was made (already a registered kernel-FPU thread — the
+ * worker pool uses `fpu_kern_thread`). The `(void *)1` sentinel is the
+ * "claimed nothing" marker (never a real context — the allocator returns
+ * page-aligned addresses).
+ */
+static void *
+oxfs_fpu_claim(void)
+{
+	struct fpu_kern_ctx *ctx;
+
+	if (is_fpu_kern_thread(0))
+		return (void *)1;
+	ctx = fpu_kern_alloc_ctx(FPU_KERN_NORMAL);
+	if (ctx == NULL)
+		return (void *)1;
+	fpu_kern_enter(curthread, ctx, FPU_KERN_NORMAL);
+	return (ctx);
+}
+
+static void
+oxfs_fpu_release(void *claimed)
+{
+	struct fpu_kern_ctx *ctx;
+
+	if (claimed == NULL || claimed == (void *)1)
+		return;
+	ctx = (struct fpu_kern_ctx *)claimed;
+	fpu_kern_leave(curthread, ctx);
+	fpu_kern_free_ctx(ctx);
+}
 
 #include "oxidefs_wire.h"
 
@@ -181,6 +266,7 @@ oxfs_ioctl(struct cdev *dev, u_long cmd, caddr_t arg, int flag,
 	uint32_t zcmd;
 	void *zc;
 	int rc, error = 0;
+	void *claimed;
 
 	(void)dev;
 	(void)flag;
@@ -205,6 +291,14 @@ oxfs_ioctl(struct cdev *dev, u_long cmd, caddr_t arg, int flag,
 	 */
 	if (IOCGROUP(zcmd) != ('Z'))
 		return (ENOTTY);
+	/*
+	 * The command number `N` (0..137) lives in the low 8 bits of the
+	 * FreeBSD `_IOWR('Z', N, zfs_iocparm_t)` request (`ioccom.h`:
+	 * `_IOC(inout, group, num, len) = inout | (len << 16) |
+	 * (group << 8) | num`; `IOCGROUP` = bits 8..15, `IOCPARM_LEN` =
+	 * bits 16..28). Reconstruct the full engine command code the Rust
+	 * `dispatch` table is indexed by: `ZFS_IOC_FIRST + N`.
+	 */
 	zcmd = OXFS_ZFS_IOC_FIRST + (zcmd & 0xff);
 
 	/*
@@ -241,7 +335,35 @@ oxfs_ioctl(struct cdev *dev, u_long cmd, caddr_t arg, int flag,
 		goto out;
 	}
 
+	/* Claim the FPU for this thread for the duration of the dispatch.
+	 *
+	 * The Rust engine closure is compiled for the host target (SSE/SSE2
+	 * on) — every `Vec`/`memcpy` it runs vectorizes to `movaps` & co.
+	 * On a thread without `PCB_KERNFPU` the first SSE instruction raises
+	 * `#NM`, and `trap.c` `T_DNA` does
+	 * `if (PCB_USER_FPU(pcb)) panic("Unregistered use of FPU in kernel")`
+	 * — the 2026-12-20 19:04 crash (`vmcore.4`, `Spa::create_mos` →
+	 * `Vec::from_iter`). The ioctl handler runs on the *caller's*
+	 * (user) thread, which is exactly the unregistered case.
+	 *
+	 * `fpu_kern_enter(curthread, NULL, FPU_KERN_NOCTX)` is the kernel's
+	 * intended way to register FPU use for a bounded critical section
+	 * (it saves the thread's user FPU state, restores an initial kernel
+	 * state, sets `PCB_KERNFPU` + `PCB_FPUNOSAVE`; `fpu_kern_leave`
+	 * undoes all of it). This is the same pattern the kernel's own
+	 * crypto (aesni.c:676, ossl.c) and OpenZFS (simd_x86.h `kfpu_begin`)
+	 * use to run SIMD on a caller thread on FreeBSD. The FPU is claimed
+	 * only around the engine dispatch; the `copyin`/`copyout` above and
+	 * below it are pure `bcopy` and stay FPU-free.
+	 */
+	/* Claim the FPU for the dispatch (see oxfs_fpu_claim). The engine
+	 * reconstitution (`copy_nonoverlapping` of the 13 848-byte wire)
+	 * + any engine frame vectorizes to SSE, so the thread must be
+	 * registered — the 2026-12-20 19:04 crash (`vmcore.4`) was this
+	 * exact path. */
+	claimed = oxfs_fpu_claim();
 	rc = oxidefs_engine_dispatch(zcmd, zc);
+	oxfs_fpu_release(claimed);
 	if (rc != 0)
 		error = rc;
 
@@ -328,6 +450,7 @@ static int
 oxfs_init(void)
 {
 	int error;
+	void *claimed;
 	struct make_dev_args args;
 
 	oxfs_root_token = root_mount_hold("OxideFS");
@@ -348,7 +471,12 @@ oxfs_init(void)
 		return (error);
 	}
 
+	/* Claim the FPU for the engine init (the module-load thread is a
+	 * fresh kthread without `PCB_KERNFPU`; the Rust `Box::new` /
+	 * context setup may vectorize to SSE). */
+	claimed = oxfs_fpu_claim();
 	error = oxidefs_engine_init();
+	oxfs_fpu_release(claimed);
 	if (error != 0) {
 		destroy_dev(oxfsdev);
 		oxfsdev = NULL;
@@ -370,7 +498,9 @@ oxfs_init(void)
 	if (error != 0) {
 		printf("oxidefs: FATAL — deep-worker pool init failed "
 		    "(%d); refusing to load\n", error);
-		oxidefs_engine_shutdown();
+		{ void *c2 = oxfs_fpu_claim();
+		  oxidefs_engine_shutdown();
+		  oxfs_fpu_release(c2); }
 		destroy_dev(oxfsdev);
 		oxfsdev = NULL;
 		if (oxfs_root_token != NULL) {
@@ -394,7 +524,9 @@ oxfs_init(void)
 		printf("oxidefs: FATAL — sync-worker pool init failed "
 		    "(%d); refusing to load\n", error);
 		oxidefs_deep_workqueue_destroy();
-		oxidefs_engine_shutdown();
+		{ void *c2 = oxfs_fpu_claim();
+		  oxidefs_engine_shutdown();
+		  oxfs_fpu_release(c2); }
 		destroy_dev(oxfsdev);
 		oxfsdev = NULL;
 		if (oxfs_root_token != NULL) {
@@ -435,6 +567,7 @@ static int
 oxfs_fini(void)
 {
 	int error;
+	void *claimed;
 
 	oxidefs_engine_unload_begin();
 	/* Order: sync pool *before* deep pool (the sync worker may be in
@@ -443,7 +576,9 @@ oxfs_fini(void)
 	 * time the deep pool is freed no worker can reference it). */
 	oxidefs_sync_workqueue_destroy();
 	oxidefs_deep_workqueue_destroy();
+	claimed = oxfs_fpu_claim();
 	error = oxidefs_engine_shutdown();
+	oxfs_fpu_release(claimed);
 	if (error == 0) {
 		if (oxfsdev != NULL) {
 			destroy_dev(oxfsdev);

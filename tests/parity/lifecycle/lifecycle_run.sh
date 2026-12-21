@@ -102,6 +102,22 @@ fi
 # set SUDO_CMD — re-derive now (bash arrays do not update retroactively).
 SUDO=( ${SUDO_CMD:-} )
 
+# The zfs control leg carries ~27 hardcoded `lc_run sudo ...` calls (in
+# lifecycle_ops.sh / lifecycle_features.sh) that predate the doas port. On
+# hosts without `sudo` (FreeBSD base) but with `doas`, install a PATH shim
+# that maps `sudo` → `doas` (the syntax used there — plain `sudo cmd args`
+# — is doas-compatible). Linux hosts already have sudo, so this is a
+# no-op there.
+if [ "$(id -u)" -ne 0 ] && [ -z "$(command -v sudo)" ] && [ -n "$(command -v doas)" ]; then
+    SUDO_SHIM_DIR="${TMPDIR:-/tmp}/oxlc-sudoshim-$$"
+    mkdir -p "$SUDO_SHIM_DIR"
+    printf '#!/bin/sh\nexec doas "$@"\n' > "$SUDO_SHIM_DIR/sudo"
+    chmod +x "$SUDO_SHIM_DIR/sudo"
+    PATH="$SUDO_SHIM_DIR:$PATH"
+    export PATH
+    printf 'note: no sudo on this host — the zfs leg runs `sudo` via a doas shim\n'
+fi
+
 # ── portable kernel-module management (Linux lsmod/insmod/rmmod ↔
 #    FreeBSD kldstat/kldload/kldunload) ─────────────────────────────────
 # Defined BEFORE the driver resolution (which calls lc_mod_present). The

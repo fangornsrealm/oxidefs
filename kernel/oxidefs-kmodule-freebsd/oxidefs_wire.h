@@ -20,24 +20,29 @@
 #ifndef _OXIDEFS_WIRE_H
 #define _OXIDEFS_WIRE_H
 
-/* `MAXPATHLEN` / `MAXNAMELEN` (the C `_Static_assert` in `include/sys/fs/zfs.h`). */
-#ifndef MAXPATHLEN
-#define MAXPATHLEN 4096
-#endif
-#ifndef MAXNAMELEN
-#define MAXNAMELEN 256
-#endif
-
-/* The `zfs_cmd_t` byte size (must equal the Rust `ZFS_CMD_T_SIZE`). */
-#define OXFS_ZFS_CMD_T_SIZE	(MAXPATHLEN * 3 + MAXNAMELEN + 1200) /* 13744 */
+/*
+ * The `zfs_cmd_t` byte size — must equal the Rust `ZFS_CMD_T_SIZE`
+ * (`crates/oxidefs-kmod-adapter/src/wire.rs`) EXACTLY: the C-shim and the
+ * Rust engine share one 13744-byte wire (`zc_nvlist_dst` at offset 4112).
+ *
+ * DO NOT derive this from `MAXPATHLEN`: the kernel's `sys/param.h` already
+ * defines `MAXPATHLEN = PATH_MAX = 1024`, so an `#ifndef MAXPATHLEN` guard
+ * silently loses to it and the size collapses to 4528 while the Rust
+ * `ZfsCmdWire` stays 13744 — the engine then reads/writes 9216 bytes past
+ * the end of the C-shim's `zc` buffer (kernel heap OOB). Hardcode the
+ * canonical value (4096*3 + 256 + 1200) instead.
+ */
+#define OXFS_ZFS_CMD_T_SIZE	(4096 * 3 + 256 + 1200) /* 13744 */
 
 /*
  * `ZFS_IOC_FIRST` — the base value for all ZFS ioctl command codes.
  *
  * In the real ZFS, each command `ZFS_IOC_FOO` is defined as
  * `ZFS_IOC_FIRST + N` where `N` is the command number (0, 1, 2, ...).
- * The client wraps the command as `_IOWR('Z', N, zfs_iocparm_t)` so
- * that `zcmd & 0xff == N` and `zcmd & 0xff00 == 0x5a00 == ZFS_IOC_FIRST`.
+ * The client wraps the command as `_IOWR('Z', N, zfs_iocparm_t)`:
+ * the low 8 bits carry `N`, bits 8..16 carry the `zfs_iocparm_t`
+ * size, and the group bits carry `'Z'` — so the C-shim recovers
+ * `N = (cmd >> 8) & 0xff` (the `_IOC_NR` field).
  *
  * The Rust engine's dispatch function expects the full command code
  * (e.g. `0x5a00` for `POOL_CREATE`), so the C-shim reconstructs it as
