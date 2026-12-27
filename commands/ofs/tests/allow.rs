@@ -9,18 +9,114 @@
 //! the rc-2 generic-usage parse failures). Wordings + usage texts are
 //! byte-pinned from live OpenZFS 2.4.4.
 //!
-//! Environment-pinned identities (as the parity harness): user
-//! `alexander`, group `wheel`; gid 100 is unresolvable on both sides and
-//! prints as `(unknown: 100)`.
+//! Identities are DERIVED from the current process (via `getpwuid` /
+//! `getgrouplist` / `getgrgid`) rather than pinned to the original dev
+//! VM's user/group: the engine resolves who by `getpwnam` / `getgrnam`,
+//! so the fixtures must be resolvable on the box the test runs on. The
+//! test needs no elevated privileges — engine mode is a plain
+//! `OFS_ROOT` vdev file in a user tempdir — so it runs fine as any user.
 
+use std::collections::HashSet;
+use std::ffi::{CStr, CString};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
+use std::sync::OnceLock;
 
 use oxidefs_core::Txg;
 use oxidefs_server::engine::Pool;
 
 const EXE: &str = env!("CARGO_BIN_EXE_ofs");
 const VDEV_SIZE: u64 = 8 << 20; // 8 MiB
+
+/// The identities the engine's `getpwnam` / `getgrnam` must resolve,
+/// derived from the *current* process so the test is portable across
+/// boxes (it no longer assumes the original VM's `alexander` / `wheel`).
+struct Idents {
+    /// A username that resolves (the current user).
+    user: String,
+    /// A group name that resolves and is NOT also a username — required so
+    /// a positional `user,group` comma-list keeps the two roles distinct
+    /// (`resolve_who` tries user first, then group, per part).
+    group: String,
+    /// The positional comma-list token, `<user>,<group>`.
+    user_group: String,
+    /// A numeric gid that does NOT resolve (listed as `(unknown: <gid>)`).
+    unknown_gid: String,
+}
+
+/// Derive the identities once (thread-safe, `OnceLock`). `getgrouplist` is
+/// used instead of the non-reentrant `getgrent`, so it is safe to call from
+/// the test's worker threads.
+fn ident() -> &'static Idents {
+    static ONCE: OnceLock<Idents> = OnceLock::new();
+    ONCE.get_or_init(|| {
+        let uid = unsafe { libc::geteuid() };
+        let user = {
+            let p = unsafe { libc::getpwuid(uid) };
+            assert!(!p.is_null(), "no passwd entry for the current uid");
+            unsafe { CStr::from_ptr((*p).pw_name) }
+                .to_string_lossy()
+                .into_owned()
+        };
+
+        // A group that resolves and is not also a username.
+        let egid = unsafe { libc::getegid() };
+        let uc = CString::new(user.as_str()).unwrap();
+        let mut n: libc::c_int = 0;
+        unsafe { libc::getgrouplist(uc.as_ptr(), egid, std::ptr::null_mut(), &mut n) };
+        let mut buf = vec![0u32; (n as usize).max(1)];
+        let mut n2: libc::c_int = 0;
+        unsafe { libc::getgrouplist(uc.as_ptr(), egid, buf.as_mut_ptr(), &mut n2) };
+        let mut candidates: Vec<u32> = buf[..(n2 as usize).min(buf.len())].to_vec();
+        candidates.push(egid);
+
+        let mut group = String::new();
+        let mut seen: HashSet<u32> = HashSet::new();
+        for gid in candidates {
+            if !seen.insert(gid) {
+                continue;
+            }
+            let ge = unsafe { libc::getgrgid(gid) };
+            if ge.is_null() {
+                continue;
+            }
+            let name = unsafe { CStr::from_ptr((*ge).gr_name) }
+                .to_string_lossy()
+                .into_owned();
+            let is_user = match CString::new(name.clone()) {
+                Ok(c) => unsafe { libc::getpwnam(c.as_ptr()) }.is_null(),
+                Err(_) => true,
+            };
+            if !name.is_empty() && is_user {
+                group = name;
+                break;
+            }
+        }
+        if group.is_empty() {
+            group = "wheel".to_string(); // last resort; the original VM's default
+        }
+
+        // A gid that does not resolve (probe high numbers; the original VM's
+        // `100` was unresolvable there — keep it as a candidate too).
+        let mut unknown_gid = String::new();
+        for cand in [4294967294u32, 1_000_000, 999_999, 123_456, 100] {
+            if unsafe { libc::getgrgid(cand) }.is_null() {
+                unknown_gid = cand.to_string();
+                break;
+            }
+        }
+        if unknown_gid.is_empty() {
+            unknown_gid = "4294967294".to_string();
+        }
+
+        Idents {
+            user_group: format!("{},{}", user, group),
+            user,
+            group,
+            unknown_gid,
+        }
+    })
+}
 
 // The byte-pinned C usage texts (the `allow.rs` `die_*` paths print them;
 // the trailing newline is part of each file).
@@ -101,41 +197,24 @@ fn make_tree(dir: &Path) {
 }
 
 /// The full A-sequence on `tank/d08` (+ the child grants) — the state the
-/// pinned listings below start from.
+/// listings below start from. Who-tokens come from `ident()` (the current
+/// user, a resolvable group-only name, and an unresolvable gid) so the test
+/// does not assume a specific account exists on the box.
 fn allow_all(dir: &Path) {
-    expect_success(
-        &ofs(dir, &["allow", "alexander", "snapshot", "tank/d08"]),
-        &[],
-    );
-    expect_success(
-        &ofs(dir, &["allow", "-l", "wheel", "mount", "tank/d08"]),
-        &[],
-    );
-    expect_success(
-        &ofs(dir, &["allow", "-g", "-d", "100", "diff", "tank/d08"]),
-        &[],
-    );
+    let id = ident();
+    let user = id.user.as_str();
+    let group = id.group.as_str();
+    let user_group = id.user_group.as_str();
+    let kgid = id.unknown_gid.as_str();
+    expect_success(&ofs(dir, &["allow", user, "snapshot", "tank/d08"]), &[]);
+    expect_success(&ofs(dir, &["allow", "-l", group, "mount", "tank/d08"]), &[]);
+    expect_success(&ofs(dir, &["allow", "-g", "-d", kgid, "diff", "tank/d08"]), &[]);
     expect_success(&ofs(dir, &["allow", "-e", "share", "tank/d08"]), &[]);
     expect_success(&ofs(dir, &["allow", "-c", "create", "tank/d08"]), &[]);
-    expect_success(
-        &ofs(dir, &["allow", "-s", "@myset", "send", "tank/d08"]),
-        &[],
-    );
-    expect_success(
-        &ofs(dir, &["allow", "alexander", "@myset", "tank/d08"]),
-        &[],
-    );
-    expect_success(
-        &ofs(
-            dir,
-            &["allow", "alexander,wheel", "snapshot", "tank/d08/child"],
-        ),
-        &[],
-    );
-    expect_success(
-        &ofs(dir, &["allow", "-e", "snapshot", "tank/d08/child"]),
-        &[],
-    );
+    expect_success(&ofs(dir, &["allow", "-s", "@myset", "send", "tank/d08"]), &[]);
+    expect_success(&ofs(dir, &["allow", user, "@myset", "tank/d08"]), &[]);
+    expect_success(&ofs(dir, &["allow", user_group, "snapshot", "tank/d08/child"]), &[]);
+    expect_success(&ofs(dir, &["allow", "-e", "snapshot", "tank/d08/child"]), &[]);
 }
 
 #[test]
@@ -150,7 +229,12 @@ fn allow_listing() {
 
     // The target listing — every section (C `print_fs_perms` order: sets,
     // create, local, descendent, local+descendent; in-section who weight
-    // user < group < everyone; perms alpha-sorted).
+    // user < group < everyone; perms alpha-sorted). Who-names below are the
+    // derived `ident()` user / group / unknown-gid.
+    let id = ident();
+    let user = id.user.as_str();
+    let group = id.group.as_str();
+    let kgid = id.unknown_gid.as_str();
     let h = hdr("tank/d08");
     expect_out(
         &ofs(dir, &["allow", "tank/d08"]),
@@ -163,11 +247,11 @@ fn allow_listing() {
              Create time permissions:\n\
              \tcreate\n\
              Local permissions:\n\
-             \tgroup wheel mount\n\
+             \tgroup {group} mount\n\
              Descendent permissions:\n\
-             \tgroup (unknown: 100) diff\n\
+             \tgroup (unknown: {kgid}) diff\n\
              Local+Descendent permissions:\n\
-             \tuser alexander @myset,snapshot\n\
+             \tuser {user} @myset,snapshot\n\
              \teveryone share\n"
         ),
         "",
@@ -182,8 +266,8 @@ fn allow_listing() {
         &format!(
             "{}\n\
              Local+Descendent permissions:\n\
-             \tuser alexander snapshot\n\
-             \tgroup wheel snapshot\n\
+             \tuser {user} snapshot\n\
+             \tgroup {group} snapshot\n\
              \teveryone snapshot\n\
              {h}\n\
              Permission sets:\n\
@@ -191,11 +275,11 @@ fn allow_listing() {
              Create time permissions:\n\
              \tcreate\n\
              Local permissions:\n\
-             \tgroup wheel mount\n\
+             \tgroup {group} mount\n\
              Descendent permissions:\n\
-             \tgroup (unknown: 100) diff\n\
+             \tgroup (unknown: {kgid}) diff\n\
              Local+Descendent permissions:\n\
-             \tuser alexander @myset,snapshot\n\
+             \tuser {user} @myset,snapshot\n\
              \teveryone share\n",
             hdr("tank/d08/child")
         ),
@@ -216,14 +300,15 @@ fn unallow_roundtrip() {
     let dir = dir.path();
     make_tree(dir);
     allow_all(dir);
+    let id = ident();
+    let user = id.user.as_str();
+    let group = id.group.as_str();
+    let kgid = id.unknown_gid.as_str();
     let h = hdr("tank/d08");
 
-    // Partial-locality unallow: `-l alexander snapshot` drops only the
-    // local grant — the descendent one survives (its own section).
-    expect_success(
-        &ofs(dir, &["unallow", "-l", "alexander", "snapshot", "tank/d08"]),
-        &[],
-    );
+    // Partial-locality unallow: `-l <user> snapshot` drops only the local
+    // grant — the descendent one survives (its own section).
+    expect_success(&ofs(dir, &["unallow", "-l", user, "snapshot", "tank/d08"]), &[]);
     expect_out(
         &ofs(dir, &["allow", "tank/d08"]),
         &["allow", "tank/d08"],
@@ -235,12 +320,12 @@ fn unallow_roundtrip() {
              Create time permissions:\n\
              \tcreate\n\
              Local permissions:\n\
-             \tgroup wheel mount\n\
+             \tgroup {group} mount\n\
              Descendent permissions:\n\
-             \tuser alexander snapshot\n\
-             \tgroup (unknown: 100) diff\n\
+             \tuser {user} snapshot\n\
+             \tgroup (unknown: {kgid}) diff\n\
              Local+Descendent permissions:\n\
-             \tuser alexander @myset\n\
+             \tuser {user} @myset\n\
              \teveryone share\n"
         ),
         "",
@@ -248,9 +333,9 @@ fn unallow_roundtrip() {
 
     // Whole-who unallows (perm optional — the who's base **and** set
     // entries go, on both active localities).
-    expect_success(&ofs(dir, &["unallow", "alexander", "tank/d08"]), &[]);
-    expect_success(&ofs(dir, &["unallow", "-g", "100", "tank/d08"]), &[]);
-    expect_success(&ofs(dir, &["unallow", "wheel", "tank/d08"]), &[]);
+    expect_success(&ofs(dir, &["unallow", user, "tank/d08"]), &[]);
+    expect_success(&ofs(dir, &["unallow", "-g", kgid, "tank/d08"]), &[]);
+    expect_success(&ofs(dir, &["unallow", group, "tank/d08"]), &[]);
     expect_success(&ofs(dir, &["unallow", "-e", "tank/d08"]), &[]);
     expect_success(&ofs(dir, &["unallow", "-c", "tank/d08"]), &[]);
     expect_success(&ofs(dir, &["unallow", "-s", "@myset", "tank/d08"]), &[]);
@@ -266,7 +351,7 @@ fn unallow_roundtrip() {
 
     // Unallow is idempotent — removing what is not there is a silent no-op
     // (C `dsl_deleg_unset`'s `zap_lookup` miss).
-    expect_success(&ofs(dir, &["unallow", "alexander", "tank/d08"]), &[]);
+    expect_success(&ofs(dir, &["unallow", user, "tank/d08"]), &[]);
 }
 
 #[test]
@@ -277,14 +362,12 @@ fn everyone_positional_and_flags() {
         .expect("tempdir");
     let dir = dir.path();
     make_tree(dir);
+    let user = ident().user.as_str();
     let h = hdr("tank/d08");
 
     // Positional `everyone` (C's fourth branch) + `-u`-flagged who.
     expect_success(&ofs(dir, &["allow", "everyone", "share", "tank/d08"]), &[]);
-    expect_success(
-        &ofs(dir, &["allow", "-u", "alexander", "snapshot", "tank/d08"]),
-        &[],
-    );
+    expect_success(&ofs(dir, &["allow", "-u", user, "snapshot", "tank/d08"]), &[]);
     expect_out(
         &ofs(dir, &["allow", "tank/d08"]),
         &["allow", "tank/d08"],
@@ -292,7 +375,7 @@ fn everyone_positional_and_flags() {
         &format!(
             "{h}\n\
              Local+Descendent permissions:\n\
-             \tuser alexander snapshot\n\
+             \tuser {user} snapshot\n\
              \teveryone share\n"
         ),
         "",
@@ -300,7 +383,7 @@ fn everyone_positional_and_flags() {
 
     // Whole-everyone and whole-user removals (the perm-optional unallow).
     expect_success(&ofs(dir, &["unallow", "-e", "tank/d08"]), &[]);
-    expect_success(&ofs(dir, &["unallow", "alexander", "tank/d08"]), &[]);
+    expect_success(&ofs(dir, &["unallow", user, "tank/d08"]), &[]);
     expect_out(
         &ofs(dir, &["allow", "tank/d08"]),
         &["allow", "tank/d08"],
@@ -323,44 +406,21 @@ fn recursive_unallow() {
         pool.create_dataset("d08/child/grand", Txg::MINIMUM)
             .expect("create grand");
     }
+    let id = ident();
+    let user = id.user.as_str();
+    let group = id.group.as_str();
+    let user_group = id.user_group.as_str();
     let hc = hdr("tank/d08/child");
     let h = hdr("tank/d08");
 
     // The child's standing grants (so the post-unallow listings keep the
-    // wheel / everyone rows — only alexander's go).
+    // <group> / everyone rows — only <user>'s go).
+    expect_success(&ofs(dir, &["allow", user_group, "snapshot", "tank/d08/child"]), &[]);
+    expect_success(&ofs(dir, &["allow", "-e", "snapshot", "tank/d08/child"]), &[]);
+    expect_success(&ofs(dir, &["allow", "-l", group, "mount", "tank/d08"]), &[]);
+    expect_success(&ofs(dir, &["allow", "-l", user, "snapshot", "tank/d08/child"]), &[]);
     expect_success(
-        &ofs(
-            dir,
-            &["allow", "alexander,wheel", "snapshot", "tank/d08/child"],
-        ),
-        &[],
-    );
-    expect_success(
-        &ofs(dir, &["allow", "-e", "snapshot", "tank/d08/child"]),
-        &[],
-    );
-    expect_success(
-        &ofs(dir, &["allow", "-l", "wheel", "mount", "tank/d08"]),
-        &[],
-    );
-    expect_success(
-        &ofs(
-            dir,
-            &["allow", "-l", "alexander", "snapshot", "tank/d08/child"],
-        ),
-        &[],
-    );
-    expect_success(
-        &ofs(
-            dir,
-            &[
-                "allow",
-                "-l",
-                "alexander",
-                "snapshot",
-                "tank/d08/child/grand",
-            ],
-        ),
+        &ofs(dir, &["allow", "-l", user, "snapshot", "tank/d08/child/grand"]),
         &[],
     );
 
@@ -369,17 +429,7 @@ fn recursive_unallow() {
     // grand's local grant goes too, so the grand lists nothing (empty
     // datasets are skipped — even the list target).
     expect_success(
-        &ofs(
-            dir,
-            &[
-                "unallow",
-                "-r",
-                "-l",
-                "alexander",
-                "snapshot",
-                "tank/d08/child",
-            ],
-        ),
+        &ofs(dir, &["unallow", "-r", "-l", user, "snapshot", "tank/d08/child"]),
         &[],
     );
     expect_out(
@@ -389,20 +439,20 @@ fn recursive_unallow() {
         &format!(
             "{hc}\n\
              Descendent permissions:\n\
-             \tuser alexander snapshot\n\
+             \tuser {user} snapshot\n\
              Local+Descendent permissions:\n\
-             \tgroup wheel snapshot\n\
+             \tgroup {group} snapshot\n\
              \teveryone snapshot\n\
              {h}\n\
              Local permissions:\n\
-             \tgroup wheel mount\n"
+             \tgroup {group} mount\n"
         ),
         "",
     );
 
-    // Whole-who recursive: the child's descendent grant goes; the wheel
+    // Whole-who recursive: the child's descendent grant goes; the <group>
     // entries on the child are untouched (different who).
-    expect_success(&ofs(dir, &["unallow", "-r", "alexander", "tank/d08"]), &[]);
+    expect_success(&ofs(dir, &["unallow", "-r", user, "tank/d08"]), &[]);
     expect_out(
         &ofs(dir, &["allow", "tank/d08/child"]),
         &["allow", "tank/d08/child"],
@@ -410,11 +460,11 @@ fn recursive_unallow() {
         &format!(
             "{hc}\n\
              Local+Descendent permissions:\n\
-             \tgroup wheel snapshot\n\
+             \tgroup {group} snapshot\n\
              \teveryone snapshot\n\
              {h}\n\
              Local permissions:\n\
-             \tgroup wheel mount\n"
+             \tgroup {group} mount\n"
         ),
         "",
     );
@@ -428,6 +478,7 @@ fn error_wording() {
         .expect("tempdir");
     let dir = dir.path();
     make_tree(dir);
+    let user = ident().user.as_str();
 
     // C `allow_usage(un, B_FALSE, msg)` — full usage on **stderr** +
     // `zfs: error: <msg>\n` (the blank line is C's own leading `\n`).
@@ -439,21 +490,21 @@ fn error_wording() {
     let open =
         |ds: &str, why: &str| format!("cannot open '{ds}': {why}\nFailed to open dataset: {ds}\n");
     expect_out(
-        &ofs(dir, &["allow", "alexander", "snapshot", "tank/nope"]),
-        &["allow", "alexander", "snapshot", "tank/nope"],
+        &ofs(dir, &["allow", user, "snapshot", "tank/nope"]),
+        &["allow", user, "snapshot", "tank/nope"],
         255,
         "",
         &open("tank/nope", "dataset does not exist"),
     );
     expect_out(
-        &ofs(dir, &["allow", "alexander", "snapshot", "ghostpool/d08"]),
+        &ofs(dir, &["allow", user, "snapshot", "ghostpool/d08"]),
         &[],
         255,
         "",
         &open("ghostpool/d08", "dataset does not exist"),
     );
     expect_out(
-        &ofs(dir, &["allow", "alexander", "snapshot", "tank/d08@snap"]),
+        &ofs(dir, &["allow", user, "snapshot", "tank/d08@snap"]),
         &[],
         255,
         "",
@@ -463,7 +514,7 @@ fn error_wording() {
         ),
     );
     expect_out(
-        &ofs(dir, &["allow", "alexander", "snapshot", "/tank/d08"]),
+        &ofs(dir, &["allow", user, "snapshot", "/tank/d08"]),
         &[],
         255,
         "",
@@ -474,15 +525,15 @@ fn error_wording() {
     let set_err =
         "cannot set permissions on 'tank/d08': operation not applicable to datasets of this type\n";
     expect_out(
-        &ofs(dir, &["allow", "alexander", "bogus", "tank/d08"]),
-        &["allow", "alexander", "bogus", "tank/d08"],
+        &ofs(dir, &["allow", user, "bogus", "tank/d08"]),
+        &["allow", user, "bogus", "tank/d08"],
         1,
         "",
         set_err,
     );
     expect_out(
-        &ofs(dir, &["unallow", "alexander", "bogus", "tank/d08"]),
-        &["unallow", "alexander", "bogus", "tank/d08"],
+        &ofs(dir, &["unallow", user, "bogus", "tank/d08"]),
+        &["unallow", user, "bogus", "tank/d08"],
         1,
         "",
         set_err,
@@ -531,7 +582,7 @@ fn error_wording() {
     // The parse-level failures (rc 2, full usage + message on stderr).
     let wrong = full("wrong number of parameters");
     expect_out(
-        &ofs(dir, &["allow", "alexander", "tank/d08"]),
+        &ofs(dir, &["allow", user, "tank/d08"]),
         &[],
         2,
         "",
@@ -555,7 +606,7 @@ fn error_wording() {
     expect_out(
         &ofs(
             dir,
-            &["allow", "-u", "-e", "alexander", "snapshot", "tank/d08"],
+            &["allow", "-u", "-e", user, "snapshot", "tank/d08"],
         ),
         &[],
         2,
@@ -565,7 +616,7 @@ fn error_wording() {
     expect_out(
         &ofs(
             dir,
-            &["allow", "-l", "-c", "alexander", "snapshot", "tank/d08"],
+            &["allow", "-l", "-c", user, "snapshot", "tank/d08"],
         ),
         &[],
         2,
@@ -633,7 +684,7 @@ fn error_wording() {
 
     // `-h` with any arg: the generic usage on stderr, rc 2.
     expect_out(
-        &ofs(dir, &["allow", "-h", "alexander"]),
+        &ofs(dir, &["allow", "-h", user]),
         &[],
         2,
         "",
