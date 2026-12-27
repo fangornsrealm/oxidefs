@@ -69,7 +69,13 @@ HANGMAP=$PAR/hangmap.md
 RESULTS=$PAR/results.tsv
 DM_BASE=$CELL/.dmesg_base
 
-if [ "$(id -u)" -eq 0 ]; then SUDO=(); else SUDO=(sudo); fi
+if [ "$(id -u)" -eq 0 ]; then
+    SUDO=()
+else
+    SUDO_BIN="$(command -v sudo 2>/dev/null || command -v doas 2>/dev/null || true)"
+    [ -n "$SUDO_BIN" ] || { printf 'root required (no sudo or doas on this host)\n' >&2; exit 1; }
+    SUDO=("$SUDO_BIN")
+fi
 
 pass=0; failn=0
 ok()   { printf '  ok    %s\n' "$1"; pass=$((pass + 1)); }

@@ -70,7 +70,13 @@ VDEV_MB=64
 
 mkdir -p "$WORK" "$ALT"
 
-if [ "$(id -u)" -eq 0 ]; then SUDO=(); else SUDO=(sudo); fi
+if [ "$(id -u)" -eq 0 ]; then
+    SUDO=()
+else
+    SUDO_BIN="$(command -v sudo 2>/dev/null || command -v doas 2>/dev/null || true)"
+    [ -n "$SUDO_BIN" ] || { printf 'root required (no sudo or doas on this host)\n' >&2; exit 1; }
+    SUDO=("$SUDO_BIN")
+fi
 
 # ── recording (run.sh convention: backend \t testid \t status) ──────────
 # Prune this harness's previous rows so re-runs do not grow the log forever.
@@ -182,8 +188,8 @@ check_prereqs() {
     if ! command -v zfs >/dev/null 2>&1; then
         PREFLIGHT_OK=0; PREFLIGHT_REASON="zfs not found (no OpenZFS)"; return 1
     fi
-    if [ "$(id -u)" -ne 0 ] && ! command -v sudo >/dev/null 2>&1; then
-        PREFLIGHT_OK=0; PREFLIGHT_REASON="root or sudo required"; return 1
+    if [ "$(id -u)" -ne 0 ] && ! command -v sudo >/dev/null 2>&1 && ! command -v doas >/dev/null 2>&1; then
+        PREFLIGHT_OK=0; PREFLIGHT_REASON="root or sudo/doas required"; return 1
     fi
     if ! dd if=/dev/zero of="$WORK/pf.img" bs=1M count=1 status=none 2>/dev/null; then
         PREFLIGHT_OK=0; PREFLIGHT_REASON="vdev location not writable"; return 1

@@ -30,7 +30,13 @@ ALT="$WORK/altroot"
 rm -rf "$WORK" 2>/dev/null || true; mkdir -p "$WORK" "$ROOTD" "$ALT"
 export OFS_ROOT="$ROOTD"
 
-if [ "$(id -u)" -eq 0 ]; then SUDO=(); else SUDO=(sudo); fi
+if [ "$(id -u)" -eq 0 ]; then
+    SUDO=()
+else
+    SUDO_BIN="$(command -v sudo 2>/dev/null || command -v doas 2>/dev/null || true)"
+    [ -n "$SUDO_BIN" ] || { printf 'root required (no sudo or doas on this host)\n' >&2; exit 1; }
+    SUDO=("$SUDO_BIN")
+fi
 
 PASS=0; FAIL=0; INVALID=0
 ok()  { printf '  ok    %s\n' "$*"; PASS=$((PASS+1)); }
