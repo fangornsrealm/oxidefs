@@ -1373,7 +1373,18 @@ impl DslPool {
         if root.blk_dva[0].asize >= MIN_ALLOC {
             self.mos_root_off = Some(MosBlock {
                 offs: replica_offsets(&root),
-                asize: root.blk_dva[0].asize,
+                // `MosBlock.asize` is the block's **stored psize** (C
+                // `BP_GET_PSIZE`): the `assemble_mos_root` in-place guard
+                // (`m.asize >= stored`) and the `free_block_replicas` path
+                // (which scales psize → asize internally via
+                // `psize_to_asize`) both assume psize units. The DVA `asize`
+                // is the RAID-Z reservation (`psize_to_asize(psize)`); storing
+                // it here instead of the psize let a block whose stored size
+                // grew past the prior psize (but still within the reservation
+                // for nparity≥2) be rewritten in place on an nparity=1 pool
+                // whose reservation is only 2× the psize — overflowing into the
+                // neighbor and surfacing as `BadChecksum` on re-open.
+                asize: root.psize,
                 ours: false,
             });
         }
@@ -1408,7 +1419,9 @@ impl DslPool {
                 if bp.blk_dva[0].asize >= MIN_ALLOC {
                     self.mos_array_offs.push(MosBlock {
                         offs: replica_offsets(&bp),
-                        asize: bp.blk_dva[0].asize,
+                        // stored psize, not the DVA reservation — see the
+                        // `mos_root_off` note above (guard + free expect psize).
+                        asize: bp.psize,
                         ours: false,
                     });
                 }
@@ -1432,7 +1445,9 @@ impl DslPool {
                 if self.mos_ind_off.is_none() && ind.blk_dva[0].asize >= MIN_ALLOC {
                     self.mos_ind_off = Some(MosBlock {
                         offs: replica_offsets(&ind),
-                        asize: ind.blk_dva[0].asize,
+                        // stored psize, not the DVA reservation — see the
+                        // `mos_root_off` note above (guard + free expect psize).
+                        asize: ind.psize,
                         ours: false,
                     });
                 }
@@ -1460,7 +1475,9 @@ impl DslPool {
                     if bp.blk_dva[0].asize >= MIN_ALLOC {
                         self.mos_array_offs.push(MosBlock {
                             offs: replica_offsets(&bp),
-                            asize: bp.blk_dva[0].asize,
+                            // stored psize, not the DVA reservation — see the
+                            // `mos_root_off` note above (guard + free expect psize).
+                            asize: bp.psize,
                             ours: false,
                         });
                     }

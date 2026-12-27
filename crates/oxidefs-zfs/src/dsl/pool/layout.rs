@@ -383,7 +383,13 @@ pub(super) struct MosBlock {
     /// `(0, 0)`; the `+1` keeps a live replica at offset 0 distinct from the
     /// sentinel).
     pub(super) offs: [(u64, u64); 3],
-    /// The stored asize the `offs` were allocated at (the DVA `asize`).
+    /// The block's **stored psize** the `offs` were allocated at (C
+    /// `BP_GET_PSIZE`). Both consumers assume psize units: the
+    /// `assemble_mos_root` in-place guard compares it against this pass's
+    /// `stored`, and `free_block_replicas` scales it to the RAID-Z
+    /// reservation internally (`psize_to_asize`) before hitting the space
+    /// map — the same scale the `alloc_block_replicas` side applies. (The
+    /// DVA `asize` is that reservation; it is not this field.)
     pub(super) asize: u64,
     /// OX made this reservation (freeable); `false` = C-owned (leak, never
     /// free).
