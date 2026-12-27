@@ -82,8 +82,9 @@ done
 if [ "$(id -u)" -eq 0 ]; then
     SUDO_CMD=""
 else
-    SUDO_BIN="$(command -v sudo || true)"
-    [ -n "$SUDO_BIN" ] || { printf 'root required for the zfs backend (no sudo)\n' >&2; exit 1; }
+    # sudo or doas, whichever is on this host (FreeBSD base ships doas).
+    SUDO_BIN="$(command -v sudo 2>/dev/null || command -v doas 2>/dev/null || true)"
+    [ -n "$SUDO_BIN" ] || { printf 'root required for the zfs backend (no sudo/doas)\n' >&2; exit 1; }
     SUDO_CMD="$SUDO_BIN"
 fi
 SUDO=( ${SUDO_CMD:-} )

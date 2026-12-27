@@ -49,9 +49,19 @@ case "$BACKENDS" in zfs|oxide|both) ;; *) printf 'BACKEND must be zfs, oxide, or
 if [ "$(id -u)" -eq 0 ]; then
     SUDO=()
 else
-    SUDO_BIN="$(command -v sudo || true)"
-    [ -n "$SUDO_BIN" ] || { printf 'root required for the zfs backend (no sudo)\n' >&2; exit 1; }
+    SUDO_BIN="$(command -v sudo 2>/dev/null || command -v doas 2>/dev/null || true)"
+    [ -n "$SUDO_BIN" ] || { printf 'root required for the zfs backend (no sudo/doas)\n' >&2; exit 1; }
     SUDO=("$SUDO_BIN")
+    # Bare `sudo ...` in a subscript resolves via the doas shim when the host
+    # has doas but not sudo (FreeBSD base).
+    if [ -z "$(command -v sudo 2>/dev/null)" ] && [ -n "$(command -v doas 2>/dev/null)" ]; then
+        _shim="${TMPDIR:-/tmp}/oxlc-sudoshim-$$"
+        mkdir -p "$_shim"
+        printf '#!/bin/sh\nexec doas "$@"\n' > "$_shim/sudo"
+        chmod +x "$_shim/sudo"
+        PATH="$_shim:$PATH"
+        export PATH
+    fi
 fi
 
 # ── binaries ─────────────────────────────────────────────────────────────

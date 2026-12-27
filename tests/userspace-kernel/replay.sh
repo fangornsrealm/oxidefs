@@ -75,14 +75,19 @@ if [ "${REPLAY_KERNEL:-0}" != "1" ]; then
     finish_skip "not enabled (REPLAY_KERNEL unset)"
 fi
 
-# ── Preconditions: root (re-exec under sudo, as run.sh / gate_k1.sh do) ─────
+# ── Preconditions: root (re-exec under sudo/doas, as run.sh / gate_k1.sh do) ─
 if [ "${EUID:-$(id -u)}" -ne 0 ]; then
     if command -v sudo >/dev/null 2>&1; then
         echo "replay: not root — re-executing under sudo"
         exec sudo --preserve-env=REPLAY_KERNEL,REPLAY_DEV,IOCTL_TIMEOUT,OPOOL bash "$USK_SRC_DIR/replay.sh" "$@"
+    elif command -v doas >/dev/null 2>&1; then
+        echo "replay: not root — re-executing under doas"
+        exec doas env REPLAY_KERNEL="$REPLAY_KERNEL" REPLAY_DEV="$REPLAY_DEV" \
+            IOCTL_TIMEOUT="$IOCTL_TIMEOUT" OPOOL="$OPOOL" \
+            bash "$USK_SRC_DIR/replay.sh" "$@"
     else
-        note "L2 replay requires root (or sudo); recording a documented SKIP."
-        finish_skip "root/sudo unavailable"
+        note "L2 replay requires root (or sudo/doas); recording a documented SKIP."
+        finish_skip "root/sudo/doas unavailable"
     fi
 fi
 

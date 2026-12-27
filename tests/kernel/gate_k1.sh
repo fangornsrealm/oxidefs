@@ -22,8 +22,17 @@ OPOOL="${OPOOL:-$ROOT/target/debug/opool}"
 
 # ── Prerequisite: root ──────────────────────────────────────────────────
 if [[ $EUID -ne 0 ]]; then
-    echo "gate_k1: not root — re-executing under sudo"
-    exec sudo --preserve-env=OPOOL bash "$0" "$@"
+    # sudo or doas, whichever is on this host.
+    if command -v sudo >/dev/null 2>&1; then
+        echo "gate_k1: not root — re-executing under sudo"
+        exec sudo --preserve-env=OPOOL bash "$0" "$@"
+    elif command -v doas >/dev/null 2>&1; then
+        echo "gate_k1: not root — re-executing under doas"
+        exec doas env OPOOL="$OPOOL" bash "$0" "$@"
+    else
+        echo "gate_k1: root required (no sudo or doas on this host)" >&2
+        exit 1
+    fi
 fi
 
 pass() { echo "  [PASS] $1"; }

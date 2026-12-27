@@ -53,8 +53,17 @@ for a in "$@"; do
 done
 
 if [ "${EUID:-$(id -u)}" -ne 0 ]; then
-    echo "armed: not root — re-executing under sudo"
-    exec sudo --preserve-env=REPEAT,VDEV bash "$0" "$@"
+    # sudo or doas, whichever is on this host.
+    if command -v sudo >/dev/null 2>&1; then
+        echo "armed: not root — re-executing under sudo"
+        exec sudo --preserve-env=REPEAT,VDEV bash "$0" "$@"
+    elif command -v doas >/dev/null 2>&1; then
+        echo "armed: not root — re-executing under doas"
+        exec doas env REPEAT="$REPEAT" VDEV="$VDEV" bash "$0" "$@"
+    else
+        echo "armed: root required (no sudo or doas on this host)" >&2
+        exit 1
+    fi
 fi
 
 # `step()` appends one line to the step log and **fsyncs** it, so the timeline
