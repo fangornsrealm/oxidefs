@@ -108,9 +108,11 @@ pub(crate) fn driver() -> Option<Driver> {
     DRIVER.get().copied()
 }
 
-/// True when the control plane is routed through the in-kernel module.
+/// True when the control plane is routed through an in-kernel oxidefs
+/// module (the Linux `Driver::Kernel` or the FreeBSD `Driver::FreeBSD`
+/// cdev — both speak the same `/dev/oxidefs` ioctl protocol).
 pub(crate) fn driver_is_kernel() -> bool {
-    driver() == Some(Driver::Kernel)
+    matches!(driver(), Some(Driver::Kernel) | Some(Driver::FreeBSD))
 }
 
 /// The kernel device path (`--dev` override, else `/dev/oxidefs`).

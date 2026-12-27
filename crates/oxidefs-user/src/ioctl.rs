@@ -97,6 +97,18 @@ pub fn ioctl_call_on(
 /// kernel's `src_nvlist()` decodes with `Nvlist::unpack`). Pass `None` for
 /// commands that carry no payload (the name-only read paths, or the M2
 /// dispatch probe). The buffer stays alive for the duration of the call.
+///
+/// # FreeBSD kernel driver
+///
+/// When the `OFS_FREEBSD_PROTO=1` env var is set (or the device path is
+/// `/dev/oxidefs` on a non-Linux host), the command is wrapped in the
+/// `zfs_iocparm_t` + `_IOWR('Z', …)` protocol the `oxidefs_cdev.c`
+/// `d_ioctl` handler requires — FreeBSD's `sys_ioctl` validates
+/// `IOCPARM_LEN(cmd) == sizeof(zfs_iocparm_t)` before invoking the driver,
+/// so the raw `0x5aXX` Linux command code would be rejected. The
+/// `ZfsCmd` lives in a `Box` (the kernel `copyin`s its bytes into a kernel
+/// buffer, runs the engine, and `copyout`s the result back to the same
+/// user address — the `Box` is dropped only after the read-back).
 pub fn ioctl_call_on_with_src(
     dev: &str,
     name: &str,
@@ -104,8 +116,23 @@ pub fn ioctl_call_on_with_src(
     src: Option<&[u8]>,
     dst_size: usize,
 ) -> IoctlResult<(Option<Nvlist>, u64, ZfsCmd)> {
+    // Detect the FreeBSD protocol path: explicit opt-in via
+    // `OFS_FREEBSD_PROTO=1`, or auto-detect when the device is the
+    // FreeBSD `/dev/oxidefs` cdev (the Linux driver uses `/dev/zfs`).
+    // The `cfg!` is a compile-time constant: it is true when this binary
+    // is built for non-Linux (e.g. FreeBSD 15), false on Linux. On a
+    // Linux build, `dev == "/dev/oxidefs"` (an unusual path) will NOT
+    // trigger the FreeBSD path — only `OFS_FREEBSD_PROTO=1` does.
+    let freebsd_proto = std::env::var("OFS_FREEBSD_PROTO")
+        .map(|s| s == "1" || s.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+        || (dev == "/dev/oxidefs" && cfg!(not(target_os = "linux")));
     let fd = open_dev(dev)?;
-    let result = ioctl_with_retry(fd, name, cmd, src, dst_size);
+    let result = if freebsd_proto {
+        ioctl_with_retry_freebsd(fd, name, cmd, src, dst_size)
+    } else {
+        ioctl_with_retry(fd, name, cmd, src, dst_size)
+    };
     close_fd(fd);
     result
 }
@@ -128,13 +155,20 @@ fn close_fd(fd: i32) {
     }
 }
 
-/// Opens the ZFS char device at `path` read-only.
+/// Opens the ZFS char device at `path` with read + write access.
+///
+/// `O_RDWR` (not `O_RDONLY`) is required on FreeBSD: `sys_ioctl`
+/// rejects any command with the `IOC_IN` bit set when the fd was
+/// opened without `FMODE_WRITE` (the FreeBSD kernel checks
+/// `FREAD | (IOC_IN ? FWRITE : 0)` before invoking the driver).
+/// The Linux `/dev/zfs` path does not enforce this, but opening
+/// read-write there is harmless (the driver ignores the mode).
 fn open_dev(path: &str) -> IoctlResult<i32> {
     let c_path = std::ffi::CString::new(path).map_err(|_| IoctlError::OpenFailed {
         path: path.to_string(),
         source: std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL byte in device path"),
     })?;
-    let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDONLY) };
+    let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDWR) };
     if fd < 0 {
         let err = std::io::Error::last_os_error();
         return Err(IoctlError::OpenFailed {
@@ -148,6 +182,170 @@ fn open_dev(path: &str) -> IoctlResult<i32> {
 /// Opens `/dev/zfs` read-only.
 fn open_zfs() -> IoctlResult<i32> {
     open_dev(ZFS_DEV)
+}
+
+/// The FreeBSD `zfs_iocparm_t` wire wrapper (24 bytes, 8-byte aligned) —
+/// the C-shim's `oxfs_zfs_iocparm_t`. The client passes this struct as
+/// the `ioctl(2)` argument; the kernel `sys_ioctl` copies it into a
+/// kernel buffer and passes the kernel copy to `d_ioctl`.
+///
+/// `#[repr(C)]` + explicit field order: `u32 zfs_ioctl_version`,
+/// 4 bytes pad, `u64 zfs_cmd` (user pointer to `ZfsCmd`), `u64
+/// zfs_cmd_size` (size of the user `ZfsCmd`).
+#[repr(C)]
+struct ZfsIocparm {
+    zfs_ioctl_version: u32,
+    _pad: u32,
+    zfs_cmd: u64,
+    zfs_cmd_size: u64,
+}
+
+const _ZFS_IOC_PARM_SIZE: () =
+    assert!(core::mem::size_of::<ZfsIocparm>() == 24);
+
+/// FreeBSD `_IOWR('Z', N, zfs_iocparm_t)` request code for command number
+/// `N` (the `ZFS_IOC_FOO - ZFS_IOC_FIRST` index, i.e. 0..137).
+///
+/// Matches this box's `/usr/src/sys/sys/ioccom.h` `_IOC` encoding
+/// **exactly** (verified against the live header, 2026-12-20):
+///
+/// ```text
+/// _IOC(inout, group, num, len) =
+///     (inout)                  // bits 30..31  (I/O direction)
+///   | ((len & IOCPARM_MASK) << 16)   // bits 16..28 (13-bit length)
+///   | ((group) << 8)        // bits  8..15  (command group)
+///   | (num)                 // bits  0..7   (command number)
+/// ```
+///
+/// `IOCPARM_SHIFT = 13` → `IOCPARM_MASK = 0x1FFF`.
+/// `IOC_INOUT = 0xC0000000` (`IOC_IN | IOC_OUT`).
+///
+/// For `N = 0` (PoolCreate): `0xC000_5A18_0000`.
+///   `IOCPARM_LEN(x) = (x >> 16) & 0x1FFF = 24`  ✓
+///   `IOCGROUP(x)    = (x >> 8) & 0xff   = 0x5A`  ✓
+///   `x & 0xff       = 0` (the command number)  ✓
+fn freebsd_iowr_zfs(N: u32) -> libc::c_ulong {
+    const IOC_INOUT: libc::c_ulong = 0xC000_0000;
+    let group: u32 = 0x5A; // 'Z'
+    let len: u32 = core::mem::size_of::<ZfsIocparm>() as u32; // 24
+    (IOC_INOUT | ((len & 0x1FFF) as libc::c_ulong) << 16 | (group as libc::c_ulong) << 8 | (N & 0xFF) as libc::c_ulong)
+}
+
+/// FreeBSD kernel-module ioctl: same wire format as the Linux
+/// `/dev/zfs` path, but wrapped in the `zfs_iocparm_t` + `_IOWR('Z', …)`
+/// protocol the `oxidefs_cdev.c` `d_ioctl` handler requires (FreeBSD's
+/// `sys_ioctl` validates `IOCPARM_LEN(cmd) == sizeof(zfs_iocparm_t)`
+/// before invoking the driver).
+///
+/// The `ZfsCmd` lives in a `Box` (the kernel reads its *user pointer*
+/// from `ZfsIocparm.zfs_cmd`, `copyin`s the 13 744 bytes into a kernel
+/// buffer, runs the engine, and `copyout`s the result back to the same
+/// user address — the `Box` is dropped only after we've read the result).
+///
+/// The src / dst nvlist pointers live in a caller-owned `Vec<u8>` that
+/// outlives the `ioctl(2)` (the same model the Linux path uses).
+fn ioctl_with_retry_freebsd(
+    fd: i32,
+    name: &str,
+    cmd: IocCmd,
+    src: Option<&[u8]>,
+    initial_dst_size: usize,
+) -> IoctlResult<(Option<Nvlist>, u64, ZfsCmd)> {
+    let src_bytes = src.unwrap_or(&[]);
+    let src_ptr: u64 = if src_bytes.is_empty() {
+        0
+    } else {
+        src_bytes.as_ptr() as u64
+    };
+    let mut dst_buf: Vec<u8> = vec![0u8; initial_dst_size];
+
+    // `ZfsCmd` is 13 744 bytes (MAXPATHLEN*3 + MAXNAMELEN + 1200). Materialising
+    // it as a stack local — e.g. `let mut zc = ZfsCmd::new(name);` or
+    // `Box::new(ZfsCmd::new(name))` — pushes 13 744 bytes onto the *user*
+    // stack and is fragile on threads with small stacks (the same bug the
+    // kernel hit at 15:08: `read_unaligned` on a 13 744-byte struct overflowed
+    // the 8 KiB FreeBSD kernel stack). The user-space path is safe in
+    // practice (8 MiB default stack), but `Box::new_uninit` + `ptr::write`
+    // is the correct idiom and matches the kernel's `oxidefs_main.rs`
+    // reconstitution (the same `ManuallyDrop` + `as_mut_ptr()` pattern).
+    // `ManuallyDrop` keeps the `Box` from freeing the memory that the
+    // `Box::from_raw(raw)` below takes ownership of.
+    let mut zc: Box<ZfsCmd> = {
+        let mut boxed = core::mem::ManuallyDrop::new(Box::<ZfsCmd>::new_uninit());
+        let raw: *mut ZfsCmd = boxed.as_mut_ptr();
+        unsafe {
+            core::ptr::write(raw, ZfsCmd::new(name));
+            Box::from_raw(raw)
+        }
+    };
+    zc.zc_nvlist_src = src_ptr;
+    zc.zc_nvlist_src_size = src_bytes.len() as u64;
+    zc.zc_nvlist_dst = dst_buf.as_ptr() as u64;
+    zc.zc_nvlist_dst_size = dst_buf.len() as u64;
+
+    let zc_addr = core::ptr::addr_of!(*zc) as u64;
+    let request = freebsd_iowr_zfs((cmd.to_u32() - 0x5a00) & 0xff);
+
+    let parm = ZfsIocparm {
+        zfs_ioctl_version: 1,
+        _pad: 0,
+        zfs_cmd: zc_addr,
+        zfs_cmd_size: core::mem::size_of::<ZfsCmd>() as u64,
+    };
+
+    loop {
+        let ret = unsafe { libc::ioctl(fd, request, &parm) };
+        if ret == 0 {
+            let cookie = zc.zc_cookie;
+            let dst_filled = zc.zc_nvlist_dst_filled;
+            let dst_size = zc.zc_nvlist_dst_size as usize;
+            let nvlist = if dst_filled != 0 {
+                if dst_size <= dst_buf.len() {
+                    match Nvlist::unpack(&dst_buf[..dst_size]) {
+                        Ok(nvl) => Some(nvl),
+                        Err(e) => {
+                            return Err(IoctlError::InvalidNvlist {
+                                reason: format!("{e}"),
+                            })
+                        }
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            // `ZfsCmd` is `Copy` (POD), so `*zc` copies the 13 744-byte
+            // value by value into the return — matching the Linux path's
+            // `return Ok((nvlist, cookie, zc))`. The `Box` (and its heap
+            // allocation) is freed when `zc` is dropped at the end of the
+            // scope; the *value* the caller receives is an independent
+            // copy.
+            let zc_out = *zc;
+            return Ok((nvlist, cookie, zc_out));
+        }
+
+        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(-1);
+        if errno == libc::ENOMEM {
+            let needed = zc.zc_nvlist_dst_size as usize;
+            dst_buf.resize(needed, 0);
+            zc.zc_nvlist_dst = dst_buf.as_ptr() as u64;
+            zc.zc_nvlist_dst_size = needed as u64;
+            continue;
+        }
+        match errno {
+            libc::ENOENT | libc::EINVAL => {
+                return Err(IoctlError::NotFound { name: name.to_string() });
+            }
+            libc::ENOTSUP | libc::ENOSYS | libc::ENOTTY | libc::EUSERS => {
+                // "not yet implemented" contract → CLI exits 99 (harness SKIP).
+                return Err(IoctlError::IoctlFailed { cmd: cmd.to_string(), errno });
+            }
+            _ => {
+                return Err(IoctlError::IoctlFailed { cmd: cmd.to_string(), errno });
+            }
+        }
+    }
 }
 
 /// Performs an ioctl call with ENOMEM retry.

@@ -2759,7 +2759,15 @@ pub struct ZfsStatC {
 /// caller must allocate the buffer, store its address, and manage
 /// lifetime.
 #[repr(C)]
-#[derive(Debug)]
+// `Copy` is safe: every field is a fixed-size array of `c_char` / `i32` /
+// `u8` or a primitive integer — all `Copy` themselves, no `Vec` / `Box` /
+// `String` / `&mut` fields, and no `Drop` impl. The kernel's
+// `oxidefs-kmod-adapter/src/wire.rs` already relies on this (it
+// `copy_nonoverlapping`s a 13 744-byte `ZfsCmd` between buffers and
+// documents the struct as "pure POD ... trivially copyable"). Deriving
+// `Copy` lets the CLI's ioctl path read back the `ZfsCmd` from a `Box`
+// without moving it out of the box (matching the kernel's model).
+#[derive(Debug, Clone, Copy)]
 pub struct ZfsCmd {
     /// Name of pool or dataset (NUL-terminated).
     pub zc_name: [c_char; MAXPATHLEN],
