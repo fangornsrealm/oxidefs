@@ -77,6 +77,8 @@
 #include <sys/sched.h>		/* sched_preempt(curthread) */
 #include <sys/kdb.h>
 #include <sys/namei.h>
+#include <machine/fpu.h>	/* fpu_kern_thread (the worker FPU-claim; the
+			       ZFS spl_taskq.c taskq INIT-callback pattern) */
 #include <sys/taskqueue.h>	/* struct task (via sys/_task.h) + the
 				 * dedicated-thread taskqueue (worker pool) */
 #include <sys/condvar.h>	/* cv_wait / cv_timedwait / cv_broadcast (done wait) */
@@ -582,6 +584,47 @@ oxidefs_deep_worker_count(void)
 	return (OX_DEEP_NWORKERS);
 }
 
+/*
+ * ox_taskq_fpu_init - taskqueue INIT callback: register FPU use on the
+ * worker thread.
+ *
+ * The INIT callback runs *on the new worker thread itself*, before it
+ * enters the `taskqueue_run_locked()` loop (`subr_taskqueue.c`
+ * `taskqueue_thread_loop`, line 843). The worker kthreads are created
+ * via `kthread_add` (`subr_taskqueue.c:741` → `kern_kthread.c:307`
+ * sets `TDP_KTHREAD`), so the KASSERT in `fpu_kern_thread`
+ * (`td_pflags & TDP_KTHREAD != 0`) passes.
+ *
+ * `fpu_kern_thread(FPU_KERN_NORMAL)` sets `PCB_KERNFPU |
+ * PCB_KERNFPU_THR` on the current thread — the *pre-declaration* that
+ * this kthread is allowed to use the FPU/SSE without the kernel ever
+ * needing to save/restore user FPU state (a kthread has none). Without
+ * this, the first SSE instruction the Rust engine runs on the worker
+ * raises `#NM` → `trap.c` `T_DNA` →
+ * `if (PCB_USER_FPU(pcb)) panic("Unregistered use of FPU in kernel")`
+ * — the 2026-12-20 crash class (`vmcore.3`/`vmcore.4`, both on
+ * worker threads running `Spa::create_mos` / `Vec::from_iter`).
+ *
+ * This is exactly the ZFS-on-FreeBSD pattern
+ * (`/usr/src/sys/contrib/openzfs/module/os/freebsd/spl/spl_taskq.c`
+ * `taskq_tsd_set`, line 201: `fpu_kern_thread(FPU_KERN_NORMAL)` in a
+ * `TASKQUEUE_CALLBACK_TYPE_INIT` callback). The flags stay set for the
+ * thread's whole life; the kernel's own teardown path
+ * (`cpu_thread_exit` → `fpudrop()`, `vm_machdep.c:351`) deliberately
+ * does *not* clear them — no corresponding "unregister" is needed or
+ * expected.
+ *
+ * `context` is a non-NULL marker (we pass `(void *)1`); a NULL context
+ * is the SHUTDOWN sentinel (skips the FPU claim) — the same convention
+ * ZFS uses (`taskq_tsd_set(NULL)` on shutdown).
+ */
+static void
+ox_taskq_fpu_init(void *context)
+{
+	if (context != NULL)
+		fpu_kern_thread(FPU_KERN_NORMAL);
+}
+
 int
 oxidefs_deep_workqueue_init(void)
 {
@@ -613,6 +656,15 @@ oxidefs_deep_workqueue_init(void)
 		return (ENOMEM);
 	}
 	ox_deep_tq = tq;
+	/* Register FPU use on every worker thread it spawns (runs in the
+	 * worker's INIT callback before the run loop — `ox_taskq_fpu_init`).
+	 * The NULL context is the SHUTDOWN sentinel; we never unregister
+	 * (the kernel's kthread teardown leaves `PCB_KERNFPU` set
+	 * deliberately — see `ox_taskq_fpu_init`). */
+	taskqueue_set_callback(tq, TASKQUEUE_CALLBACK_TYPE_INIT,
+	    ox_taskq_fpu_init, (void *)1);
+	taskqueue_set_callback(tq, TASKQUEUE_CALLBACK_TYPE_SHUTDOWN,
+	    ox_taskq_fpu_init, NULL);
 	error = taskqueue_start_threads(&ox_deep_tq, OX_DEEP_NWORKERS, PWAIT,
 	    "oxidefs_deep%%d");
 	if (error != 0) {
@@ -816,6 +868,13 @@ oxidefs_sync_workqueue_init(void)
 		return (ENOMEM);
 	}
 	ox_sync_tq = tq;
+	/* Same FPU registration as the deep pool (the sync worker runs
+	 * `Spa::sync`, which fans out onto the deep pool and touches the
+	 * same SSE-heavy engine code). */
+	taskqueue_set_callback(tq, TASKQUEUE_CALLBACK_TYPE_INIT,
+	    ox_taskq_fpu_init, (void *)1);
+	taskqueue_set_callback(tq, TASKQUEUE_CALLBACK_TYPE_SHUTDOWN,
+	    ox_taskq_fpu_init, NULL);
 	error = taskqueue_start_threads(&ox_sync_tq, OX_SYNC_NWORKERS, PWAIT,
 	    "oxidefs_sync%%d");
 	if (error != 0) {
@@ -1011,7 +1070,39 @@ oxidefs_vdev_open(const char *path, unsigned int create)
 		falloc_abort(td, fp);
 		return (NULL);
 	}
+	/*
+	 * `vn_open_cred` in FreeBSD 15.2 does NOT set `fp->f_vnode` on the
+	 * success path (only on the error path, where it pairs `fdrop` with
+	 * `vn_closefile`). The vnode is `nd.ni_vp` — the same pointer the
+	 * real OpenZFS FreeBSD `zfs_file_open` captures here
+	 * (`module/os/freebsd/zfs/zfs_file_os.c`):
+	 *
+	 *   NDFREE_PNBUF(&nd);
+	 *   vp = nd.ni_vp;
+	 *   fp->f_vnode = vp;
+	 *   if (fp->f_ops == &badfileops) finit_vnode(fp, flags, NULL, &vnops);
+	 *   VOP_UNLOCK(vp);
+	 *
+	 * The `fo_*` ops (including `fo_truncate` → `vn_truncate`,
+	 * `fo_read`/`fo_write` → `vn_read`/`vn_write`) dereference
+	 * `fp->f_vnode` as the vnode. Without this line `fp->f_vnode` is
+	 * `NULL` and the first `fo_truncate` faults at
+	 * `&((struct vnode *)NULL)->v_rangelock` = address `0x190`
+	 * (the offset of `v_rangelock` in `struct vnode`) — the 2026-12-20
+	 * 18:43 crash (`vmcore.3`).
+	 *
+	 * Capture the vnode (`nd.ni_vp`) *before* `NDFREE_PNBUF` (which
+	 * releases the nameidata's internals); the vnode itself
+	 * outlives the nameidata (reference-counted, now owned by the
+	 * file).
+	 */
+	struct vnode *vp = nd.ni_vp;
 	NDFREE_PNBUF(&nd);
+	if (vp == NULL) {
+		falloc_abort(td, fp);
+		return (NULL);
+	}
+	fp->f_vnode = vp;
 	if (fp->f_ops == &badfileops)
 		finit_vnode(fp, flags, NULL, &vnops);
 
@@ -1022,12 +1113,10 @@ oxidefs_vdev_open(const char *path, unsigned int create)
 	 * be a regular file (a character/block device or FIFO would make
 	 * the positional `fo_read` / `fo_write` path meaningless).
 	 */
-	if (fp->f_vnode != NULL) {
-		VOP_UNLOCK(fp->f_vnode);
-		if (fp->f_vnode->v_type != VREG) {
-			oxidefs_vdev_close(fp);
-			return (NULL);
-		}
+	VOP_UNLOCK(vp);
+	if (vp->v_type != VREG) {
+		oxidefs_vdev_close(fp);
+		return (NULL);
 	}
 	return (fp);
 }

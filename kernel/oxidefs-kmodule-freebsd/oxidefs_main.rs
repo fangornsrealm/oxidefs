@@ -314,7 +314,14 @@ fn dispatch(
         // being dropped (which would free the same memory that
         // `Box::from_raw(raw)` below takes ownership of).
         let mut boxed = core::mem::ManuallyDrop::new(Box::<ZfsCmdWire>::new_uninit());
-        let raw: *mut ZfsCmdWire = core::ptr::addr_of_mut!(*boxed) as *mut _ as *mut ZfsCmdWire;
+        // The `Box`'s *pointee* (the heap buffer), NOT the address of the
+        // `Box` smart-pointer value. The old `addr_of_mut!(*boxed)` yielded
+        // the 8-byte stack slot that *holds* the pointer (proven: it lowered
+        // to `leaq 0x9f0(%rsp),%rdi`, so the 13 848-byte `copy_nonoverlapping`
+        // wrote the wire onto the 2 664-byte stack frame — the 2026-12-20
+        // 15:08 NOFAULT-guard-page panic). `as_mut_ptr()` on the `Box` yields
+        // the pointee (heap); `ManuallyDrop<Box<_>>` derefs to `Box<_>`.
+        let raw: *mut ZfsCmdWire = boxed.as_mut_ptr().cast::<ZfsCmdWire>();
         unsafe {
             core::ptr::copy_nonoverlapping(
                 zc,
