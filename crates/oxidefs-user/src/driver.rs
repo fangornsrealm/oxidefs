@@ -155,12 +155,20 @@ mod tests {
 
     #[test]
     fn unsupported_errno_class() {
-        // The exact libc values on Linux.
-        assert!(is_unsupported_errno(Some(95))); // ENOTSUP
-        assert!(is_unsupported_errno(Some(38))); // ENOSYS
-        assert!(is_unsupported_errno(Some(25))); // ENOTTY
+        // Assert against the platform's OWN libc constants, not one OS's
+        // numeric values. errno numbers differ between ABIs (Linux
+        // ENOTSUP=95 / ENOSYS=38; FreeBSD ENOTSUP=135 / ENOSYS=78), so the
+        // invariant under test is "the function recognises the platform's
+        // ENOTSUP/ENOSYS/ENOTTY" — which is exactly what the function
+        // encodes by comparing against `libc::ENOTSUP || libc::ENOSYS ||
+        // libc::ENOTTY`. Hardcoding Linux's 95/38 made this test pass on
+        // Linux and fail on FreeBSD (where 95 is ERESTART, not ENOTSUP).
+        assert!(is_unsupported_errno(Some(libc::ENOTSUP)));
+        assert!(is_unsupported_errno(Some(libc::ENOSYS)));
+        assert!(is_unsupported_errno(Some(libc::ENOTTY)));
+        // The "not-yet-implemented" set must NOT swallow ordinary errors.
         assert!(!is_unsupported_errno(Some(0))); // success
-        assert!(!is_unsupported_errno(Some(2))); // ENOENT
+        assert!(!is_unsupported_errno(Some(libc::ENOENT)));
         assert!(!is_unsupported_errno(None));
     }
 }

@@ -190,6 +190,18 @@ impl Error {
             ENOENT => Self::NotFound,
             ENOLCK => Self::TemporarilyUnavailable,
             ENOMEM => Self::Internal,
+            // `ENOSTR` (ENOTTY-ish: "no such device / not a typewriter") is
+            // only defined by libc on the Linux / macOS / NetBSD families.
+            // On the **FreeBSD** target it does not exist, and a bare
+            // identifier in a `match` arm is *not* an error — Rust silently
+            // treats it as a **fresh binding**, so this arm became a
+            // catch-all that swallowed every errno listed below it
+            // (EPERM, EROFS, ESTALE, EDQUOT, ENOTDIR, ENOTEMPTY, ETIMEDOUT,
+            // and unknown values like 9999) → all mis-mapped to
+            // `DeviceNotFound`. Gating the arm on the targets that define
+            // the constant keeps it active on Linux (where it is a real
+            // value) and inert on FreeBSD.
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "netbsd"))]
             ENOSTR => Self::DeviceNotFound,
             ENOTBLK => Self::DeviceNotFound,
             ENOTDIR => Self::NotADirectory,
