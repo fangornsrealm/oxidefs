@@ -189,38 +189,15 @@ fn open_engine(
     }
 }
 
-/// On a clean unmount, commit the dataset's writes back into the pool
-/// (adopt the superblock into the pool + sync) so they are C-visible. A
+/// Clean-unmount shutdown: the session's terminal commit (the per-op
+/// `FuseSession::commit` already keeps an in-pool dataset's pool consistent
+/// after every mutating op — the C `dmu_tx_commit` → `dsl_dataset_sync` +
+/// `dsl_pool_sync` procedure; this is the final flush + release). A
 /// standalone (vdev-backed) dataset is already durable (write-through), so
-/// its superblock is simply dropped. Shared by both the Linux `/dev/fuse`
-/// and the FreeBSD libfuse3 paths.
-fn commit_session(
-    session: FuseSession,
-    pool_parts: Option<(SpaPool, u64)>,
-) -> anyhow::Result<()> {
-    let (sb, registry) = session.zfs.close();
-    if let Some((mut pool, dsobj)) = pool_parts {
-        let dsl = pool.spa.dsl_mut();
-        dsl.adopt_dataset_objset_sb(dsobj, sb);
-        // Remember the dataset's objset registry (its objects' dnode
-        // offsets) on the dataset record — the space-side close of the data
-        // plane (`DslPool::free_dataset_objset_objects`, run when the
-        // dataset is later destroyed) reads it to free the dataset's objects
-        // and return their blocks to the pool's space allocator. A `None`
-        // registry (a C-created dataset the data plane never opened) leaves
-        // the field `None` (a no-op free).
-        if let Some(reg) = registry {
-            if !reg.is_empty() {
-                if let Some(ds) = dsl.dataset_mut(dsobj) {
-                    ds.objset_registry = Some(reg);
-                }
-            }
-        }
-        pool.sync()?;
-        log::info!(
-            "oxidefsd: in-pool dataset (dsobj {dsobj}) committed (adopt + sync)"
-        );
-    }
+/// it is simply dropped. Shared by both the Linux `/dev/fuse` and the
+/// FreeBSD libfuse3 paths.
+fn commit_session(session: FuseSession) -> anyhow::Result<()> {
+    session.shutdown();
     log::info!("oxidefsd: clean disconnect (unmount); exiting 0");
     Ok(())
 }
@@ -241,14 +218,18 @@ fn main() -> Result<()> {
 
     // ── Build the engine + session ──────────────────────────────────
     // `open_engine` hands out the `Zfs` (moved into the session) plus, for an
-    // in-pool dataset, the pool + dsobj the daemon keeps so it can commit the
-    // dataset's writes back into the pool on a clean unmount (adopt superblock
-    // + pool sync, making them C-visible). A standalone mount has no pool part.
+    // in-pool dataset, the pool + dsobj the session owns so it can run the C
+    // commit procedure after **every** mutating op (adopt the dataset's
+    // superblock into the pool + `pool.sync()`, then re-open it — the pool is
+    // durable the moment a write returns, C `dmu_tx_commit` →
+    // `dsl_dataset_sync` + `dsl_pool_sync`). A standalone mount has no pool
+    // part (its vdev is write-through) — the commit is a no-op there.
     let (zfs, pool_parts) = match open_engine(&args, &root) {
         Ok(parts) => parts,
         Err(e) => bail!("failed to open dataset '{}': {e}", args.dataset),
     };
-    let session = FuseSession::new(zfs);
+    let in_pool = pool_parts.is_some();
+    let session = FuseSession::new_with_pool(zfs, pool_parts);
 
     log::info!(
         "oxidefsd: dataset='{}' root='{}' mountpoint={:?} create={} size={} in_pool={}",
@@ -257,7 +238,7 @@ fn main() -> Result<()> {
         resolve_mountpoint(&args).map(|p| p.display().to_string()),
         args.create,
         args.size.unwrap_or(DEFAULT_SIZE),
-        pool_parts.is_some(),
+        in_pool,
     );
 
     // ── Run the FUSE loop (the platform front-end) ───────────────────
@@ -313,7 +294,7 @@ fn main() -> Result<()> {
                 mountpoint.display()
             );
         }
-        commit_session(session, pool_parts)?;
+        commit_session(session)?;
     }
 
     #[cfg(not(target_os = "freebsd"))]
@@ -328,7 +309,7 @@ fn main() -> Result<()> {
         };
         let result = oxidefs_fuse::run_full(ctx, session, opts);
         match result {
-            Ok(session) => commit_session(session, pool_parts)?,
+            Ok(session) => commit_session(session)?,
             Err(e) => {
                 // A clean unmount surfaces as EOF (handled above); a real
                 // error is reported and the (standalone) mount, if any, is

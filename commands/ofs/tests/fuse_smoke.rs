@@ -1,24 +1,29 @@
-//! FUSE smoke — mount a standalone dataset through `oxidefsd` (the full
-//! FUSE driver over the FreeBSD `fusefs` kernel driver, driven by
-//! libfuse3) and verify the POSIX data path against the engine ground
-//! truth.
+//! FUSE smoke — mount a dataset through `oxidefsd` (the full FUSE driver
+//! over the FreeBSD `fusefs` kernel driver, driven by libfuse3) and
+//! verify the POSIX data path against the engine ground truth.
 //!
-//! Scope (live evidence 2026-12-27):
+//! The daemon runs the **C commit procedure**: every mutating op commits
+//! the dataset's superblock into the backing pool and syncs the SPA (C
+//! `dmu_tx_commit` → `dsl_dataset_sync` + `dsl_pool_sync`, synchronous in
+//! the write path), then re-opens the dataset over the now-current pool.
+//! The pool is therefore durable the moment a write returns — the
+//! on-disk state is consistent for a concurrent reader and survives a
+//! hard daemon kill (crash-consistent), for **both** dataset shapes:
 //!
-//! * **Standalone** (vdev-backed) datasets are the consistent surface:
-//!   write-through, durable after every op — the mount session survives
-//!   even a hard daemon kill, and a concurrent engine open sees the same
-//!   tree. The test uses this surface so it is safe to run in CI.
+//! * **Standalone** (vdev-backed) — write-through, already durable; the
+//!   commit is a no-op.
+//! * **In-pool** (C-layout, `<pool>/<ds>`) — the per-op adopt + `pool.sync()`
+//!   keeps the C-visible dnode array + uberblock current.
 //!
-//! * The **in-pool** (C-layout) surface stages the dataset's superblock
-//!   and commits it only on a clean unmount (`oxidefsd`'s
-//!   `commit_session`: `zfs.close()` → `adopt_dataset_objset_sb` →
-//!   `pool.sync()`). During the session the pool's on-disk state is
-//!   intentionally not up to date (no per-op `SpaPool::sync`), and a
-//!   separate process that opens the pool in the meantime can observe a
-//!   torn state. That is a known architectural gap (recorded here, not
-//!   asserted), so the test does not mix in-pool mounts with concurrent
-//!   engine I/O.
+//! Both are exercised here (standalone + in-pool), each asserting the
+//! POSIX session (create / write / mkdir / nested / rename / unlink /
+//! getattr) against the engine view after a clean unmount, plus a second
+//! mount round-trip.
+//!
+//! A single FUSE mount is the **sole writer** of its dataset (the C model
+//! serialises all dataset writes in-kernel; here the daemon is the only
+//! accessor of a mounted dataset), so the test does not mix a mounted
+//! in-pool dataset with a concurrent engine *write* to the same dataset.
 //!
 //! Root: the mount needs root — resolved as `sudo` || `doas` (whichever
 //! is available), matching the shell suite's privilege-integration pass
@@ -201,62 +206,37 @@ fn posix_ls(dir: &Path) -> Vec<String> {
     v
 }
 
-#[test]
-fn fuse_smoke_standalone() {
-    // Gate: FreeBSD + a privilege helper + fusefs loadable + the daemon
-    // built. Any missing precondition is a host condition → skip.
+/// The host gates (FreeBSD + sudo||doas + daemon built + fusefs loadable).
+/// Returns `false` (and prints the skip reason) when a precondition is a
+/// host condition the test cannot set up; `true` to proceed.
+fn gate(name: &str) -> bool {
     #[cfg(not(target_os = "freebsd"))]
     {
-        eprintln!("  SKIP   fuse_smoke_standalone: FreeBSD-only (fusefs/libfuse3)");
-        return;
+        eprintln!("  SKIP   {name}: FreeBSD-only (fusefs/libfuse3)");
+        return false;
     }
     if priv_helper().is_none() {
-        eprintln!("  SKIP   fuse_smoke_standalone: no sudo/doas");
-        return;
+        eprintln!("  SKIP   {name}: no sudo/doas");
+        return false;
     }
     if !daemon_bin().is_file() {
-        eprintln!(
-            "  SKIP   fuse_smoke_standalone: {} not built",
-            daemon_bin().display()
-        );
-        return;
+        eprintln!("  SKIP   {name}: {} not built", daemon_bin().display());
+        return false;
     }
     if !fusefs_loaded() && !fusefs_load() {
-        eprintln!(
-            "  SKIP   fuse_smoke_standalone: fusefs module not loadable (no root)"
-        );
-        return;
+        eprintln!("  SKIP   {name}: fusefs module not loadable (no root)");
+        return false;
     }
+    true
+}
 
-    let t = tempfile::tempdir().expect("tempdir");
-    let t = t.path();
-    let root = t.join("oxroot");
-    fs::create_dir_all(&root).expect("engine root");
-    let dataset = "fsfuse"; // slashless → standalone vdev
+/// Drive the full POSIX session over a mounted dataset (the FUSE data
+/// plane), asserting every step. The engine-seeded tree must be readable
+/// through POSIX, and the POSIX mutations (create / write / mkdir / nested
+/// / rename / unlink / getattr) must be coherent.
+fn posix_session(t: &Path, root: &Path, dataset: &str) {
     let daemon = daemon_bin();
-
-    // ── seed through the engine (ground truth) ─────────────────────────
-    ok(
-        &ofs(&root, &["fs", "format", dataset, "--size", "64M"]),
-        "fs format",
-    );
-    ok(&ofs(&root, &["fs", "create", dataset, "a.txt"]), "fs create a.txt");
-    ok(
-        &ofs(&root, &["fs", "write", dataset, "a.txt", "--data", "engine-a"]),
-        "fs write a.txt",
-    );
-    ok(&ofs(&root, &["fs", "mkdir", dataset, "sub"]), "fs mkdir sub");
-    ok(
-        &ofs(&root, &["fs", "create", dataset, "sub/b.txt"]),
-        "fs create sub/b.txt",
-    );
-    ok(
-        &ofs(&root, &["fs", "write", dataset, "sub/b.txt", "--data", "engine-b"]),
-        "fs write sub/b.txt",
-    );
-
-    // ── mount through the FUSE driver ───────────────────────────────────
-    let mut child = mount(t, &root, dataset, &daemon);
+    let mut child = mount(t, root, dataset, &daemon);
     let mp = t.join("mp");
 
     // 1. Engine-seeded tree is visible through POSIX (readdir + getattr +
@@ -273,8 +253,7 @@ fn fuse_smoke_standalone() {
         "read engine-seeded nested file"
     );
 
-    // 2. POSIX create + write + read round-trip (the FUSE `create` /
-    //    `write` / `read` / `release` path).
+    // 2. POSIX create + write + read round-trip.
     fs::write(mp.join("c.txt"), b"fuse-c").expect("posix create c.txt");
     assert_eq!(
         fs::read_to_string(mp.join("c.txt")).unwrap(),
@@ -291,12 +270,12 @@ fn fuse_smoke_standalone() {
         "readdir after create"
     );
 
-    // 4. POSIX rename (the FUSE `rename` path).
+    // 4. POSIX rename.
     fs::rename(mp.join("c.txt"), mp.join("c2.txt")).expect("posix rename");
     assert!(mp.join("c2.txt").is_file(), "rename target exists");
     assert!(!mp.join("c.txt").exists(), "rename source gone");
 
-    // 5. POSIX unlink + rmdir (the FUSE `unlink` / `rmdir` path).
+    // 5. POSIX unlink + rmdir.
     fs::remove_file(mp.join("d").join("e.txt")).expect("posix unlink e.txt");
     fs::remove_dir(mp.join("d")).expect("posix rmdir d");
     assert_eq!(
@@ -312,13 +291,13 @@ fn fuse_smoke_standalone() {
     let stdir = fs::metadata(mp.join("sub")).expect("posix stat sub");
     assert!(stdir.is_dir(), "getattr directory");
 
-    // ── unmount: the daemon's clean exit runs `commit_session` (a
-    //    standalone dataset is write-through → the commit is a drop) ────
+    // ── clean unmount: the daemon's exit drops the engine (the per-op
+    //    commit already left the backing store current) ──────────────────
     unmount(&mp, &mut child);
 
-    // 7. Engine ground truth after the session (a FRESH process): the
-    //    POSIX mutations must be durable.
-    let out = ofs(&root, &["fs", "ls", dataset]);
+    // 7. Engine ground truth after the session (a FRESH process): the POSIX
+    //    mutations must be durable.
+    let out = ofs(root, &["fs", "ls", dataset]);
     ok(&out, "fs ls after unmount");
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     let names: Vec<&str> = stdout
@@ -341,19 +320,76 @@ fn fuse_smoke_standalone() {
         "engine does not keep the removed dir d: {names:?}"
     );
     assert_eq!(
-        String::from_utf8_lossy(&ofs(&root, &["fs", "read", dataset, "c2.txt"]).stdout),
+        String::from_utf8_lossy(&ofs(root, &["fs", "read", dataset, "c2.txt"]).stdout),
         "fuse-c",
         "engine reads the POSIX-written bytes"
     );
 
     // 8. A SECOND mount sees the same tree (the dataset survives the
     //    round-trip — the reopen boundary the MOS-corruption class crosses).
-    let mut child2 = mount(t, &root, dataset, &daemon);
+    let mut child2 = mount(t, root, dataset, &daemon);
     let mp = t.join("mp");
-    assert_eq!(
-        posix_ls(&mp),
-        vec!["a.txt", "c2.txt", "sub"],
-        "second mount readdir"
-    );
+    assert_eq!(posix_ls(&mp), vec!["a.txt", "c2.txt", "sub"], "second mount readdir");
     unmount(&mp, &mut child2);
+}
+
+/// Seed a fresh dataset with `a.txt`, `sub/b.txt` through the engine
+/// (ground truth) — the tree both POSIX-session variants assert against.
+fn seed_dataset(root: &Path, dataset: &str) {
+    ok(
+        &ofs(root, &["fs", "create", dataset, "a.txt"]),
+        "fs create a.txt",
+    );
+    ok(
+        &ofs(root, &["fs", "write", dataset, "a.txt", "--data", "engine-a"]),
+        "fs write a.txt",
+    );
+    ok(&ofs(root, &["fs", "mkdir", dataset, "sub"]), "fs mkdir sub");
+    ok(&ofs(root, &["fs", "create", dataset, "sub/b.txt"]), "fs create sub/b.txt");
+    ok(
+        &ofs(root, &["fs", "write", dataset, "sub/b.txt", "--data", "engine-b"]),
+        "fs write sub/b.txt",
+    );
+}
+
+#[test]
+fn fuse_smoke_standalone() {
+    if !gate("fuse_smoke_standalone") { return; }
+    let t = tempfile::tempdir().expect("tempdir");
+    let t = t.path();
+    let root = t.join("oxroot");
+    fs::create_dir_all(&root).expect("engine root");
+    let dataset = "fsfuse"; // slashless → standalone vdev
+    ok(&ofs(&root, &["fs", "format", dataset, "--size", "64M"]), "fs format");
+    seed_dataset(&root, dataset);
+    posix_session(t, &root, dataset);
+}
+
+#[test]
+fn fuse_smoke_in_pool() {
+    if !gate("fuse_smoke_in_pool") { return; }
+    let t = tempfile::tempdir().expect("tempdir");
+    let t = t.path();
+    let root = t.join("oxroot");
+    fs::create_dir_all(&root).expect("engine root");
+    // In-pool dataset: create a pool first, then a dataset in it.
+    let leg = t.join("leg0.img");
+    // truncate -s 64M equivalent: set_len(64 * 1024 * 1024)
+    let leg_path = leg.as_path();
+    std::fs::File::create(leg_path).expect("create leg file");
+    use std::io::Seek; use std::io::SeekFrom; use std::io::Write;
+    {
+        let mut f = std::fs::OpenOptions::new().read(true).write(true).open(leg_path).expect("open leg");
+        f.seek(SeekFrom::Start(64 * 1024 * 1024 - 1)).expect("seek");
+        f.write_all(b"\0").expect("write null byte");
+    }
+    let leg_str = leg_path.to_str().unwrap();
+    ok(&run(
+        Path::new(env!("CARGO_BIN_EXE_ofs")).parent().unwrap().join("opool").as_path(),
+        &root,
+        &["create", "fsfuse_pool", leg_str],
+    ), "opool create");
+    ok(&ofs(&root, &["create", "fsfuse_pool/data"]), "create dataset");
+    seed_dataset(&root, "fsfuse_pool/data");
+    posix_session(t, &root, "fsfuse_pool/data");
 }

@@ -195,8 +195,10 @@ impl Reply {
 /// Owns the [`oxidefs_zfs::zfsfs::Zfs`] engine by value (the engine is
 /// `!Send`; the session is consumed by the single main-loop thread).
 pub struct FuseSession {
-    /// The ZPL engine (the backing store).
-    pub zfs: oxidefs_zfs::zfsfs::Zfs,
+    /// The ZPL engine (the backing store). `None` while a [`Self::commit`]
+    /// is in flight (the commit closes the engine, adopts its superblock
+    /// into the pool, syncs, and re-opens it — then this is `Some` again).
+    zfs: Option<oxidefs_zfs::zfsfs::Zfs>,
     /// The `nodeid` → `zoid` inode table.
     pub(crate) nodeids: NodeidTable,
     /// The open-file table: `fh` → entry.
@@ -208,25 +210,121 @@ pub struct FuseSession {
     /// The name cache: `zoid` → last-observed `(parent zoid, name)`
     /// (the `LINK` protocol support, see [`Self::link`]).
     names: HashMap<u64, NameRec>,
+    /// The in-pool backing store (`Some` only for a `<pool>/<ds>` mount):
+    /// the pool + the dataset's dsobj. Present so [`Self::commit`] can run
+    /// the C commit procedure after every mutating op (adopt the closed
+    /// superblock into the pool + `pool.sync()`), then re-open the
+    /// dataset over it.
+    in_pool: Option<(oxidefs_server::spa_engine::SpaPool, u64)>,
 }
 
 impl FuseSession {
     /// Create a new session around an already-mounted `Zfs` engine.
     ///
     /// Registers the root (nodeid 1 → `zfs.root()`).
+    ///
+    /// `in_pool` carries the backing pool + dsobj for an in-pool
+    /// (`<pool>/<ds>`) mount — the [`Self::commit`] procedure needs them
+    /// to adopt the dataset's superblock back into the pool and sync it
+    /// (C `dmu_tx_commit` → `dsl_dataset_sync` + `dsl_pool_sync`). A
+    /// standalone mount has none (its vdev is already durable) and passes
+    /// `None`.
     #[must_use]
-    pub fn new(zfs: oxidefs_zfs::zfsfs::Zfs) -> Self {
+    pub fn new_with_pool(
+        zfs: oxidefs_zfs::zfsfs::Zfs,
+        in_pool: Option<(oxidefs_server::spa_engine::SpaPool, u64)>,
+    ) -> Self {
         let root_zoid = zfs.root();
         let nodeids = NodeidTable::new();
         nodeids.register_root(root_zoid, 1);
+        let in_pool = in_pool.map(|(pool, dsobj)| (pool, dsobj));
         Self {
-            zfs,
+            zfs: Some(zfs),
             nodeids,
             open_files: HashMap::new(),
             next_fh: 1,
             txg: Txg::MINIMUM.to_u64(),
             names: HashMap::new(),
+            in_pool,
         }
+    }
+
+    /// Create a new session around an already-mounted `Zfs` engine (a
+    /// standalone dataset — no pool to commit into).
+    #[must_use]
+    pub fn new(zfs: oxidefs_zfs::zfsfs::Zfs) -> Self {
+        Self::new_with_pool(zfs, None)
+    }
+
+    /// Commit the engine's mutations into the backing store — the C
+    /// procedure for an in-pool dataset (C `dmu_tx_commit` runs
+    /// `dsl_dataset_sync` + `dsl_pool_sync` **synchronously in the write
+    /// path**, so the pool is durable the moment a write returns: the
+    /// dataset's superblock is adopted into the pool and the SPA sync
+    /// re-packs it into the C-visible dnode array + refreshes the
+    /// uberblock).
+    ///
+    /// The commit consumes the [`Zfs`], so the session re-opens the
+    /// dataset (`zpl_mount_c`) over the pool's now-current superblock.
+    /// The nodeid table stays valid: nodeids map to engine `zoid`s and a
+    /// re-open of the same dataset resolves the same zoids (the root's
+    /// master-ZAP `ROOT` entry is stable across opens).
+    ///
+    /// A standalone dataset is write-through (its vdev is already durable)
+    /// — the commit is a no-op.
+    ///
+    /// # Errors
+    ///
+    /// The adopt / sync / re-open error (the engine is `Some` — a session
+    /// mid-commit is single-threaded, so this cannot race).
+    pub fn commit(&mut self) -> OxideResult<()> {
+        let (pool, dsobj) = match self.in_pool.as_mut() {
+            Some((pool, dsobj)) => (pool, *dsobj),
+            None => return Ok(()),
+        };
+        let zfs = self.zfs.take().ok_or(Error::StaleHandle)?;
+        let (sb, reg) = zfs.close();
+        {
+            let dsl = pool.spa.dsl_mut();
+            dsl.adopt_dataset_objset_sb(dsobj, sb);
+            if let Some(reg) = reg {
+                if !reg.is_empty() {
+                    if let Some(ds) = dsl.dataset_mut(dsobj) {
+                        ds.objset_registry = Some(reg);
+                    }
+                }
+            }
+        }
+        pool.sync()?;
+        self.zfs = Some(pool.spa.dsl_mut().zpl_mount_c(dsobj, Txg::MINIMUM)?);
+        Ok(())
+    }
+
+    /// The engine, mutable (the session's single data plane). `StaleHandle`
+    /// if it is momentarily absent (only during a [`Self::commit`]).
+    fn zfs_mut(&mut self) -> OxideResult<&mut oxidefs_zfs::zfsfs::Zfs> {
+        self.zfs.as_mut().ok_or(Error::StaleHandle)
+    }
+
+    /// Clean shutdown on unmount: release the engine (and the in-pool
+    /// backing pool).
+    ///
+    /// The per-op [`Self::commit`] already made the pool durable after
+    /// **every** mutating op (C `dmu_tx_commit` → `dsl_dataset_sync` +
+    /// `dsl_pool_sync`), so at a clean unmount the engine holds **no
+    /// uncommitted writes** — dropping it is a no-op data-wise. We
+    /// deliberately do **not** re-adopt the engine's superblock here: after
+    /// the last commit it is identical to the pool's, and re-adopting a
+    /// stale one would clobber any later change (a single-writer FUSE mount
+    /// has none, but the stale-sb adoption is exactly the clobber that
+    /// corrupts under a concurrent accessor). A standalone dataset is
+    /// write-through (its vdev is durable) → a plain drop either way.
+    ///
+    /// Consumes the session (the engine + pool are released).
+    pub fn shutdown(mut self) {
+        // Drop the engine + pool; the on-disk state is already current.
+        let _ = self.zfs.take();
+        let _ = self.in_pool.take();
     }
 
     /// Remember the `(parent, name)` for `zoid` (the `LINK` support:
@@ -270,7 +368,7 @@ impl FuseSession {
     /// Build an `EntryOut` for a zoid (does a `getattr` internally).
     fn entry_out(&mut self, nodeid: u64, zoid: u64) -> OxideResult<EntryOut> {
         let t = self.txg();
-        let zstat = self.zfs.getattr(zoid, t)?;
+        let zstat = self.zfs_mut()?.getattr(zoid, t)?;
         let attr = Self::zstat_to_attr(zoid, &zstat);
         Ok(EntryOut {
             nodeid,
@@ -377,7 +475,7 @@ impl FuseSession {
     pub fn lookup(&mut self, nodeid: u64, name: &str) -> OxideResult<Reply> {
         let parent_zoid = self.zoid(nodeid)?;
         let t = self.txg();
-        let child_zoid = self.zfs.lookup(parent_zoid, name.as_bytes(), t)?;
+        let child_zoid = self.zfs_mut()?.lookup(parent_zoid, name.as_bytes(), t)?;
         self.record_name(child_zoid, parent_zoid, name);
 
         // If the zoid already has a nodeid, reuse it and bump the refcount.
@@ -416,7 +514,7 @@ impl FuseSession {
     pub fn getattr(&mut self, nodeid: u64) -> OxideResult<Reply> {
         let zoid = self.zoid(nodeid)?;
         let t = self.txg();
-        let zstat = self.zfs.getattr(zoid, t)?;
+        let zstat = self.zfs_mut()?.getattr(zoid, t)?;
         Ok(Reply::Attr(Self::zstat_to_attr(zoid, &zstat)))
     }
 
@@ -470,13 +568,14 @@ impl FuseSession {
         if mask != 0 {
             let now = self.now();
             let t = self.txg();
-            self.zfs.setattr(zoid, mask, mode as u64, uid as u64, gid as u64, size, atime, mtime, t, now)?;
+            self.zfs_mut()?.setattr(zoid, mask, mode as u64, uid as u64, gid as u64, size, atime, mtime, t, now)?;
+            self.commit()?;
         }
 
         // FUSE_SETATTR returns a `fuse_attr_out` (the updated attributes
         // with a cache-validity header) — NOT a `fuse_entry_out`.
         let t = self.txg();
-        let zstat = self.zfs.getattr(zoid, t)?;
+        let zstat = self.zfs_mut()?.getattr(zoid, t)?;
         Ok(Reply::AttrOut(Self::zstat_to_attr(zoid, &zstat)))
     }
 
@@ -496,7 +595,8 @@ impl FuseSession {
         const O_TRUNC: u32 = 0o1000;
         if flags & O_TRUNC != 0 {
             let t = self.txg();
-            self.zfs.truncate(zoid, 0, t)?;
+            self.zfs_mut()?.truncate(zoid, 0, t)?;
+            self.commit()?;
         }
         let fh = self.new_fh();
         self.open_files.insert(
@@ -524,7 +624,7 @@ impl FuseSession {
             .ok_or(Error::StaleHandle)?
             .zoid;
         let t = self.txg();
-        let data = self.zfs.read(zoid, offset, len, t)?;
+        let data = self.zfs_mut()?.read(zoid, offset, len, t)?;
         Ok(Reply::Data(data))
     }
 
@@ -539,7 +639,8 @@ impl FuseSession {
             .zoid;
         let now = self.now();
         let t = self.txg();
-        let _new_size = self.zfs.write(zoid, offset, data, t, now)?;
+        let _new_size = self.zfs_mut()?.write(zoid, offset, data, t, now)?;
+        self.commit()?;
         Ok(Reply::Written(data.len() as u32))
     }
 
@@ -547,7 +648,7 @@ impl FuseSession {
 
     /// FUSE_STATFS: return the filesystem statistics.
     pub fn statfs(&mut self) -> OxideResult<Reply> {
-        let s: ZstatFs = self.zfs.statfs();
+        let s: ZstatFs = self.zfs_mut()?.statfs();
         let st = Statfs {
             blocks: s.f_blocks,
             bfree: s.f_bfree,
@@ -596,7 +697,8 @@ impl FuseSession {
         let now = self.now();
         let eff_mode = (mode as u64) & !(umask as u64) | S_IFDIR; // apply umask, keep S_IFDIR
         let t = self.txg();
-        let child_zoid = self.zfs.mkdir(parent_zoid, name.as_bytes(), t, now, 0, 0, eff_mode)?;
+        let child_zoid = self.zfs_mut()?.mkdir(parent_zoid, name.as_bytes(), t, now, 0, 0, eff_mode)?;
+        self.commit()?;
         self.record_name(child_zoid, parent_zoid, name);
         let child_nodeid = self.alloc_nodeid(child_zoid);
         let entry = self.entry_out(child_nodeid, child_zoid)?;
@@ -609,7 +711,8 @@ impl FuseSession {
     pub fn unlink(&mut self, nodeid: u64, name: &str) -> OxideResult<Reply> {
         let parent_zoid = self.zoid(nodeid)?;
         let t = self.txg();
-        self.zfs.unlink(parent_zoid, name.as_bytes(), t)?;
+        self.zfs_mut()?.unlink(parent_zoid, name.as_bytes(), t)?;
+        self.commit()?;
         Ok(Reply::None)
     }
 
@@ -619,7 +722,8 @@ impl FuseSession {
     pub fn rmdir(&mut self, nodeid: u64, name: &str) -> OxideResult<Reply> {
         let parent_zoid = self.zoid(nodeid)?;
         let t = self.txg();
-        self.zfs.rmdir(parent_zoid, name.as_bytes(), t)?;
+        self.zfs_mut()?.rmdir(parent_zoid, name.as_bytes(), t)?;
+        self.commit()?;
         Ok(Reply::None)
     }
 
@@ -630,7 +734,8 @@ impl FuseSession {
         let sdir = self.zoid(nodeid)?;
         let tdir = self.zoid(new_nodeid)?;
         let t = self.txg();
-        self.zfs.rename(sdir, name.as_bytes(), tdir, new_name.as_bytes(), t)?;
+        self.zfs_mut()?.rename(sdir, name.as_bytes(), tdir, new_name.as_bytes(), t)?;
+        self.commit()?;
         Ok(Reply::None)
     }
 
@@ -653,8 +758,9 @@ impl FuseSession {
             .cloned()
             .ok_or(Error::NotSupported)?;
         let t = self.txg();
-        self.zfs
+        self.zfs_mut()?
             .link(sdir, sname.as_bytes(), tdir, name.as_bytes(), t)?;
+        self.commit()?;
         // Remember the new name too (it may be the next link's source).
         self.record_name(old_zoid, tdir, name);
         // FUSE_LINK returns a `fuse_entry_out` (the linked inode entry).
@@ -707,7 +813,7 @@ impl FuseSession {
         }
 
         let t = self.txg();
-        let entries = self.zfs.readdir(dir_zoid, t)?;
+        let entries = self.zfs_mut()?.readdir(dir_zoid, t)?;
         let mut buf = Vec::new();
 
         for (i, (name, child_zoid)) in entries.iter().enumerate() {
@@ -740,7 +846,7 @@ impl FuseSession {
     /// Get the `dtype` for a child zoid (best-effort: does a `getattr`).
     fn child_dtype(&mut self, zoid: u64) -> u32 {
         let t = self.txg();
-        match self.zfs.znode(zoid, t) {
+        match self.zfs.as_mut().expect("the engine").znode(zoid, t) {
             Ok(znode) => {
                 if znode.is_dir() {
                     4 // DT_DIR
@@ -795,7 +901,8 @@ impl FuseSession {
         let now = self.now();
         let eff_mode = (mode as u64) & !(umask as u64) | S_IFREG; // apply umask, keep S_IFREG
         let t = self.txg();
-        let child_zoid = self.zfs.create(parent_zoid, name.as_bytes(), t, now, 0, 0, eff_mode)?;
+        let child_zoid = self.zfs_mut()?.create(parent_zoid, name.as_bytes(), t, now, 0, 0, eff_mode)?;
+        self.commit()?;
         self.record_name(child_zoid, parent_zoid, name);
         let child_nodeid = self.alloc_nodeid(child_zoid);
         let entry = self.entry_out(child_nodeid, child_zoid)?;
@@ -869,10 +976,10 @@ impl FuseSession {
     /// Resolve a mount-relative `path` to an engine `zoid` by walking
     /// `lookup` from the root. The empty path (or `/`) is the root.
     pub fn path_to_zoid(&mut self, path: &str) -> OxideResult<u64> {
-        let mut zoid = self.zfs.root();
+        let mut zoid = self.zfs_mut()?.root();
         for comp in path.split('/').filter(|c| !c.is_empty()) {
             let t = self.txg();
-            zoid = self.zfs.lookup(zoid, comp.as_bytes(), t)?;
+            zoid = self.zfs_mut()?.lookup(zoid, comp.as_bytes(), t)?;
         }
         Ok(zoid)
     }
@@ -881,14 +988,14 @@ impl FuseSession {
     pub fn getattr_path(&mut self, path: &str) -> OxideResult<Zstat> {
         let zoid = self.path_to_zoid(path)?;
         let t = self.txg();
-        self.zfs.getattr(zoid, t)
+        self.zfs_mut()?.getattr(zoid, t)
     }
 
     /// The engine `Zstat` for an open handle `fh` (the front-end fills
     /// `struct stat` for the `readdir` filler).
     pub fn stat_zoid(&mut self, zoid: u64) -> OxideResult<Zstat> {
         let t = self.txg();
-        self.zfs.getattr(zoid, t)
+        self.zfs_mut()?.getattr(zoid, t)
     }
 
     /// Split a path into its `(parent path, leaf name)` pair. The parent
@@ -907,8 +1014,9 @@ impl FuseSession {
         let parent_zoid = self.path_to_zoid(&parent)?;
         let now = self.now();
         let t = self.txg();
-        self.zfs
+        self.zfs_mut()?
             .create(parent_zoid, name.as_bytes(), t, now, 0, 0, mode as u64 | S_IFREG)?;
+        self.commit()?;
         Ok(())
     }
 
@@ -918,8 +1026,9 @@ impl FuseSession {
         let parent_zoid = self.path_to_zoid(&parent)?;
         let now = self.now();
         let t = self.txg();
-        self.zfs
+        self.zfs_mut()?
             .mkdir(parent_zoid, name.as_bytes(), t, now, 0, 0, mode as u64 | S_IFDIR)?;
+        self.commit()?;
         Ok(())
     }
 
@@ -928,7 +1037,8 @@ impl FuseSession {
         let (parent, name) = Self::split_parent(path);
         let parent_zoid = self.path_to_zoid(&parent)?;
         let t = self.txg();
-        self.zfs.unlink(parent_zoid, name.as_bytes(), t)
+        self.zfs_mut()?.unlink(parent_zoid, name.as_bytes(), t)?;
+        self.commit()
     }
 
     /// Remove the empty directory `path` (the `rmdir` callback).
@@ -936,7 +1046,8 @@ impl FuseSession {
         let (parent, name) = Self::split_parent(path);
         let parent_zoid = self.path_to_zoid(&parent)?;
         let t = self.txg();
-        self.zfs.rmdir(parent_zoid, name.as_bytes(), t)
+        self.zfs_mut()?.rmdir(parent_zoid, name.as_bytes(), t)?;
+        self.commit()
     }
 
     /// Rename `from` to `to` (the `rename` callback).
@@ -946,8 +1057,9 @@ impl FuseSession {
         let sdir_zoid = self.path_to_zoid(&sdir)?;
         let tdir_zoid = self.path_to_zoid(&tdir)?;
         let t = self.txg();
-        self.zfs
-            .rename(sdir_zoid, sname.as_bytes(), tdir_zoid, tname.as_bytes(), t)
+        self.zfs_mut()?
+            .rename(sdir_zoid, sname.as_bytes(), tdir_zoid, tname.as_bytes(), t)?;
+        self.commit()
     }
 
     /// Create a hard link `newname` to the existing file `oldname`
@@ -959,8 +1071,9 @@ impl FuseSession {
         let sdir_zoid = self.path_to_zoid(&sdir)?;
         let tdir_zoid = self.path_to_zoid(&tdir)?;
         let t = self.txg();
-        self.zfs
-            .link(sdir_zoid, sname.as_bytes(), tdir_zoid, tname.as_bytes(), t)
+        self.zfs_mut()?
+            .link(sdir_zoid, sname.as_bytes(), tdir_zoid, tname.as_bytes(), t)?;
+        self.commit()
     }
 
     /// Change the mode of `path` (the `chmod` callback).
@@ -968,8 +1081,9 @@ impl FuseSession {
         let zoid = self.path_to_zoid(path)?;
         let now = self.now();
         let t = self.txg();
-        self.zfs
-            .setattr(zoid, ZFS_SET_MODE, mode as u64, 0, 0, 0, 0, 0, t, now)
+        self.zfs_mut()?
+            .setattr(zoid, ZFS_SET_MODE, mode as u64, 0, 0, 0, 0, 0, t, now)?;
+        self.commit()
     }
 
     /// Change the owner / group of `path` (the `chown` callback).
@@ -977,21 +1091,23 @@ impl FuseSession {
         let zoid = self.path_to_zoid(path)?;
         let now = self.now();
         let t = self.txg();
-        self.zfs
-            .setattr(zoid, ZFS_SET_UID | ZFS_SET_GID, 0, uid as u64, gid as u64, 0, 0, 0, t, now)
+        self.zfs_mut()?
+            .setattr(zoid, ZFS_SET_UID | ZFS_SET_GID, 0, uid as u64, gid as u64, 0, 0, 0, t, now)?;
+        self.commit()
     }
 
     /// Truncate `path` to `size` (the `truncate` callback).
     pub fn truncate_path(&mut self, path: &str, size: u64) -> OxideResult<()> {
         let zoid = self.path_to_zoid(path)?;
         let t = self.txg();
-        self.zfs.truncate(zoid, size, t)
+        self.zfs_mut()?.truncate(zoid, size, t)?;
+        self.commit()
     }
 
     /// Filesystem statistics (the `statfs` callback): the engine `ZstatFs`
     /// (the front-end fills the host `struct statvfs`).
-    pub fn statfs_raw(&self) -> ZstatFs {
-        self.zfs.statfs()
+    pub fn statfs_raw(&mut self) -> ZstatFs {
+        self.zfs.as_ref().expect("the engine").statfs()
     }
 
     // ── open-handle (fh) entry points for the high-level API ────────
@@ -1023,7 +1139,8 @@ impl FuseSession {
         const O_TRUNC: u32 = 0o1000;
         if flags & O_TRUNC != 0 {
             let t = self.txg();
-            self.zfs.truncate(zoid, 0, t)?;
+            self.zfs_mut()?.truncate(zoid, 0, t)?;
+            self.commit()?;
         }
         let fh = self.new_fh();
         self.open_files.insert(
@@ -1061,7 +1178,7 @@ impl FuseSession {
         }
         let zoid = entry.zoid;
         let t = self.txg();
-        let entries = self.zfs.readdir(zoid, t)?;
+        let entries = self.zfs_mut()?.readdir(zoid, t)?;
         for (name, child) in &entries {
             self.record_name(*child, zoid, name);
         }
@@ -1072,7 +1189,7 @@ impl FuseSession {
     pub fn read_fh(&mut self, fh: u64, off: u64, len: u64) -> OxideResult<Vec<u8>> {
         let zoid = self.open_files.get(&fh).ok_or(Error::StaleHandle)?.zoid;
         let t = self.txg();
-        self.zfs.read(zoid, off, len, t)
+        self.zfs_mut()?.read(zoid, off, len, t)
     }
 
     /// Write `data` at `off` to the handle `fh`; return bytes written
@@ -1081,7 +1198,8 @@ impl FuseSession {
         let zoid = self.open_files.get(&fh).ok_or(Error::StaleHandle)?.zoid;
         let now = self.now();
         let t = self.txg();
-        self.zfs.write(zoid, off, data, t, now)?;
+        self.zfs_mut()?.write(zoid, off, data, t, now)?;
+        self.commit()?;
         Ok(data.len() as u32)
     }
 
