@@ -515,18 +515,27 @@ struct UserPinGuard(usize);
 
 impl UserPinGuard {
     /// Pin `len` bytes of user memory at `addr`. On failure, returns
-    /// `Err(negative errno)` and no pin is held. On success, the guard holds
-    /// the pin for its lifetime.
-    fn new(addr: usize, len: usize) -> Result<Self, i64> {
+    /// `Ok(Self(0))` — **no pin is held** (a 0 handle is a no-op unpin).
+    /// The pin is a *best-effort* pre-fault optimization: the actual
+    /// `copy_from_user` / `copy_to_user` calls happen later in the ioctl's
+    /// process context, where demand-paging is legal and normal. A failed
+    /// pin must NOT abort the ioctl (the earlier `Err` return turned a
+    /// benign `get_user_pages` WARN — the kernel's `find_vma` / rwsem
+    /// assert on anonymous mmap pages — into a spurious `-ENOMEM` that
+    /// tripped the client's grow-and-retry loop into an infinite spin).
+    fn new(addr: usize, len: usize) -> Self {
         if addr == 0 || len == 0 {
-            return Ok(Self(0));
+            return Self(0);
         }
         let mut handle: usize = 0;
         let rc = unsafe { oxidefs_pin_user_pages(addr, len, &mut handle) };
         if rc < 0 {
-            return Err(rc);
+            // Best-effort: log the failure and continue unpinned.
+            // The copies will demand-page in process context (legal).
+            oxlog!(warn, "ioctl: pin_user_pages({addr:#x}, {len}) failed ({rc}) — continuing unpinned\n");
+            return Self(0);
         }
-        Ok(Self(handle))
+        Self(handle)
     }
 }
 
@@ -639,16 +648,15 @@ fn engine_dispatch(name: &str, cmd: u32, arg: usize) -> Result<isize> {
     // in interrupt" → double fault (the 13:25 bluescreen). The guards are
     // dropped at the end of the function (after the write-back), on every
     // path.
-    let src_pin = UserPinGuard::new(wire.nvlist_src() as usize, src_size)
-        .map_err(|rc| compat::err::from_errno(rc as i32))?;
-    let dst_pin = UserPinGuard::new(user_dst as usize, dst_cap)
-        .map_err(|rc| compat::err::from_errno(rc as i32))?;
+    let src_pin = UserPinGuard::new(wire.nvlist_src() as usize, src_size);
+    let dst_pin = UserPinGuard::new(user_dst as usize, dst_cap);
     // The wire struct (the user's `arg`) is written back at the end; pin it
     // too so that write is fault-free. `arg` was already read once above
     // (line ~443) — that read is before any engine alloc and is legal; this
-    // pin makes the *final* write-back fault-free.
-    let wire_pin = UserPinGuard::new(arg, ZFS_CMD_T_SIZE)
-        .map_err(|rc| compat::err::from_errno(rc as i32))?;
+    // pin makes the *final* write-back fault-free. All three pins are
+    // best-effort (a failed pin leaves a 0 handle = no-op unpin, the copies
+    // then demand-page in the ioctl's process context, which is legal).
+    let wire_pin = UserPinGuard::new(arg, ZFS_CMD_T_SIZE);
 
     let mut src_buf = vec![0u8; src_size];
     if src_size > 0 {

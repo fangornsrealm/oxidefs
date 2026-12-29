@@ -382,6 +382,18 @@ fn ioctl_with_retry(
 
     let request = cmd.to_u32() as libc::c_ulong;
 
+    // Bounded retry: the kernel's grow-and-retry contract is that a
+    // too-small `zc_nvlist_dst` yields ENOMEM *and* a larger
+    // `zc_nvlist_dst_size` (the needed size). We cap the loop at 3
+    // iterations AND require the size to strictly increase, so a
+    // spurious ENOMEM (a pin failure, a transient fault, or a driver
+    // bug) cannot spin the process forever — the earlier unbounded
+    // `loop { … continue; }` on ENOMEM was the box-killer (22,024
+    // ioctls in 15 s, dmesg flood, the module wedged).
+    let max_retries = 3;
+    let mut retry = 0usize;
+    let mut last_size = zc.zc_nvlist_dst_size as usize;
+
     loop {
         let ret = unsafe { libc::ioctl(fd, request, &mut zc) };
         if ret == 0 {
@@ -409,12 +421,23 @@ fn ioctl_with_retry(
         }
 
         let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(-1);
-        if errno == libc::ENOMEM {
+        if errno == libc::ENOMEM && retry < max_retries {
             // Kernel set zc_nvlist_dst_size to the required size.
             let needed = zc.zc_nvlist_dst_size as usize;
+            if needed <= last_size {
+                // No growth: the kernel is not honouring the grow-and-retry
+                // contract (a spurious ENOMEM — a pin failure, a transient
+                // fault, or a driver bug). Do not loop; surface the error.
+                return Err(IoctlError::IoctlFailed {
+                    cmd: cmd.to_string(),
+                    errno,
+                });
+            }
             dst_buf.resize(needed, 0);
             zc.zc_nvlist_dst = dst_buf.as_ptr() as u64;
             zc.zc_nvlist_dst_size = needed as u64;
+            last_size = needed;
+            retry += 1;
             continue;
         }
 
