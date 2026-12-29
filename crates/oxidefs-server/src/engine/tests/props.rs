@@ -454,3 +454,62 @@ pub(super) fn get_mountpoint_formula() {
         "none"
     );
 }
+
+// -- G-1: the compressing-dataset mutating-verb round-trip --------------
+
+/// G-1 — end-to-end: `set compression=<codec>` → write a file → `Pool::open`
+/// reopen → read the file back byte-exact → the mutating verbs (snapshot,
+/// clone, destroy) all run on the compressed dataset (the P3.1 gate's
+/// allow-half, now covering every implemented codec). C's parity: the
+/// benchmark's `snapshot_s1` op on the `compression={zle,lzjb,gzip-*}`
+/// cells previously FAILed at this exact point ("cannot snapshot:
+/// operation not supported"); it now must PASS.
+#[test]
+pub(super) fn g1_compression_codecs_allow_mutating_verbs_after_reopen() {
+    let payload: Vec<u8> = (0..4096 * 8).map(|i| (i % 251) as u8).collect();
+    for name in ["lz4", "zle", "lzjb", "gzip-1", "gzip-6", "zstd"] {
+        let root = temp_root(&format!("eng_g1_{name}"));
+        let root = root.path();
+
+        // Create + set the compression (C `zfs set compression=<name>`).
+        {
+            let mut pool = Pool::create(root, "tank", VDEV_SIZE, TXG).expect("create pool");
+            pool.create_dataset("data", TXG).expect("create data");
+            pool.set_property(
+                "tank/data",
+                "compression",
+                DslPropValue::Str(name.into()),
+                TXG,
+            )
+            .expect("set compression");
+        }
+
+        // Write ZPL data under the compression property.
+        {
+            let mut zfs = zpl_create(root, "tank/data", VDEV_SIZE, TXG).expect("zpl format");
+            let f = zfs
+                .create(ZFS_ROOT_OBJECT, b"f", TXG, FIXED_NOW, 0, 0, 0o644)
+                .expect("create file");
+            zfs.write(f, 0, &payload, TXG, FIXED_NOW).expect("write");
+            zfs.fsync(f, TXG).expect("fsync");
+            zfs.sync(TXG).expect("sync (ZIL-clean)");
+        }
+
+        // Reopen (the production open seam evaluates the gate over the
+        // stored props) — the read-back must be byte-exact, and every
+        // mutating verb must run (the gate's allow-half).
+        let mut pool = Pool::open(root, "tank", TXG).expect("reopen");
+        {
+            let mut zfs = zpl_mount(root, "tank/data", TXG).expect("zpl remount");
+            let f = zfs.lookup(ZFS_ROOT_OBJECT, b"f", TXG).expect("lookup file");
+            let back = zfs.read(f, 0, payload.len() as u64, TXG).expect("read back");
+            assert_eq!(back, payload, "compression={name}: the read-back is byte-exact");
+        }
+        pool.snapshot("data", "s1", TXG)
+            .unwrap_or_else(|e| panic!("compression={name}: the snapshot must run: {e:?}"));
+        pool.clone("tank/data@s1", "tank/dataclone", TXG)
+            .unwrap_or_else(|e| panic!("compression={name}: the clone must run: {e:?}"));
+        pool.destroy_dataset("tank/dataclone", TXG, false, false)
+            .unwrap_or_else(|e| panic!("compression={name}: the destroy must run: {e:?}"));
+    }
+}

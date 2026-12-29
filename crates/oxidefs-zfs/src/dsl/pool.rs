@@ -187,11 +187,13 @@ impl ZioExecutor for DslExecutor {
 /// - [`Self::Modeled`] — the pool's active feature set and every dataset's
 ///   `dedup` / `encryption` / `compression` are inside OX's modeled set (the
 ///   fresh-pool active twelve + the `empty_bpobj` protocol + the
-///   `embedded_data` guards; `dedup` / `encryption` off; `compression`
-///   `off` / `lz4`) — the mutating verbs may proceed;
+///   `embedded_data` guards; `dedup` / `encryption` off; `compression` any
+///   implemented codec — `off`, `lz4`, `zle`, `lzjb`, `zstd`, `gzip-1..9`
+///   — per `ZioCompress::is_implemented`) — the mutating verbs may
+///   proceed;
 /// - [`Self::Refused`] — the pool carries state OX's free path cannot model
-///   (an unmodeled feature active, `dedup` / `encryption` on, another
-///   compression algorithm): the mutating verbs must refuse with
+///   (an unmodeled feature active, `dedup` / `encryption` on, an
+///   unimplemented compression spelling): the mutating verbs must refuse
 ///   [`Error::NotSupported`] (C's "not supported" class) rather than risk a
 ///   silent corruption (99.08 §0, meta-rule 3). The `reason` names the
 ///   first violation — the diagnostic the `ofs` / `opool` surface reports.

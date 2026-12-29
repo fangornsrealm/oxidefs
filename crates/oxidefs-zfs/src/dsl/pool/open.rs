@@ -1515,11 +1515,16 @@ impl DslPool {
 ///   fresh-pool active refcounts (the twelve) plus the `empty_bpobj`
 ///   protocol (C `bpobj_alloc_empty`'s refcount increments, 0 at create);
 /// - **dataset props** (every layout): `dedup` / `encryption` at their
-///   modeled `off` value and `compression` at `off` / `lz4` (the D3 lz4
-///   metadata is modeled, 99.04; the other algorithms are not). C stores
-///   these only in the dataset's props ZAP (the dnode bonus carries the ZAP
-///   id — `dd_props_zapobj` / `ds_props_obj`), so the loaded `DslProps`
-///   records are the authoritative state.
+///   modeled `off` value and `compression` at any codec the layer
+///   implements — `off`, `lz4`, `zle`, `lzjb`, `zstd`, and the `gzip-N`
+///   levels (G-1: the gate queries
+///   [`crate::compress::ZioCompress::from_name`] + `is_implemented`
+///   directly, so it tracks the codec layer and the two cannot drift;
+///   `on` / `inherit` / `empty` and the level-suffixed `gzip` / `zstd-N`
+///   spellings remain unmodeled). C stores these only in the dataset's
+///   props ZAP (the dnode bonus carries the ZAP id — `dd_props_zapobj` /
+///   `ds_props_obj`), so the loaded `DslProps` records are the
+///   authoritative state.
 ///
 /// A violation is not corrupting *open* — the gate only blocks the mutating
 /// verbs ([`DslPool::check_mutate_gate`]) — but any of them would rewrite
@@ -1611,13 +1616,22 @@ fn props_gate_reason(datasets: &BTreeMap<u64, Box<DslDataset>>) -> Option<String
             }
         }
         if let Some(rec) = ds.props.record("compression") {
-            let modeled = matches!(
-                &rec.value,
-                DslPropValue::Str(s) if s == "off" || s == "lz4"
-            ) || rec.value == DslPropValue::Int(0);
+            // G-1: the modeled set is exactly the codec layer's implemented
+            // set — `ZioCompress::is_implemented()` (Off, Lz4, Zle, Lzjb,
+            // Zstd, and every Gzip level) — so the gate and the codecs can
+            // never drift. `on` / `inherit` / `empty` and every
+            // `zstd-<level>` row are unmodeled and refuse as before.
+            let modeled = match &rec.value {
+                DslPropValue::Str(s) => match s.as_str() {
+                    "off" => true,
+                    _ => crate::compress::ZioCompress::from_name(s).is_some_and(|c| c.is_implemented()),
+                },
+                DslPropValue::Int(0) => true,
+                _ => false,
+            };
             if !modeled {
                 return Some(format!(
-                    "dataset {dsobj} ({}) has compression={:?} — only off/lz4 is modeled",
+                    "dataset {dsobj} ({}) has compression={:?} — only the implemented codecs (off, lz4, zle, lzjb, zstd, gzip-1..9) are modeled",
                     ds.name, rec.value
                 ));
             }

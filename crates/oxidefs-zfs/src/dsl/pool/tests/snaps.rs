@@ -555,3 +555,87 @@ pub(super) fn new_layout_snapshot_survives_reopen() {
 }
 
 // -- dataset `reservation` (C `dsl_dataset_set_reservation`) ---------
+
+
+// -- G-1: the mutate gate's compression allow-half ------------------------
+
+/// G-1 — the modeled-compression allow-half: a dataset whose stored
+/// `compression` is any codec `ZioCompress::is_implemented()` covers
+/// (`zle`, `lzjb`, `gzip-6`, `zstd` — plus the always-modeled `lz4` /
+/// `off`) keeps the gate OPEN (the mutating verbs run). The gate queries
+/// `ZioCompress::from_name` + `is_implemented` — the single source of
+/// truth the codec layer owns — so the two cannot drift.
+#[test]
+pub(super) fn gate_allows_every_implemented_compression_codec() {
+    use crate::compress::ZioCompress;
+    use crate::dsl::prop::prop_set;
+    for name in ["off", "lz4", "zle", "lzjb", "gzip-1", "gzip-6", "gzip-9", "zstd"] {
+        // The codec layer itself must agree: the gate's predicate is
+        // `from_name(name).is_implemented()` (or `off`), so if the codec
+        // says it is unimplemented, the gate would refuse — pin both at
+        // once so the two layers cannot drift apart.
+        assert!(
+            name == "off"
+                || ZioCompress::from_name(name)
+                    .is_some_and(|c| c.is_implemented()),
+            "the codec layer must implement {name} for the gate to allow it"
+        );
+
+        let mut pool = make_pool();
+        let dsobj = pool
+            .dataset_by_name("tank")
+            .expect("the root head")
+            .dsobj;
+        prop_set(
+            &mut pool,
+            dsobj,
+            "compression",
+            DslPropValue::Str(name.into()),
+            TXG,
+        )
+        .expect("set compression");
+        // The gate is evaluated at open over the stored props — the
+        // production seam (`open_impl`) — so re-evaluate it here the same
+        // way `DslPool::open` does after the stored record changed.
+        pool.mutate_gate = crate::dsl::pool::open::evaluate_mutate_gate(&pool, TXG);
+        pool.check_mutate_gate()
+            .unwrap_or_else(|e| panic!("gate must allow compression={name}: {e:?}"));
+        drop(pool);
+    }
+}
+
+/// G-1 — the refusal half stays intact: `on` / `inherit` (the
+/// `needs_transform` aliases) and the level-suffixed C-table spellings
+/// (`gzip`, `zstd-1`, `zstd-fast`) are outside the modeled set — the gate
+/// must keep refusing them (meta-rule 3: refuse, never corrupt) rather
+/// than widening past the implemented codecs.
+#[test]
+pub(super) fn gate_refuses_unmodeled_compression_spellings() {
+    use crate::compress::ZioCompress;
+    use crate::dsl::prop::prop_set;
+    for name in ["on", "inherit", "empty", "gzip", "zstd-1", "zstd-fast", "bogus"] {
+        assert!(
+            ZioCompress::from_name(name).is_none_or(|c| !c.is_implemented()),
+            "from_name({name}) must not be in the modeled set"
+        );
+        let mut pool = make_pool();
+        let dsobj = pool
+            .dataset_by_name("tank")
+            .expect("the root head")
+            .dsobj;
+        prop_set(
+            &mut pool,
+            dsobj,
+            "compression",
+            DslPropValue::Str(name.into()),
+            TXG,
+        )
+        .expect("set compression");
+        pool.mutate_gate = crate::dsl::pool::open::evaluate_mutate_gate(&pool, TXG);
+        assert!(
+            pool.check_mutate_gate().is_err(),
+            "compression={name} must keep the gate closed"
+        );
+        drop(pool);
+    }
+}

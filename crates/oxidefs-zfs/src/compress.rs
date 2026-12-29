@@ -210,6 +210,38 @@ impl ZioCompress {
         v < Self::FUNCTIONS
     }
 
+    /// Construct from an OpenZFS compression **name** (the inverse of
+    /// [`Self::name`]): the C `zfs_prop` `compress_table` string form
+    /// (`off`, `lz4`, `zle`, `lzjb`, `gzip-1`…`gzip-9`, `zstd`, …).
+    ///
+    /// The plain names only — the level-suffixed rows (`gzip`, `zstd-N`,
+    /// `zstd-fast…`) are the C table's extended spellings and are not
+    /// accepted here (the gate's modeled set is the plain names plus
+    /// `off`/`lz4`). Returns `None` for any unrecognized name.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "inherit" => Some(ZioCompress::Inherit),
+            "on" => Some(ZioCompress::On),
+            "off" => Some(ZioCompress::Off),
+            "lzjb" => Some(ZioCompress::Lzjb),
+            "empty" => Some(ZioCompress::Empty),
+            "gzip-1" => Some(ZioCompress::Gzip1),
+            "gzip-2" => Some(ZioCompress::Gzip2),
+            "gzip-3" => Some(ZioCompress::Gzip3),
+            "gzip-4" => Some(ZioCompress::Gzip4),
+            "gzip-5" => Some(ZioCompress::Gzip5),
+            "gzip-6" => Some(ZioCompress::Gzip6),
+            "gzip-7" => Some(ZioCompress::Gzip8),
+            "gzip-8" => Some(ZioCompress::Gzip9),
+            "gzip-9" => Some(ZioCompress::Gzip10),
+            "zle" => Some(ZioCompress::Zle),
+            "lz4" => Some(ZioCompress::Lz4),
+            "zstd" => Some(ZioCompress::Zstd),
+            _ => None,
+        }
+    }
+
     /// Returns `true` if this compression option requires a transform (i.e.
     /// it is not the no-op `Off`).
     #[must_use]
