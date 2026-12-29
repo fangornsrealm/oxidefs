@@ -111,8 +111,10 @@ fn fs_mount(dataset: &str) -> oxidefs_server::engine::ZplMount {
 
 /// The dataset's raw root key from the environment (`OFS_DATASET_KEY`,
 /// hex-encoded), when supplied (encrypted datasets — the MVP's key
-/// delivery, C `zfs create -o encryption=...`).
-fn env_root_key() -> Option<Vec<u8>> {
+/// delivery, C `zfs create -o encryption=...`). Shared by the `fs` I/O
+/// surface and the `send` / `send -t` verbs (the encrypted source's own
+/// reads decrypt against this registration).
+pub fn env_root_key() -> Option<Vec<u8>> {
     let hex = std::env::var("OFS_DATASET_KEY").ok()?.trim().to_string();
     if hex.is_empty() {
         return None;

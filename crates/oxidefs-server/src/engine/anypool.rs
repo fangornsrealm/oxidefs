@@ -333,12 +333,16 @@ impl AnyPool {
         fd: u64,
         raw: bool,
         resumable: bool,
+        root_key: Option<&[u8]>,
     ) -> OxideResult<Io> {
         match self {
             Self::Engine(pool) => pool.send(name, from, txg, io, fd, raw, resumable),
-            // The CLI has no key surface (C `zfs loadkey`); a keyed
-            // dataset's send fails inside the backend with the key error.
-            Self::Spa(pool) => pool.send(name, from, txg, io, fd, raw, resumable, None),
+            // G-2: the SPA backend keys an encrypted source from the
+            // caller's raw root key (the CLI's `OFS_DATASET_KEY`) — the
+            // send's own reads decrypt against that registration.
+            Self::Spa(pool) => {
+                pool.send(name, from, txg, io, fd, raw, resumable, root_key)
+            }
         }
     }
 
@@ -355,10 +359,15 @@ impl AnyPool {
         io: Io,
         fd: u64,
         raw: bool,
+        root_key: Option<&[u8]>,
     ) -> OxideResult<Io> {
         match self {
             Self::Engine(pool) => pool.send_resume(token, txg, io, fd, raw),
-            Self::Spa(pool) => pool.send_resume(token, txg, io, fd, raw, None),
+            // G-2: key the encrypted resume source from the caller's root
+            // key (the CLI's `OFS_DATASET_KEY`).
+            Self::Spa(pool) => {
+                pool.send_resume(token, txg, io, fd, raw, root_key)
+            }
         }
     }
 

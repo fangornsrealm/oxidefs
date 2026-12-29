@@ -327,14 +327,43 @@ pub fn zpl_register_in_pool_key(
     root_key: Option<&[u8]>,
 ) -> OxideResult<()> {
     let dsl = pool.spa.dsl();
-    if let Some(keydata) = dataset_keydata(dsl, name) {
+    // G-2: the key is per-**encryption root** (C `dsl_crypt.c`'s keyring),
+    // not per dataset record. The head owns the key bundle (its `keydata`
+    // property); every snapshot / clone of the head shares it, yet each
+    // has its own `dsobj` (its own data-objset, the `zb_objset` the ARC
+    // transform keys off — `arc.dataset_key(dsobj)`). Registering under
+    // the mounted `dsobj` alone (the pre-G-2 behavior) left a snapshot /
+    // clone mount with no key, so its encrypted block read failed with an
+    // I/O error ("encrypted block for unregistered dataset"). Register
+    // under the mounted dsobj *and* the head's — the two dsobjs a read of
+    // this dataset family can resolve an encrypted block against (the
+    // head's objset holds the shared blocks, the member's own holds its
+    // materialized / COW'd blocks). The bundle is sourced from the **head**
+    // (the encryption root — the only record that carries `keydata`),
+    // never the pool.
+    //
+    // The head is discriminated by its `keydata`, NOT by `dd_origin_obj`:
+    // in a C-style pool a plain head carries a spurious `dd_origin_obj`
+    // (the pool's `$ORIGIN@$ORIGIN` bootstrap record), so `dd_origin != 0`
+    // is not a clone-ness test — using it mis-resolved the head's own key
+    // source to that origin (which has no `keydata`), so the key was never
+    // registered and the "encrypted" dataset was written and read as
+    // plaintext. `keydata` is the reliable marker: the head has it, and a
+    // snapshot / clone never does.
+    let head_name = encryption_head_name(dsl, dsobj, name).unwrap_or_else(|| name.to_string());
+    let head_dsobj = dsl.dataset_by_name(&head_name).map(|d| d.dsobj).unwrap_or(dsobj);
+    let mut scope = std::collections::BTreeSet::new();
+    scope.insert(dsobj);
+    scope.insert(head_dsobj);
+    let source = head_name.clone();
+    let (crypt, master, salt) = if let Some(keydata) = dataset_keydata(dsl, &source) {
         // OX's own `keydata` property (a hex-encoded wrapped bundle —
         // the dataset was created with `OFS_DATASET_KEY`).
         let root_key = root_key.ok_or(Error::InvalidArgument)?;
         let dk = oxidefs_zfs::crypt::DatasetKey::decode_hex(&keydata)?;
         let (crypt, master) = dk.unlock(root_key)?;
-        dsl.register_dataset_key(dsobj, crypt, master, dk.salt);
-    } else if let Some((crypt, master, salt)) = dsl.c_dataset_key(name, root_key, txg)? {
+        (crypt, master, dk.salt)
+    } else if let Some((crypt, master, salt)) = dsl.c_dataset_key(&source, root_key, txg)? {
         // The C **CKO** read path (C `dsl_crypt.c` / `zio_crypt.c`): a
         // C-built pool stores the dataset's wrapped keydata in a
         // standalone MOS ZAP named by the dsl_dir's
@@ -342,9 +371,46 @@ pub fn zpl_register_in_pool_key(
         // bytes — the AES core is always AES-256) unwraps the CKO's
         // wrapped master keydata. `None` (no error) means the dataset
         // is not C-encrypted and `root_key` is ignored.
-        dsl.register_dataset_key(dsobj, crypt, master, salt);
+        (crypt, master, salt)
+    } else {
+        // The source dataset is not encrypted (no `keydata` + no CKO):
+        // nothing to register.
+        return Ok(());
+    };
+    for obj in &scope {
+        dsl.register_dataset_key(*obj, crypt, master.clone(), salt);
     }
     Ok(())
+}
+
+/// The **encryption head** name for a dataset in the key ring: the head
+/// that owns the `keydata` property. A snapshot's head is the snapshot
+/// name's `pool/head` prefix; a clone's head is the head of its origin
+/// snapshot (the clone's `dd_origin_obj` points to the snapshot's dsobj,
+/// whose name is `pool/head@tag`); a plain head is its own name.
+fn encryption_head_name(dsl: &oxidefs_zfs::DslPool, dsobj: u64, name: &str) -> Option<String> {
+    if let Some((head, _tag)) = name.rsplit_once('@') {
+        return Some(head.to_string());
+    }
+    // Not a snapshot: either a plain head or a clone. `is_clone_dataset`
+    // (NOT a raw `dd_origin_obj != 0`) is the clone test — in a C-style
+    // pool a plain head carries a spurious `dd_origin_obj` (the pool's
+    // `$ORIGIN@$ORIGIN` bootstrap record, `dp_origin_snap`), and
+    // `is_clone_dataset` excludes exactly that, so a fresh head is
+    // correctly *not* a clone. A genuine clone's origin is a snapshot
+    // (`pool/head@tag`); its head is the `pool/head` part of that name.
+    if dsl.is_clone_dataset(dsobj) {
+        if let Some(ds) = dsl.dataset(dsobj) {
+            let origin = ds.dd.dd_origin_obj;
+            if let Some(snap) = dsl.dataset(origin) {
+                if let Some((head, _tag)) = snap.name.rsplit_once('@') {
+                    return Some(head.to_string());
+                }
+            }
+        }
+    }
+    // A plain head: its own name (it carries its own `keydata`).
+    Some(name.to_string())
 }
 
 /// The dataset's persisted key bundle (its `keydata` property value), when

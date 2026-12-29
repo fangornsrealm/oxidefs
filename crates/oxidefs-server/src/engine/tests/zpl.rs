@@ -734,6 +734,147 @@ pub(super) fn encrypted_dataset_roundtrip_and_key_gating() {
     );
 }
 
+/// G-2: the mutating verbs (snapshot / clone / destroy) work on an
+/// **encrypted** dataset (the mutate gate no longer refuses a non-`off`
+/// `encryption`), and a snapshot / clone — each with its own `dsobj`
+/// (its own data-objset) — still reads the head's ciphertext correctly:
+/// the key is registered under the head, the snapshot, and the clone
+/// (the whole key ring), so the ARC transform finds it for whichever
+/// `dsobj` a read resolves against. Verified byte-exact after re-open.
+#[test]
+pub(super) fn encrypted_dataset_snapshot_clone_verbs_and_key_ring() {
+    use oxidefs_kernel::fdio::MemFdIo;
+    const FD: u64 = 7;
+    let root = temp_root("eng_zpl_crypt_verbs");
+    let root = root.path();
+    let dev = root.join("tank.vdev");
+    {
+        let f = fs::File::create(&dev).expect("create the vdev file");
+        f.set_len(64 << 20).expect("size the vdev");
+    }
+    let root_key: [u8; 32] = [0x9b; 32];
+    SpaPool::create(root, "tank", &[dev.clone()]).expect("create the C pool");
+    let data: Vec<u8> = (0u32..2048).map(|i| (i.wrapping_mul(73) % 251) as u8).collect();
+
+    // Create the encrypted head + write a file (the key ring's root).
+    {
+        let mut pool = SpaPool::open(root, "tank").expect("open the pool");
+        pool.spa
+            .create_dataset_crypt("secret", ZioCrypt::Aes256Gcm, &root_key, &crate::spa_engine::RealTime)
+            .expect("create the encrypted dataset");
+        pool.sync().expect("commit the dataset");
+    }
+    {
+        let mut mount = zpl_mount_in_pool_keyed(root, "tank/secret", TXG, Some(&root_key))
+            .expect("mount the head with the key");
+        let root_zoid = mount.root();
+        let zoid = mount.create(root_zoid, b"f", TXG, FIXED_NOW, 0, 0, 0o644).expect("create");
+        mount.write(zoid, 0, &data, TXG, FIXED_NOW).expect("write");
+        mount.commit().expect("commit");
+    }
+
+    // The mutating verbs succeed (pre-G-2 these were `NotSupported` — the
+    // gate refused a non-`off` `encryption`).
+    {
+        let mut pool = SpaPool::open(root, "tank").expect("open the pool");
+        pool.spa
+            .snapshot("tank/secret", "s1", &crate::spa_engine::RealTime)
+            .expect("snapshot the encrypted head (gate lifted)");
+        pool.spa
+            .clone("tank/secret@s1", "tank/cl", &crate::spa_engine::RealTime)
+            .expect("clone the encrypted head (gate lifted)");
+        pool.sync().expect("commit the verbs");
+    }
+
+    // Each member of the key ring reads the same plaintext byte-exact
+    // (head, snapshot, clone — distinct dsobjs, one shared key).
+    for name in ["tank/secret", "tank/secret@s1", "tank/cl"] {
+        let mount = zpl_mount_in_pool_keyed(root, name, TXG, Some(&root_key))
+            .unwrap_or_else(|e| panic!("mount {name} with the key: {e:?}"));
+        let zoid = mount.lookup(mount.root(), b"f", TXG).expect("lookup the file");
+        assert_eq!(
+            mount.read(zoid, 0, data.len() as u64, TXG).expect("read"),
+            data,
+            "{name} reads back the plaintext"
+        );
+        drop(mount);
+    }
+
+    // Without the key, the snapshot read is refused (not silently
+    // plaintext, not corrupt): the keyring is keyed, so an unkeyed mount
+    // of an encrypted dataset is an error.
+    assert!(
+        zpl_mount_in_pool_keyed(root, "tank/secret@s1", TXG, None).is_err(),
+        "an encrypted snapshot with no key is refused"
+    );
+
+    // Send the snapshot (keyed) → the stream is non-empty; receive it into
+    // a fresh dataset → it reads back byte-exact with the key.
+    let stream = {
+        let mut pool = SpaPool::open(root, "tank").expect("open the pool");
+        let io = MemFdIo::new();
+        io.register(FD, Vec::new());
+        let io = pool
+            .send(
+                "tank/secret@s1",
+                None,
+                TXG,
+                io,
+                FD,
+                false,
+                false,
+                Some(&root_key),
+            )
+            .expect("send the encrypted snapshot (keyed)");
+        io.written(FD)
+    };
+    assert!(!stream.is_empty(), "the send stream is non-empty");
+    {
+        let mut pool = SpaPool::open(root, "tank").expect("open the pool");
+        let io = MemFdIo::new();
+        io.register(FD, stream);
+        let state = pool
+            .receive("tank/copy", 0, TXG, io, FD, false, false)
+            .expect("receive into a fresh dataset");
+        assert!(matches!(state, ReceiveOutcome::Completed));
+    }
+    let mount = zpl_mount_in_pool_keyed(root, "tank/copy", TXG, Some(&root_key))
+        .expect("mount the received dataset with the key");
+    let zoid = mount.lookup(mount.root(), b"f", TXG).expect("lookup the file");
+    assert_eq!(
+        mount.read(zoid, 0, data.len() as u64, TXG).expect("read the received file"),
+        data,
+        "the received dataset reads back the plaintext"
+    );
+    drop(mount);
+
+    // Destroy the clone + snapshot (gate lifted) — the head must survive
+    // with its data intact (refuse-never-corrupt: the verbs are real, the
+    // shared blocks are birth-gated so the head's bytes are untouched).
+    {
+        let mut pool = SpaPool::open(root, "tank").expect("open the pool");
+        pool.spa
+            .destroy_dataset("tank/cl", false, false)
+            .expect("destroy the clone (gate lifted)");
+        pool.sync().expect("sync after the clone destroy");
+    }
+    {
+        let mut pool = SpaPool::open(root, "tank").expect("open the pool");
+        pool.spa
+            .destroy_dataset("tank/secret@s1", false, false)
+            .expect("destroy the snapshot (gate lifted)");
+        pool.sync().expect("sync after the snapshot destroy");
+    }
+    let mount = zpl_mount_in_pool_keyed(root, "tank/secret", TXG, Some(&root_key))
+        .expect("remount the head after the snapshot / clone destroys");
+    let zoid = mount.lookup(mount.root(), b"f", TXG).expect("lookup the file");
+    assert_eq!(
+        mount.read(zoid, 0, data.len() as u64, TXG).expect("read"),
+        data,
+        "the head is intact after its snapshot / clone are destroyed"
+    );
+}
+
 /// The B→A (separate-vdev engine) branch: `Pool::create_dataset_crypt`
 /// persists the key bundle + props, rejects a mis-sized root key and a
 /// non-cipher option, and the bundle unwraps under the right key (not a

@@ -75,7 +75,8 @@ fn send_engine(
             }
         };
         let (_file, fd) = open_output(output);
-        match pool.send_resume(&token, Txg::MINIMUM, RawFdIo::new(), fd, raw) {
+        let key = crate::fs::env_root_key();
+        match pool.send_resume(&token, Txg::MINIMUM, RawFdIo::new(), fd, raw, key.as_deref()) {
             Ok(_) => {
                 // C `zfs send -t`: silent on success.
             }
@@ -124,6 +125,10 @@ fn send_engine(
     // C `zfs send -i`); resumable when `--resumable` (the receive-side
     // state tracker — what a `receive -s` needs); the backend
     // mounts the dataset first (ZIL-clean — the send precondition).
+    // G-2: an encrypted source is keyed from `OFS_DATASET_KEY` — the
+    // backend's own reads decrypt against that registration (C `zfs send`
+    // of an encrypted dataset needs the keyring loaded).
+    let key = crate::fs::env_root_key();
     match pool.send(
         dataset,
         from,
@@ -132,6 +137,7 @@ fn send_engine(
         fd,
         raw,
         resumable,
+        key.as_deref(),
     ) {
         Ok(_) => {
             // C `zfs send`: silent on success.

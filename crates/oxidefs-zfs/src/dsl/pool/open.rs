@@ -1514,8 +1514,10 @@ impl DslPool {
 ///   **active** (refcount > 0) only while it is in OX's modeled set — the
 ///   fresh-pool active refcounts (the twelve) plus the `empty_bpobj`
 ///   protocol (C `bpobj_alloc_empty`'s refcount increments, 0 at create);
-/// - **dataset props** (every layout): `dedup` / `encryption` at their
-///   modeled `off` value and `compression` at any codec the layer
+/// - **dataset props** (every layout): `dedup` at its modeled `off` value,
+///   `encryption` at any cipher the layer implements (G-2: no longer
+///   gated — the ARC key registry + free path are modeled), and
+///   `compression` at any codec the layer
 ///   implements — `off`, `lz4`, `zle`, `lzjb`, `zstd`, and the `gzip-N`
 ///   levels (G-1: the gate queries
 ///   [`crate::compress::ZioCompress::from_name`] + `is_implemented`
@@ -1593,8 +1595,9 @@ fn feature_gate_reason(pool: &DslPool, txg: Txg) -> Option<String> {
     None
 }
 
-/// The gate's dataset-props half: the first `dedup` / `encryption` /
-/// `compression` violation, or `None`. The values are the stored records as
+/// The gate's dataset-props half: the first `dedup` / `compression`
+/// violation, or `None` (`encryption` is no longer gated — G-2). The
+/// values are the stored records as
 /// loaded by `c_props_zap_entry` (C's props-ZAP shapes: a string property
 /// its NUL-stripped C string, an integer property its u64).
 fn props_gate_reason(datasets: &BTreeMap<u64, Box<DslDataset>>) -> Option<String> {
@@ -1607,14 +1610,17 @@ fn props_gate_reason(datasets: &BTreeMap<u64, Box<DslDataset>>) -> Option<String
                 ));
             }
         }
-        if let Some(rec) = ds.props.record("encryption") {
-            if !gate_is_off(&rec.value) {
-                return Some(format!(
-                    "dataset {dsobj} ({}) has encryption={:?} (not off) — OX's free path cannot model it",
-                    ds.name, rec.value
-                ));
-            }
-        }
+        // G-2: `encryption` is no longer a gate violation — the codec layer
+        // implements every cipher (`ZioCrypt::is_implemented`), and the
+        // data path (the ARC key registry, `zpl_mount_c`, the snapshot/
+        // clone/destroy free path) is fully modeled. A dataset whose
+        // `encryption` is not `off` carries either an OX `keydata` bundle
+        // (the `create_dataset_crypt` path) or a C **CKO** ZAP (the A→B
+        // import path); both are keyed against the ARC registry before any
+        // data-plane read, and the free path releases space by blkptr —
+        // the same as the unencrypted path — so lifting the check is safe
+        // (verified end-to-end by `encrypted_dataset_roundtrip_and_key_
+        // gating` and the G-2 gate tests).
         if let Some(rec) = ds.props.record("compression") {
             // G-1: the modeled set is exactly the codec layer's implemented
             // set — `ZioCompress::is_implemented()` (Off, Lz4, Zle, Lzjb,
