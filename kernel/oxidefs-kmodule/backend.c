@@ -1847,6 +1847,20 @@ static inline unsigned long ox_task_stack_top(void)
 	return (unsigned long)task_stack_page(current) + THREAD_SIZE;
 }
 
+/* Bytes of the current task's stack actually in use, given its RSP.
+ *
+ * x86-64 kernel stacks grow *down* from the top, so the used span is
+ * `stack_top - rsp` (a small positive number), **not** `rsp - stack_top`.
+ * The earlier `rsp - stack_top` order wrapped to 2^64 - used (the
+ * "…18014398509481983/16 KiB used" log that made a healthy 560-byte frame
+ * look like a stack overflow). The sentinel below is the ground truth; this
+ * is the human-readable figure that must agree with it. */
+static inline unsigned long ox_stack_used(unsigned long rsp)
+{
+	unsigned long top = ox_task_stack_top();
+	return (rsp <= top) ? (top - rsp) : (rsp - top);
+}
+
 /* Check the sentinel: return 0 if intact, -1 if corrupted. */
 static inline int ox_check_sentinel(u8 *sentinel, size_t len)
 {
@@ -1873,7 +1887,7 @@ static void ox_deep_work_fn(struct work_struct *work)
 	/* ── Diagnostic: capture RSP at entry (the deep kworker's stack) ── */
 	unsigned long rsp_entry = ox_kworker_rsp();
 	unsigned long stack_top = ox_task_stack_top();
-	unsigned long delta_entry = rsp_entry - stack_top;
+	unsigned long delta_entry = ox_stack_used(rsp_entry);
 
 	/* ── Diagnostic: sentinel (64 bytes of 0xA5) ── */
 	u8 sentinel[64];
@@ -1895,7 +1909,7 @@ static void ox_deep_work_fn(struct work_struct *work)
 
 	/* ── Diagnostic: capture RSP at exit ── */
 	unsigned long rsp_exit = ox_kworker_rsp();
-	unsigned long delta_exit = rsp_exit - stack_top;
+	unsigned long delta_exit = ox_stack_used(rsp_exit);
 
 	/* ── Diagnostic: check sentinel ── */
 	int sentinel_rc = ox_check_sentinel(sentinel, sizeof(sentinel));
@@ -2001,6 +2015,102 @@ void oxidefs_deep_workqueue_destroy(void)
 	}
 }
 
+/* ─────────────────────────────────────────────────────────────────────
+ * 15.18 sync worker pool (the C ZFS `dp_sync_taskq` equivalent).
+ *
+ * The Linux counterpart of the FreeBSD `ox_sync_tq` seam (e88de5c7),
+ * which this module previously lacked — the Rust side (the
+ * `oxidefs_run_sync` / `oxidefs_sync_workqueue_destroy` FFI imports in
+ * `oxidefs-kernel/src/deep.rs`, the `run_sync_raw` call in
+ * `oxidefs-zfs/src/spa/sync.rs`) exists, but the C symbols below are
+ * what modpost resolves them against.
+ *
+ * A *separate* workqueue (not the deep one, not the dispatcher's):
+ *  1. `Spa::sync` may dispatch a nested `Zio::execute` onto the deep
+ *     pool from the sync worker — if sync work ran on the deep pool it
+ *     would be a same-wq nested dispatch (head-of-line stall when all
+ *     deep slots are busy);
+ *  2. the deep pool's `max_active=16` slots would be partially
+ *     occupied by long sync runs, throttling the zio fan-out;
+ *  3. unload ordering: the sync pool must drain *before* the deep pool
+ *     (a sync worker may be in a cross-pool wait on the deep pool), so
+ *     the two teardowns are independent and the order is explicit.
+ *
+ * 1 worker (`alloc_workqueue("oxidefs_sync", WQ_UNBOUND, 1)`): the sync
+ * body is serialized per pool by the engine's own invariants (the 15.18
+ * R4 no-lock seam), so the FreeBSD pool's `OX_SYNC_NWORKERS=1` carries
+ * over unchanged.
+ * ───────────────────────────────────────────────────────────────────── */
+static struct workqueue_struct *ox_sync_wq;	/* the sync workqueue (15.18) */
+
+/**
+ * oxidefs_run_sync - run the sync-work trampoline on the sync worker.
+ * @fn: the Rust sync-work trampoline (a named fn, no captures — R6).
+ * @arg: the heap-resident context the trampoline reconstructs its
+ *       `&mut Spa` / `&dyn TimeSource` from (a `Box<SyncArgs>`).
+ *
+ * Same semantics as `oxidefs_run_deep` (300 s bounded wait; on timeout
+ * leak `dw` + return `-EIO`, the box survives), dispatching on the sync
+ * pool. The caller's stack only pays the dispatch + wait frame, not for
+ * the callee chain (`DslPool::sync → write_dataset → DslExecutor →
+ * Objset/Dnode → ArcCache`).
+ */
+long oxidefs_run_sync(oxidefs_deep_fn fn, void *arg)
+{
+	struct ox_deep_work *dw;
+	long ret;
+
+	if (!ox_sync_wq) {
+		ox_sync_wq = alloc_workqueue("oxidefs_sync", WQ_UNBOUND, 1);
+	}
+	if (!ox_sync_wq)
+		return -12;	/* -ENOMEM */
+
+	dw = kmalloc(sizeof(*dw), GFP_KERNEL);
+	if (!dw)
+		return -12;	/* -ENOMEM */
+
+	INIT_WORK(&dw->work, ox_deep_work_fn);
+	dw->fn = fn;
+	dw->arg = arg;
+	dw->result = 0;
+	init_completion(&dw->done);
+
+	queue_work(ox_sync_wq, &dw->work);
+	{
+		/* 300 s (same as the deep seam): a slow sync of a large pool
+		 * can exceed 30 s; the timeout is a wedge detector, not an
+		 * SLA. On timeout: leak `dw`, return -EIO, the box survives. */
+		unsigned long ret_wait = wait_for_completion_timeout(&dw->done, msecs_to_jiffies(300 * 1000));
+		if (ret_wait == 0) {
+			pr_err("oxidefs: FATAL — sync dispatch timed out after 300 s (worker parked / dead); returning -EIO (dw leaked, box survives)\n");
+			dump_stack();
+			return -5;	/* -EIO */
+		}
+	}
+
+	ret = dw->result;
+	kfree(dw);
+	return ret;
+}
+
+/**
+ * oxidefs_sync_workqueue_destroy - destroy the sync workqueue (at rmmod).
+ *
+ * Must run *before* `oxidefs_deep_workqueue_destroy`: a sync worker may
+ * be in a cross-pool wait on the deep pool's `Zio::execute`, so the sync
+ * workers must drain first. `flush_workqueue` then
+ * `destroy_workqueue` (the 15.17 pattern; no UAF on unload, R3).
+ */
+void oxidefs_sync_workqueue_destroy(void)
+{
+	if (ox_sync_wq) {
+		flush_workqueue(ox_sync_wq);
+		destroy_workqueue(ox_sync_wq);
+		ox_sync_wq = NULL;
+	}
+}
+
 /* The work-item handler: runs on a kworker (a fresh task stack). Calls the
  * Rust `dispatch` function and completes. */
 static void ox_engine_work_fn(struct work_struct *work)
@@ -2010,7 +2120,7 @@ static void ox_engine_work_fn(struct work_struct *work)
 	/* ── Diagnostic: capture RSP at entry ── */
 	unsigned long rsp_entry = ox_kworker_rsp();
 	unsigned long stack_top = ox_task_stack_top();
-	unsigned long delta_entry = rsp_entry - stack_top;
+	unsigned long delta_entry = ox_stack_used(rsp_entry);
 
 	/* ── Diagnostic: sentinel (64 bytes of 0xA5) ── */
 	u8 sentinel[64];
@@ -2024,7 +2134,7 @@ static void ox_engine_work_fn(struct work_struct *work)
 
 	/* ── Diagnostic: capture RSP at exit ── */
 	unsigned long rsp_exit = ox_kworker_rsp();
-	unsigned long delta_exit = rsp_exit - stack_top;
+	unsigned long delta_exit = ox_stack_used(rsp_exit);
 
 	/* ── Diagnostic: check sentinel ── */
 	int sentinel_rc = ox_check_sentinel(sentinel, sizeof(sentinel));

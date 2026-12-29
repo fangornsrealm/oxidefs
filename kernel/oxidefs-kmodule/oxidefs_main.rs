@@ -153,6 +153,12 @@ extern "C" {
     /// *before* the ctx / backend drop (see `EngineFree::drop`). Defined
     /// in backend.c (the C `oxidefs_deep_workqueue_destroy`).
     fn oxidefs_deep_workqueue_destroy();
+    /// 15.18: destroy the **sync** engine workqueue (at `rmmod`), the
+    /// Linux counterpart of the FreeBSD `ox_sync_tq` seam. Must run
+    /// *before* `oxidefs_deep_workqueue_destroy` (a sync worker may be in a
+    /// cross-pool wait on the deep pool's `Zio::execute`). Defined in
+    /// backend.c (the C `oxidefs_sync_workqueue_destroy`).
+    fn oxidefs_sync_workqueue_destroy();
     /// 15.17: mark the module as unloading (at `rmmod`, called first in
     /// `EngineFree::drop`). From this moment the OOM handler's wait loop
     /// (Rust) can break out and diverge, so `rmmod` is no longer wedged
@@ -851,9 +857,19 @@ impl Drop for EngineFree {
             oxidefs_engine_workqueue_destroy();
             oxlog!(info, "unload: 15.17 — engine workqueue destroyed\n");
 
-            // 15.18: destroy the second (deep) workqueue, *before* the ctx /
-            // backend are dropped (an in-flight deep trampoline may still be
-            // touching the pool / devices). See the order note above (step 3).
+            // 15.18: destroy the sync workqueue *first* (a sync worker may
+            // be in a cross-pool wait on the deep pool's Zio::execute, so the
+            // sync workers must drain before the deep pool goes), then the
+            // deep workqueue, both *before* the ctx / backend are dropped
+            // (an in-flight trampoline may still be touching the pool /
+            // devices). See the order note above (step 3).
+            oxlog!(
+                info,
+                "unload: 15.18 — destroying sync engine workqueue (flush + destroy)\n"
+            );
+            oxidefs_sync_workqueue_destroy();
+            oxlog!(info, "unload: 15.18 — sync engine workqueue destroyed\n");
+
             oxlog!(
                 info,
                 "unload: 15.18 — destroying deep engine workqueue (flush + destroy)\n"
