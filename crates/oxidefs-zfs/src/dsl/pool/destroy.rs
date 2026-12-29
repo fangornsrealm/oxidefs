@@ -570,7 +570,19 @@ impl DslPool {
             }
             if let Some(off) = offs.root {
                 if freed.insert(off) {
-                    self.sb.free_block(0, off, OBJSET_PHYS_SIZE_V3 as u64)?;
+                    // Free at the root's **stored** size (its blkptr `psize`),
+                    // not the logical `OBJSET_PHYS_SIZE_V3`: the root is
+                    // created LZ4-compressed (C `zio_write_compress` reserves
+                    // the *stored* size — `psize_to_asize(stored)`), so
+                    // freeing at the logical 4096 over-charges
+                    // `psize_to_asize(4096) − psize_to_asize(stored)` draid
+                    // rows, marking rows that still hold live blocks as FREE.
+                    // Those rows get re-allocated and overwrite the root
+                    // (surfacing as the next read's `BadChecksum`). An
+                    // in-place rewrite re-compresses the root, so `psize` is
+                    // always the current stored size — the exact charge.
+                    let root_psize = root_bp.psize.max(1);
+                    self.sb.free_block(0, off, root_psize)?;
                 }
             }
             // The charged reservations the reuse guards withheld (the `None`
@@ -585,7 +597,14 @@ impl DslPool {
             // already freed above.
             for (off, asize) in &offs.charged {
                 if freed.insert(*off) {
-                    self.sb.free_block(0, *off, *asize)?;
+                    // The `charged` entry carries the DVA's `asize` — the
+                    // *already-scaled* reservation (`psize_to_asize(stored)`).
+                    // Free it at that exact asize; running `psize_to_asize`
+                    // over it again (via `free_block`) double-scales
+                    // (`psize_to_asize²(stored)`), over-returning rows that
+                    // still hold live blocks — the draid1 tiny-shape
+                    // promote/destroy clobber.
+                    self.sb.free_block_asize(0, *off, *asize)?;
                 }
             }
         }

@@ -2052,7 +2052,12 @@ impl DslPool {
             let off = (slot as usize) * DNODE_MIN_SIZE;
             block.splice(off..off + DNODE_MIN_SIZE, dn.to_bytes().iter().copied());
             let stored = lz4_stored_size(&block).unwrap_or(block.len()) as u64;
-            if stored > self.sb.reserved_bytes(bp_arr.blk_dva[0].asize) {
+            // DRAID: the physical write of a `stored`-byte block spans
+            // `psize_to_asize(stored)` bytes (whole rows), larger than `stored`.
+            // Bound the **physical** footprint against the reserved rows, not
+            // just the stored size — otherwise an in-place rewrite spills into
+            // the next row and clobbers a live allocation there.
+            if self.sb.psize_to_asize(stored) > bp_arr.blk_dva[0].asize {
                 self.sb
                     .cow_c_view(MOS_OBJSET_ID, obj, &dn.to_bytes(), txg, &self.exec)?;
             } else {
@@ -2431,7 +2436,11 @@ impl DslPool {
             let off = (slot as usize) * DNODE_MIN_SIZE;
             block.splice(off..off + DNODE_MIN_SIZE, dn.to_bytes().iter().copied());
             let stored = lz4_stored_size(&block).unwrap_or(block.len()) as u64;
-            if stored > self.sb.reserved_bytes(bp_arr.blk_dva[0].asize) {
+            // DRAID: bound the **physical** row footprint of the write
+            // (`psize_to_asize(stored)`) against the reserved rows — not just
+            // the stored size — or the in-place rewrite spills into the next
+            // row and clobbers a live allocation there.
+            if self.sb.psize_to_asize(stored) > bp_arr.blk_dva[0].asize {
                 self.sb
                     .cow_c_view(MOS_OBJSET_ID, dsobj, &dn.to_bytes(), txg, &self.exec)?;
             } else {

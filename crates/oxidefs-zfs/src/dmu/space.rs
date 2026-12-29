@@ -735,6 +735,17 @@ impl DmuSuperblock {
             self.psize_to_asize(size)
         );
         let asize = self.psize_to_asize(size);
+        self.free_block_asize(vdev, offset, asize)
+    }
+
+    /// Free a reservation of `asize` **bytes** at `offset` (vdev) — `asize`
+    /// is the already-scaled reservation (the DVA's `asize`, `psize_to_asize`
+    /// applied once), NOT a psize to scale again. The [`Self::free_block`]
+    /// inverse for a caller that already holds the exact charge: re-running
+    /// `psize_to_asize` over it double-scales (frees `psize_to_asize²(stored)`)
+    /// and over-returns rows that still hold live blocks — the draid1
+    /// tiny-shape promote/destroy clobber (`oxide-draid1-tiny-promote-destroy`).
+    pub fn free_block_asize(&mut self, vdev: u64, offset: u64, asize: u64) -> OxideResult<()> {
         if let Some(space) = &self.c_space {
             space.free(vdev, offset, asize)
         } else {

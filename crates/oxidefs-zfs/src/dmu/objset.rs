@@ -1982,7 +1982,19 @@ impl Objset {
         // itself would spill into adjacent live space, so COW to a fresh raw
         // home in that case.
         let stored = crate::compress::lz4_stored_size(&block).unwrap_or(block.len()) as u64;
-        if stored > self.sb.reserved_bytes(bp.blk_dva[0].asize) {
+        // On DRAID the physical write of a `stored`-byte block spans
+        // `psize_to_asize(stored)` bytes (whole rows), which is LARGER than
+        // `stored` (the row contains parity). The in-place guard must bound
+        // the **physical** footprint, not just the stored size — otherwise a
+        // block whose stored size fits the reserved units can still spill into
+        // the next row and clobber a live allocation there (surfacing as the
+        // neighbor's `BadChecksum`). C compresses before allocating, so a C
+        // reservation is sized for the block's *then*-stored size; the guard
+        // re-checks that the grown stored write's row footprint still fits the
+        // reserved rows.
+        let phys = self.sb.psize_to_asize(stored);
+        let reserved = bp.blk_dva[0].asize;
+        if phys > reserved {
             return self
                 .sb
                 .cow_c_view(self.id, objid, dnode_bytes, txg, executor);
