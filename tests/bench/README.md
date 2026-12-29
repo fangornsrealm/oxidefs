@@ -98,44 +98,56 @@ one. The per-op status:
 ### The documented-SKIP boundary classes
 
 A `SKIP` is a **documented** limitation, never a hidden red. The classes
-this benchmark records:
+this benchmark records (as of the G-1..G-4 closure work):
 
-1. **The driver's `99` contract** — the kernel leg's `ENOTSUP`/`ENOSYS`/
-   `ENOTTY` scope gap (the oxide kernel driver implements a subset of the
-   op surface; e.g. the data-plane `ofs fs *` verbs are `99` there).
-   *Consequence (the kernel-leg redundant cells):* a redundant
-   (mirror/raidz/draid) `create_pool` is a `99` on the kernel leg
-   (`opool create --mirror/--raidz` not implemented), so the pool is never
-   established and **every later op is unreachable** — the pass records
-   the rest as `SKIP (unreachable: create_pool not-implemented)` and ends
-   the cell (the parity suite's own "cell compromised → remaining ops
-   SKIP" rule). This is the oxide kernel leg's documented boundary, not a
-   cascade of reds.
-2. **The feature's engine boundary** — the oxide engine models only the
-   default checksum/compression/encryption (`ofs set kind=value` is
-   refused), so the non-default algorithm cells SKIP on the oxide legs
-   (they are green on the zfs oracle, where the op + effect are asserted).
-3. **The zfs cell's encryption + redundant tail** — the C kernel refuses
-   to unmount/export a **live encrypted** dataset, so the redundant tail
-   (umount → export → corrupt → add, which needs the pool *offline*) and
-   the scrub-repair block locator (which needle-matches the plaintext
-   bytes on the leg, but the stored bytes are ciphertext) are SKIP on the
-   zfs cell's encryption features. The oxide legs run these (the oxide
-   scrub does not locate by plaintext needle).
-4. **The draid add** — the parity suite's VDEV-3 documented omission
-   (oxide has no `opool add --draid` verb; C's draid label layout is not
-   yet round-tripped by the Rust import), so `add_vdev` is SKIP on the
-   draid cells.
+1. **The kernel leg's single-vdev create (G-4)** — the oxide kernel
+   module's `create_pool` opens a **single** vdev file; a redundant
+   (mirror/raidz/draid) `create_pool` is a `99` on the `oxide-kernel` leg
+   (`opool create --mirror/--raidz/--draid` not implemented there). The
+   engine itself supports it (it works on the `oxide-fuse` /
+   `oxide-fuse-driver` legs — `opool create … --mirror` → `mirror-0`,
+   `rc 0`), but the kernel backend does not, so on **that** leg the pool
+   is never established and **every later op is unreachable** — the pass
+   records the rest as `SKIP (unreachable: create_pool
+   not-implemented)` and ends the cell (the parity suite's own
+   "cell compromised → remaining ops SKIP" rule). This is the kernel leg's
+   documented boundary, not a cascade of reds. (The kernel leg's deep
+   create/import frames — 10–768 KiB, over the 16 KiB kernel task stack —
+   must be heap-allocated and the multi-vdev spec threaded through the wire
+   before the redundant cells become reachable there: **G-4**.)
+2. **The zfs cell's encryption + redundant tail** — the C kernel (the
+   oracle) refuses to unmount/export a **live encrypted** dataset, so the
+   redundant tail (umount → export → corrupt → add, which needs the pool
+   *offline*) and the scrub-repair block locator (which needle-matches the
+   plaintext bytes on the leg, but the stored bytes are ciphertext) are
+   SKIP on the **zfs cell's** encryption features. This is a C-oracle
+   limitation, not an oxide gap: the oxide legs **run** these now — oxide
+   supports end-to-end dataset encryption (**G-2**) and its scrub does not
+   locate by plaintext needle.
 
-### A genuine red the benchmark surfaces
+The former oxide-side feature boundaries are **closed** in the engine:
 
-The **oxide-fuse-driver leg** (the `oxidefsd` FUSE-driver, the live-`/dev/fuse`
-data plane) currently FAILs the `attach_second_leg`/`add_vdev` path on
-`single` (`opool attach` → rc 101; the post-add data read-back → `no such
-file or directory`). The parity suite's own recorded fusefull run shows the
-same `attach → FAIL` (`results/fusefull_run.log`), so this is a **genuine,
-reproducible oxide-fuse-driver regression** on the attach/add path — the
-benchmark correctly surfaces it as a red rather than papering it over.
+- **compression (G-1)** — the oxide legs model the full implemented codec
+  set (`off`, `lz4`, `zle`, `lzjb`, `zstd`, `gzip-1..9`). The benchmark's
+  own path — `ofs create <ds>` then `ofs set compression=<codec>` — now
+  works end-to-end, so those cells **`PASS`** (no longer a documented
+  SKIP): the mutating verbs (snapshot / clone / destroy / send-receive)
+  run on the compressed dataset.
+- **draid add (G-3)** — `opool add <pool> draid1..3 <legs…>` adds a draid
+  top to an existing pool, so the benchmark's `add_vdev` op runs on the
+  draid cells (no longer a documented SKIP).
+
+- **encryption (G-2)** — the engine now supports end-to-end dataset
+  encryption: `ofs create <ds> --prop
+  encryption=aes-{128,192,256}-{ccm,gcm}` (+ `OFS_DATASET_KEY`) creates an
+  encrypted dataset, and the snapshot/clone/destroy/send/receive verbs work
+  on it (the no-key read is refused; the ciphertext is on the vdev). Note
+  this is a **create-time** property (immutable, as in ZFS): the
+  benchmark's post-`create` `ofs set encryption=…` path is *not* the surface
+  it engages (it still refuses, as C does), so the **encryption cells are
+  still a documented SKIP in the benchmark** until its feature-application
+  switches to the `--prop` create-time path. (The C-oracle limitation in
+  class 2 above is independent of this.)
 
 The per-op time is bash wall clock (`date +%s%N`) around the op **and
 its assertions**, bounded by a per-op watchdog (`BENCH_OP_TIMEOUT_S`,
