@@ -1,6 +1,7 @@
 /build
 .oracle/*
 target/*
+tests/bench/results
 tests/parity/__pycache__
 tests/parity/forensics/__pycache__/
 tests/parity/forensics/*.img

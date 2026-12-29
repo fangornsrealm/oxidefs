@@ -30,7 +30,10 @@ set -u
 LC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # tests/parity/lifecycle → three levels up is the workspace root.
 ROOT="$(cd "$LC_DIR/../../.." && pwd)"
-RESULTS_DIR="$LC_DIR/results"
+# RESULTS_DIR is overridable (the tests/bench harness sets it before
+# sourcing so the bench's recording files + cell dirs land in
+# tests/bench/results, not here): the ${:-} keeps the suite default.
+RESULTS_DIR="${RESULTS_DIR:-$LC_DIR/results}"
 WORK="${CELL_DIR:-$RESULTS_DIR/work}/work"
 BIN="$ROOT/target/debug"
 CZ_TIMEOUT="${CZ_TIMEOUT:-30}"

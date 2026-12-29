@@ -1,4 +1,4 @@
-.PHONY: all build test analyze check-data golden verify gate-k1 parity parity-algs parity-lifecycle clean userspace-test userspace-replay
+.PHONY: all build test analyze check-data golden verify gate-k1 parity parity-algs parity-lifecycle bench-lifecycle clean userspace-test userspace-replay
 
 all: build test
 
@@ -165,6 +165,20 @@ parity-algs:
 #                                         per iteration — a clean iteration disarms it)
 parity-lifecycle:
 	bash tests/parity/lifecycle/lifecycle_run.sh $(if $(LC_VDEV),--vdev=$(LC_VDEV),) $(if $(LC_DRIVER),--driver=$(LC_DRIVER),) $(if $(LC_REPEAT),--repeat=$(LC_REPEAT),)
+
+# The full-lifecycle BENCHMARK (tests/bench/): the suite's op registry as a
+# throughput bar — the full iteration for every vdev type and algorithm
+# (checksum/compression/encryption) type, on every available backend
+# (zfs, oxide FUSE backend, oxide linux-kmod, oxide FUSE driver,
+# freebsd-kmod, freebsd-fuse — the unavailable ones record SKIP), and a
+# table with columns = the iterations (ops) and rows = the backends
+# (median ms over LC_REPEAT, default 3). Results: tests/bench/results/
+#   bench_table.tsv/.md. Usage:
+#   make bench-lifecycle
+#   make bench-lifecycle BENCH_VDEV=mirror BENCH_FEATURE=checksum=sha256
+#   make bench-lifecycle BENCH_BACKEND=zfs BENCH_REPEAT=5
+bench-lifecycle:
+	bash tests/bench/bench_lifecycle.sh $(if $(BENCH_VDEV),--vdev=$(BENCH_VDEV),) $(if $(BENCH_FEATURE),--feature=$(BENCH_FEATURE),) $(if $(BENCH_BACKEND),--backend=$(BENCH_BACKEND),) $(if $(BENCH_REPEAT),--repeat=$(BENCH_REPEAT),)
 
 # Userspace-kernel unit tests (70_PLAN_userspace_kernel_unit_tests.md §7/§8):
 #   L0 (G1) — nvpair/core/ioctl/safe unit suites + ZfsCmd offset const-asserts

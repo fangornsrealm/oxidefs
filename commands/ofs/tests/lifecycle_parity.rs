@@ -151,8 +151,7 @@ fn ws_root() -> PathBuf {
 }
 
 fn run(bin: &Path, root: &Path, args: &[&str]) -> Output {
-    // TEMP (P07AB): tee each command's stderr to a log for trace analysis.
-    let out = Command::new(bin)
+    Command::new(bin)
         .current_dir(ws_root())
         .env("OFS_ROOT", root)
         .args(args)
@@ -160,15 +159,7 @@ fn run(bin: &Path, root: &Path, args: &[&str]) -> Output {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
-        .unwrap_or_else(|e| panic!("spawn `{bin:?} {args:?}`: {e}"));
-    if let Ok(path) = std::env::var("OFS_P07AB_LOG") {
-        use std::io::Write as _;
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-            let _ = writeln!(f, "== {} {:?} rc={:?}", bin.display(), args, out.status.code());
-            let _ = f.write_all(&out.stderr);
-        }
-    }
-    out
+        .unwrap_or_else(|e| panic!("spawn `{bin:?} {args:?}`: {e}"))
 }
 
 fn ofs(root: &Path, args: &[&str]) -> Output {
