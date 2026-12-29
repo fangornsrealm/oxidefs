@@ -690,13 +690,36 @@ run_cell() {
 
     # The op pass (the benchmark's iteration columns). A FAIL ends the
     # pass (the suite's rule: a red state is not evidence).
-    local op rc
-    while IFS= read -r op; do
+    #
+    # The kernel-leg prerequisite: the parity suite's own rule
+    # (lifecycle_run.sh: "cell compromised: create_pool recorded a gap"
+    # → remaining ops SKIP) — on the kernel leg a redundant (mirror/
+    # raidz/draid) `create_pool` is a documented 99 (`opool create
+    # --mirror/--raidz` is not implemented there), so the pool is never
+    # established and EVERY later op is unreachable (they would assert
+    # against a "pool not found" precondition and FAIL falsely). A
+    # create_pool SKIP therefore records the rest of the pass as
+    # unreachable-SKIP and ends the cell (not a red — the surface map is
+    # "the pool could not be created on this driver").
+    local op rc remaining=()
+    local -a OPS=()
+    while IFS= read -r op; do OPS+=("$op"); done < <(bench_op_for "$vdev")
+    local i=0
+    for op in "${OPS[@]}"; do
         printf '  op: %s\n' "$op"
         bench_bench_run_op "$op"
         rc=$?
         [ "$rc" -eq 1 ] && return 1
-    done < <(bench_op_for "$vdev")
+        # A create_pool 99 → the rest of the pass is unreachable.
+        if [ "$op" = create_pool ] && [ "$rc" -eq 99 ]; then
+            for rest in "${OPS[@]:$((i + 1))}"; do
+                printf '  (unreachable: %s — create_pool not-implemented on this driver)\n' "$rest"
+                bench_record_op "$rest" SKIP "" "unreachable: create_pool not-implemented on this driver"
+            done
+            break
+        fi
+        i=$((i + 1))
+    done
 
     # Teardown (best-effort; a leftover pool must not wedge a later cell).
     # The mountpoint goes FIRST on the oxide leg (a live oxidefsd holds the

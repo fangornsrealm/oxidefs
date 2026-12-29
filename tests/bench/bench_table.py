@@ -62,8 +62,21 @@ def worst(statuses):
     return max(statuses, key=lambda s: STATUS_ORDER.get(s, 0)) if statuses else ""
 
 
+def unavailable(data):
+    # A backend recorded as not-available (the freebsd rows on a non-FreeBSD
+    # host): the whole row is a documented SKIP (not a per-column dash).
+    if not data:
+        return False
+    ops = set(data.keys())
+    return ops == {"__unavailable__"} or "__unavailable__" in ops and ops <= {"__unavailable__"}
+
+
 def cell(data, col):
-    if not data or col not in data:
+    if not data:
+        return "–"
+    if unavailable(data):
+        return "SKIP"
+    if col not in data:
         return "–"
     st = worst([s for (s, _) in data[col]])
     ms = median_ms(data[col])

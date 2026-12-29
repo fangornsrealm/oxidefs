@@ -66,6 +66,9 @@ RESULTS_DIR="$HERE/results"
 mkdir -p "$RESULTS_DIR"
 : > "$RESULTS_DIR/bench_ops.tsv"
 : > "$RESULTS_DIR/bench_cells.tsv"
+# The parity suite's fail() appends the FAIL line here — truncate it so it
+# reflects THIS run, not a prior one (the bench reuses the lib's fail()).
+: > "$RESULTS_DIR/FAILURES"
 
 # ── root (the zfs backend + the kernel module leg) ───────────────────────
 if [ "$(id -u)" -eq 0 ]; then
@@ -367,6 +370,23 @@ for backend_row in "${BACKENDS[@]}"; do
                  freebsd-kmod) printf 'not a FreeBSD host / the FreeBSD .ko is not built' ;;
                  freebsd-fuse) printf 'not a FreeBSD host / oxidefsd not built' ;;
                esac)"
+        # Placeholder SKIP rows so the table renders the backend (all
+        # columns SKIP) rather than dropping it — the freebsd rows exist
+        # so the table is complete + ready the moment the bench runs on
+        # a FreeBSD host. One synthetic row per (vdev, feature); the
+        # renderer shows every column SKIP for the backend.
+        local note vv ff
+        case "$backend" in
+            freebsd-kmod) note='FreeBSD kernel module (FreeBSD-only backend)' ;;
+            freebsd-fuse) note='FreeBSD FUSE driver (FreeBSD-only backend)' ;;
+            *)            note='not available on this host' ;;
+        esac
+        for vv in "${VDEV_TYPES[@]}"; do
+            for ff in "${FEATURES[@]}"; do
+                printf '%s\t%s\t%s\t__unavailable__\tSKIP\t\t%s\n' \
+                    "$backend" "$vv" "$ff" "$note" >> "$RESULTS_DIR/bench_ops.tsv"
+            done
+        done
         continue
     fi
     for vdev in "${VDEV_TYPES[@]}"; do
