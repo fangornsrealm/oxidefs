@@ -1300,6 +1300,42 @@ impl SpaPool {
     /// - [`Error::PoolNotFound`] — the pool is no longer registered (the
     ///   registry bookkeeping); [`Error::Io`] — on the registry write.
     pub fn add(&mut self, devices: &[PathBuf], nparity: u8) -> OxideResult<()> {
+        self.add_geom(devices, nparity, None)
+    }
+
+    /// Add a new **DRAID** top to the pool (C `zpool add pool draid[N]…`):
+    /// the devices become one `draid` composite with geometry
+    /// `(ndata, nparity, nspares, ngroups)` — the same config-only / identity
+    /// contract as [`Self::add`] (the top is non-allocating, W1), and the
+    /// draid keys are carried in the top's label so a re-import round-trips
+    /// them (C `vdev_draid_init` reads `draid_ndata` / …).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidArgument`] — the geometry fails C `vdev_draid_init`'s
+    ///   gates or the `build_config` divisibility check, or `ndata == 0`;
+    /// - [`Self::add`]'s errors.
+    pub fn add_draid(
+        &mut self,
+        devices: &[PathBuf],
+        ndata: u8,
+        nparity: u8,
+        nspares: u8,
+        ngroups: u8,
+    ) -> OxideResult<()> {
+        self.add_geom(devices, 0, Some((ndata, nparity, nspares, ngroups)))
+    }
+
+    /// The shared `opool add` body: build the leaves, dispatch to the
+    /// single / mirror / RAID-Z / DRAID top (per `nparity` / `draid`), and
+    /// record the new device(s) in the registry so a subsequent
+    /// [`Self::open`] re-imports the pool over all of its devices.
+    fn add_geom(
+        &mut self,
+        devices: &[PathBuf],
+        nparity: u8,
+        draid: Option<(u8, u8, u8, u8)>,
+    ) -> OxideResult<()> {
         if devices.is_empty() {
             return Err(Error::InvalidArgument);
         }
@@ -1311,7 +1347,10 @@ impl SpaPool {
             let dev = Arc::from_concrete(Arc::new(io));
             leaves.push((path.display().to_string(), kind, dev, psize));
         }
-        if nparity > 0 {
+        if let Some((ndata, d_nparity, nspares, ngroups)) = draid {
+            self.spa
+                .vdev_add_draid(leaves, ndata, d_nparity, nspares, ngroups, &RealTime)?;
+        } else if nparity > 0 {
             self.spa.vdev_add_raidz(leaves, nparity, &RealTime)?;
         } else {
             self.spa.vdev_add(leaves, &RealTime)?;

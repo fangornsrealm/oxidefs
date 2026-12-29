@@ -21,12 +21,12 @@ pub(crate) fn cmd_add(name: &str, vdevs: &[String]) -> Result<()> {
     // must already exist — C never creates a vdev on add); multi-leg /
     // raidz tops have no kernel command.
     if driver_is_kernel() {
-        let (nparity, devices) = parse_add_vdevs(vdevs)?;
+        let (layout, devices) = parse_add_vdevs(vdevs)?;
         if devices.is_empty() {
             bail!("missing vdev specification");
         }
-        if nparity > 0 || devices.len() != 1 {
-            kernel_unsupported("add (multi-leg / raidz top)");
+        if !matches!(layout, AddLayout::SingleOrMirror) || devices.len() != 1 {
+            kernel_unsupported("add (multi-leg / raidz / draid top)");
         }
         let mut src = oxidefs_user::Nvlist::new();
         src.set_string("path", &devices[0]);
@@ -35,19 +35,44 @@ pub(crate) fn cmd_add(name: &str, vdevs: &[String]) -> Result<()> {
     if !engine_mode() {
         bail!("opool add requires the engine mode (set OFS_ROOT)");
     }
-    let (nparity, devices) = parse_add_vdevs(vdevs)?;
+    let (layout, devices) = parse_add_vdevs(vdevs)?;
     if devices.is_empty() {
         bail!("missing vdev specification");
     }
     // C `zpool add pool raidz[N]…`: a RAID-Z top needs at least `nparity + 1`
-    // legs — validate before opening any device (C "invalid vdev
+    // legs; a DRAID top needs at least `ndata + nparity + nspares` (with
+    // `ndata ≥ 1`) — validate before opening any device (C "invalid vdev
     // specification"), matching `opool create`.
-    if nparity > 0 && devices.len() < nparity as usize + 1 {
-        bail!(
-            "invalid vdev specification: raidz requires at least {} devices ({} parity + 1 data)",
-            nparity + 1,
-            nparity
-        );
+    match layout {
+        AddLayout::Raidz(nparity) => {
+            if devices.len() < nparity as usize + 1 {
+                bail!(
+                    "invalid vdev specification: raidz requires at least {} devices ({} parity + 1 data)",
+                    nparity + 1,
+                    nparity
+                );
+            }
+        }
+        AddLayout::Draid {
+            ndata,
+            nparity,
+            nspares,
+            ..
+        } => {
+            if ndata < 1 {
+                bail!("invalid vdev specification: draid requires at least 1 data device");
+            }
+            if devices.len() < (ndata + nparity + nspares) as usize {
+                bail!(
+                    "invalid vdev specification: draid requires at least {} devices ({} data + {} parity + {} spares)",
+                    (ndata + nparity + nspares) as usize,
+                    ndata,
+                    nparity,
+                    nspares
+                );
+            }
+        }
+        AddLayout::SingleOrMirror => {}
     }
     // C `zpool add <pool> cache <dev>` (zpool_vdev.c:1313, `make_leaf_vdev`):
     // the `cache` keyword names a single-leaf L2ARC vdev, added to the
@@ -73,10 +98,20 @@ pub(crate) fn cmd_add(name: &str, vdevs: &[String]) -> Result<()> {
     let paths: Vec<PathBuf> = devices.iter().map(PathBuf::from).collect();
     let mut pool = oxidefs_server::spa_engine::SpaPool::open(&root, name)
         .map_err(|e| anyhow::anyhow!(engine_err_text(name, "add", &e)))?;
-    pool.add(&paths, nparity)
-        .map_err(|e| anyhow::anyhow!(engine_err_text(name, "add", &e)))?;
-    // `SpaPool::add` records the new device(s) in the registry itself (the
-    // bridge's bookkeeping), so a *subsequent* `opool status` re-opens them.
+    match layout {
+        AddLayout::Draid {
+            ndata,
+            nparity,
+            nspares,
+            ngroups,
+        } => pool.add_draid(&paths, ndata, nparity, nspares, ngroups),
+        AddLayout::Raidz(nparity) => pool.add(&paths, nparity),
+        AddLayout::SingleOrMirror => pool.add(&paths, 0),
+    }
+    .map_err(|e| anyhow::anyhow!(engine_err_text(name, "add", &e)))?;
+    // `SpaPool::add` / `add_draid` record the new device(s) in the registry
+    // itself (the bridge's bookkeeping), so a *subsequent* `opool status`
+    // re-opens them.
     Ok(())
 }
 
@@ -208,29 +243,82 @@ pub(crate) fn cmd_remove(name: &str, vdev: &str) -> Result<()> {
 /// Extract the device paths from an `opool add` vdev specification and resolve
 /// a leading vdev-type keyword into the top layout.
 ///
-/// Returns `(nparity, devices)`:
+/// The top layout a leading `opool add` keyword selects (C `zpool add`'s
+/// grouping keywords):
 ///
-/// - `nparity == 0` — the single/mirror surface (one device → a single-disk
-///   top; two or more → one mirror top, the MVP's keyword-less grouping).
-/// - `nparity == 1..=3` — a RAID-Z top with that many parity columns (C
+/// - [`AddLayout::SingleOrMirror`] — no grouping keyword (one device → a
+///   single-disk top; two or more → one mirror top) or a `mirror` keyword
+///   (the MVP's keyword-less grouping surface).
+/// - [`AddLayout::Raidz`] — a RAID-Z top with `nparity` parity columns
+///   (`raidz` / `raidz1..3`).
+/// - [`AddLayout::Draid`] — a DRAID top with the given
+///   `(ndata, nparity, nspares, ngroups)` geometry (`draid1..3`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AddLayout {
+    SingleOrMirror,
+    Raidz(u8),
+    Draid {
+        ndata: u8,
+        nparity: u8,
+        nspares: u8,
+        ngroups: u8,
+    },
+}
+
+/// The default DRAID geometry for an `opool add draidN` keyword (C
+/// `zpool add pool draidN …`): `nspares = 0`, `ngroups = 1`, and the data
+/// column count derived from the device count (`children − nparity`, the
+/// same `opool create`'s `draid` derivation). The `nparity` is `1..=3`
+/// (C `VDEV_DRAID_MAXPARITY`).
+fn draid_geom(nparity: u8, children: usize) -> AddLayout {
+    let ndata = children.saturating_sub(nparity as usize).min(u8::MAX as usize) as u8;
+    AddLayout::Draid {
+        ndata,
+        nparity,
+        nspares: 0,
+        ngroups: 1,
+    }
+}
+
+/// Returns `(layout, devices)`:
+///
+/// - [`AddLayout::SingleOrMirror`] — the single/mirror surface (one device
+///   → a single-disk top; two or more → one mirror top, the MVP's
+///   keyword-less grouping).
+/// - [`AddLayout::Raidz`] — a RAID-Z top with that many parity columns (C
 ///   `zpool add pool raidz` / `raidz2` / `raidz3`).
+/// - [`AddLayout::Draid`] — a DRAID top (C `zpool add pool draid1..3`).
 ///
 /// The grouping keywords `mirror` / `log` / `cache` carry no grouping intent in
 /// the engine (`log`/`cache` tops are unmodelled) and are a documented no-op —
 /// the devices pass through ungrouped. `raidze` and `raidz4` (parity ≥ 4)
 /// exceed the engine's `VDEV_RAIDZ_MAXPARITY` (3) and are rejected, matching
-/// `opool create`.
-fn parse_add_vdevs(specs: &[String]) -> Result<(u8, Vec<String>)> {
+/// `opool create`. `draid` (bare) and `draidN` (parity ≥ 4) are rejected the
+/// same way (`VDEV_DRAID_MAXPARITY` = 3).
+fn parse_add_vdevs(specs: &[String]) -> Result<(AddLayout, Vec<String>)> {
     const RAIDZ: &[(&str, u8)] = &[("raidz", 1), ("raidz1", 1), ("raidz2", 2), ("raidz3", 3)];
+    const DRAID: &[(&str, u8)] = &[("draid1", 1), ("draid2", 2), ("draid3", 3)];
     const NO_GROUP: &[&str] = &["mirror", "log", "cache"];
-    const REJECTED: &[&str] = &["raidze", "raidz4"];
+    const REJECTED: &[&str] = &["raidze", "raidz4", "draid", "draid4"];
 
     let mut devices = Vec::new();
-    let mut nparity: u8 = 0;
+    let mut layout = AddLayout::SingleOrMirror;
     for (i, s) in specs.iter().enumerate() {
         if i == 0 {
             if let Some((_, p)) = RAIDZ.iter().find(|(k, _)| *k == s.as_str()) {
-                nparity = *p;
+                layout = AddLayout::Raidz(*p);
+                continue;
+            }
+            if let Some((_, p)) = DRAID.iter().find(|(k, _)| *k == s.as_str()) {
+                // The draid geometry is derived from the *device* count
+                // (`ndata = children − nparity`), so it is finalized below
+                // (the device count is only known after the loop).
+                layout = AddLayout::Draid {
+                    ndata: 0,
+                    nparity: *p,
+                    nspares: 0,
+                    ngroups: 1,
+                };
                 continue;
             }
             if NO_GROUP.contains(&s.as_str()) {
@@ -238,29 +326,36 @@ fn parse_add_vdevs(specs: &[String]) -> Result<(u8, Vec<String>)> {
             }
             if REJECTED.contains(&s.as_str()) {
                 bail!(
-                    "invalid vdev specification: '{s}' is not supported (raidz parity 4+ and raidze exceed the engine's max parity 3)"
+                    "invalid vdev specification: '{s}' is not supported (raidz parity 4+ / raidze exceed the engine's max parity 3; draid4 and a bare draid exceed the engine's max draid parity 3)"
                 );
             }
         }
         devices.push(s.clone());
     }
-    Ok((nparity, devices))
+    // Finalize a draid geometry's data count (children − nparity), the same
+    // `opool create` derives it (`ndata = children − nparity`).
+    if let AddLayout::Draid { nparity, .. } = layout {
+        layout = draid_geom(nparity, devices.len());
+    }
+    Ok((layout, devices))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// A bare device path yields no parity and passes through unchanged.
+    /// A bare device path yields the single/mirror surface and passes
+    /// through unchanged.
     #[test]
     fn add_vdevs_passthrough_single() {
         assert_eq!(
             parse_add_vdevs(&["/dev/c".to_string()]).unwrap(),
-            (0, vec!["/dev/c".to_string()])
+            (AddLayout::SingleOrMirror, vec!["/dev/c".to_string()])
         );
     }
 
-    /// A leading `mirror` grouping keyword sets no parity; the devices remain.
+    /// A leading `mirror` grouping keyword keeps the single/mirror surface;
+    /// the devices remain.
     #[test]
     fn add_vdevs_strips_leading_mirror() {
         assert_eq!(
@@ -270,7 +365,10 @@ mod tests {
                 "/dev/b".to_string(),
             ])
             .unwrap(),
-            (0, vec!["/dev/a".to_string(), "/dev/b".to_string()])
+            (
+                AddLayout::SingleOrMirror,
+                vec!["/dev/a".to_string(), "/dev/b".to_string()]
+            )
         );
     }
 
@@ -287,7 +385,7 @@ mod tests {
             ])
             .unwrap(),
             (
-                1,
+                AddLayout::Raidz(1),
                 vec![
                     "/dev/a".to_string(),
                     "/dev/b".to_string(),
@@ -303,17 +401,61 @@ mod tests {
         for (kw, want) in [("raidz1", 1u8), ("raidz2", 2), ("raidz3", 3)] {
             assert_eq!(
                 parse_add_vdevs(&[kw.to_string(), "/dev/a".to_string()]).unwrap(),
-                (want, vec!["/dev/a".to_string()])
+                (AddLayout::Raidz(want), vec!["/dev/a".to_string()])
             );
         }
     }
 
-    /// `raidze` and `raidz4` exceed the engine's max parity (3) and are
-    /// rejected (matching `opool create`).
+    /// `draid1` / `draid2` / `draid3` select a DRAID top with that parity
+    /// (`nspares = 0`, `ngroups = 1`, `ndata = children − nparity`).
     #[test]
-    fn add_vdevs_rejects_raidze_and_raidz4() {
-        assert!(parse_add_vdevs(&["raidze".to_string(), "/dev/a".to_string()]).is_err());
-        assert!(parse_add_vdevs(&["raidz4".to_string(), "/dev/a".to_string()]).is_err());
+    fn add_vdevs_draidN_selects_geometry() {
+        // Five legs, parity 1: ndata = 4 (the create test's `ndata=4,
+        // nparity=1, nspares=0, ngroups=1` valid shape).
+        let mut spec = vec!["draid1".to_string()];
+        spec.extend((0..5).map(|i| format!("/dev/{i}")));
+        let legs: Vec<String> = (0..5).map(|i| format!("/dev/{i}")).collect();
+        assert_eq!(
+            parse_add_vdevs(&spec).unwrap(),
+            (
+                AddLayout::Draid {
+                    ndata: 4,
+                    nparity: 1,
+                    nspares: 0,
+                    ngroups: 1,
+                },
+                legs
+            )
+        );
+        // Four legs, parity 2: ndata = 2.
+        let mut spec = vec!["draid2".to_string()];
+        spec.extend((0..4).map(|i| format!("/dev/{i}")));
+        let legs: Vec<String> = (0..4).map(|i| format!("/dev/{i}")).collect();
+        assert_eq!(
+            parse_add_vdevs(&spec).unwrap(),
+            (
+                AddLayout::Draid {
+                    ndata: 2,
+                    nparity: 2,
+                    nspares: 0,
+                    ngroups: 1,
+                },
+                legs
+            )
+        );
+    }
+
+    /// `raidze` and `raidz4` exceed the engine's max parity (3) and are
+    /// rejected (matching `opool create`); a bare `draid` and `draid4` exceed
+    /// the engine's max draid parity (3) the same way.
+    #[test]
+    fn add_vdevs_rejects_raidze_raidz4_draid_draid4() {
+        for kw in ["raidze", "raidz4", "draid", "draid4"] {
+            assert!(
+                parse_add_vdevs(&[kw.to_string(), "/dev/a".to_string()]).is_err(),
+                "{kw} is rejected"
+            );
+        }
     }
 
     /// A grouping keyword with no devices yields an empty device list (the
@@ -332,7 +474,7 @@ mod tests {
     fn add_vdevs_only_first_index_stripped() {
         assert_eq!(
             parse_add_vdevs(&["mirror".to_string(), "mirror".to_string()]).unwrap(),
-            (0, vec!["mirror".to_string()])
+            (AddLayout::SingleOrMirror, vec!["mirror".to_string()])
         );
     }
 }

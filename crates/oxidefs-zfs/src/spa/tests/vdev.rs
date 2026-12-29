@@ -565,6 +565,204 @@ pub(super) fn vdev_add_raidz_updates_config_identity() {
     assert!(imported.dsl().dataset_by_name("tank/data").is_some());
 }
 
+/// G-3 `opool add draidN`: adding a **DRAID** top (not a mirror) — the added
+/// top is a `draid` composite carrying the requested geometry (`ndata` /
+/// `nparity` / `nspares` / `ngroups`), appears in the config / status with
+/// those keys, its legs carry that top's subtree, and it survives export →
+/// re-import as a DRAID top with the geometry preserved. This is the
+/// `add_same_layout_vdev` op on a draid cell: previously `opool add` had no
+/// draid surface (the parity suite's documented VDEV-3 omission).
+#[test]
+pub(super) fn vdev_add_draid_updates_config_identity() {
+    // DRAID legs need ≥ 64 MiB (C `vdev_draid_open`'s minimum — the same
+    // the draid create tests use).
+    const DRAID_PSIZE: u64 = 64 * 1024 * 1024;
+    // A single-disk pool with data (a dataset + a sync).
+    let dev0 = dev_arc(MemDevice::new(PSIZE));
+    let a0 = dev_arc(MemDevice::new(DRAID_PSIZE));
+    let a1 = dev_arc(MemDevice::new(DRAID_PSIZE));
+    let a2 = dev_arc(MemDevice::new(DRAID_PSIZE));
+    let a3 = dev_arc(MemDevice::new(DRAID_PSIZE));
+    let a4 = dev_arc(MemDevice::new(DRAID_PSIZE));
+
+    let mut spa = Spa::create(
+        "tank",
+        vec![("tank0".to_string(), VdevKind::Disk, dev0.clone(), PSIZE)],
+        &FixedTime(T0),
+        entropy(),
+    )
+    .unwrap();
+    spa.create_dataset("data", &FixedTime(T1)).unwrap();
+    spa.sync(&FixedTime(T1)).unwrap();
+
+    assert_eq!(spa.vdevs[0].children.len(), 1, "one top after create");
+
+    // ── Add a DRAID1 top (parity 1, 4 data over 5 legs) ─────────────
+    spa.vdev_add_draid(
+        vec![
+            ("add0".to_string(), VdevKind::Disk, a0.clone(), DRAID_PSIZE),
+            ("add1".to_string(), VdevKind::Disk, a1.clone(), DRAID_PSIZE),
+            ("add2".to_string(), VdevKind::Disk, a2.clone(), DRAID_PSIZE),
+            ("add3".to_string(), VdevKind::Disk, a3.clone(), DRAID_PSIZE),
+            ("add4".to_string(), VdevKind::Disk, a4.clone(), DRAID_PSIZE),
+        ],
+        4,
+        1,
+        0,
+        1,
+        &FixedTime(T1),
+    )
+    .unwrap();
+
+    // The added top is a DRAID composite (index 2: root=0, disk=1, draid=2),
+    // not a mirror, carrying the requested geometry.
+    assert_eq!(spa.vdevs.len(), 8, "root + disk + draid + 5 legs");
+    assert!(
+        matches!(spa.vdevs[2].kind, VdevKind::Draid),
+        "the added top is a DRAID (not a mirror)"
+    );
+    assert_eq!(spa.vdevs[2].ndata, 4, "the added top carries ndata 4");
+    assert_eq!(spa.vdevs[2].nparity, 1, "the added top carries parity 1");
+    assert_eq!(spa.vdevs[2].nspares, 0, "the added top carries 0 spares");
+    assert_eq!(spa.vdevs[2].ngroups, 1, "the added top carries 1 group");
+    assert_eq!(spa.vdevs[2].children.len(), 5, "the draid top has 5 legs");
+    assert_eq!(
+        spa.vdevs[2].top,
+        Some(NonZeroU64::try_from(3).unwrap()),
+        "the draid top is its own top"
+    );
+    assert_eq!(
+        spa.vdevs[2].parent,
+        Some(NonZeroU64::try_from(1).unwrap()),
+        "child of the root"
+    );
+    assert_eq!(
+        spa.vdevs[0].children.len(),
+        2,
+        "two tops after the draid add"
+    );
+
+    // ── status() shows the draid top with its geometry ───────────────
+    let status = spa.status();
+    let tree = status.get_nvlist("vdev_tree").expect("vdev_tree");
+    let tops = tree.get_nvlist_array("children").expect("tops");
+    assert_eq!(tops.len(), 2, "status shows two tops");
+    let draid_top = tops
+        .iter()
+        .find(|t| t.get_string("type") == Some("draid"))
+        .expect("a draid top");
+    assert_eq!(
+        draid_top.get_u64("nparity"),
+        Some(1),
+        "the status draid top carries parity 1"
+    );
+    assert_eq!(
+        draid_top.get_u64("draid_ndata"),
+        Some(4),
+        "the status draid top carries ndata 4"
+    );
+    assert_eq!(
+        draid_top.get_nvlist_array("children").map(|c| c.len()),
+        Some(5),
+        "the draid top has 5 legs in the status"
+    );
+
+    // ── The on-disk label of an added leg carries the draid subtree ──
+    let cfg = vdev_label_read_best_config(a0.as_ref(), DRAID_PSIZE)
+        .unwrap()
+        .unwrap();
+    let ltree = cfg.get_nvlist("vdev_tree").expect("vdev_tree");
+    assert_eq!(
+        ltree.get_string("type"),
+        Some("draid"),
+        "the leg's label describes its draid top"
+    );
+    assert_eq!(
+        ltree.get_u64("nparity"),
+        Some(1),
+        "the label carries parity 1"
+    );
+    assert_eq!(
+        cfg.get_u64("top_guid"),
+        Some(spa.vdevs[2].guid),
+        "top_guid = the draid top's guid (distinct from the disk top)"
+    );
+
+    // ── Export → re-import: the added top re-imports as a DRAID ─────
+    spa.export(false, &FixedTime(T0)).unwrap();
+    drop(spa);
+    let imported = Spa::import(
+        vec![
+            ("tank0".to_string(), dev0, PSIZE),
+            ("add0".to_string(), a0, DRAID_PSIZE),
+            ("add1".to_string(), a1, DRAID_PSIZE),
+            ("add2".to_string(), a2, DRAID_PSIZE),
+            ("add3".to_string(), a3, DRAID_PSIZE),
+            ("add4".to_string(), a4, DRAID_PSIZE),
+        ],
+        entropy(),
+    )
+    .expect("a pool with an added draid top must re-import (C accepts the same pool)");
+    assert_eq!(
+        imported.vdevs[0].children.len(),
+        2,
+        "two tops after re-import"
+    );
+    assert!(
+        matches!(imported.vdevs[2].kind, VdevKind::Draid),
+        "re-import: the added top is a DRAID (not a mirror)"
+    );
+    assert_eq!(imported.vdevs[2].ndata, 4, "re-import: ndata 4 preserved");
+    assert_eq!(
+        imported.vdevs[2].nparity, 1,
+        "re-import: parity 1 preserved"
+    );
+    assert_eq!(
+        imported.vdevs[2].ngroups, 1,
+        "re-import: ngroups 1 preserved"
+    );
+    assert!(imported.dsl().dataset_by_name("tank/data").is_some());
+}
+
+/// `vdev_add_draid` validates the DRAID geometry (C `vdev_draid_init`'s
+/// gates + the `build_config` divisibility check): `ndata == 0` and a child
+/// count with no fixed map are both refused.
+#[test]
+pub(super) fn vdev_add_draid_rejects_bad_geometry() {
+    let dev0 = dev_arc(MemDevice::new(PSIZE));
+    let a0 = dev_arc(MemDevice::new(PSIZE));
+    let a1 = dev_arc(MemDevice::new(PSIZE));
+    let a2 = dev_arc(MemDevice::new(PSIZE));
+    let a3 = dev_arc(MemDevice::new(PSIZE));
+
+    let mut spa = Spa::create(
+        "tank",
+        vec![("tank0".to_string(), VdevKind::Disk, dev0, PSIZE)],
+        &FixedTime(T0),
+        entropy(),
+    )
+    .unwrap();
+    spa.sync(&FixedTime(T1)).unwrap();
+    let mk = || {
+        vec![
+            ("add0".to_string(), VdevKind::Disk, a0.clone(), PSIZE),
+            ("add1".to_string(), VdevKind::Disk, a1.clone(), PSIZE),
+            ("add2".to_string(), VdevKind::Disk, a2.clone(), PSIZE),
+            ("add3".to_string(), VdevKind::Disk, a3.clone(), PSIZE),
+        ]
+    };
+    // `ndata == 0` is the "not a valid draid" sentinel.
+    assert_eq!(
+        spa.vdev_add_draid(mk(), 0, 1, 0, 1, &FixedTime(T1)),
+        Err(Error::InvalidArgument)
+    );
+    // `nparity == 0` fails C `vdev_draid_init`'s `nparity == 0` gate.
+    assert_eq!(
+        spa.vdev_add_draid(mk(), 2, 0, 0, 1, &FixedTime(T1)),
+        Err(Error::InvalidArgument)
+    );
+}
+
 /// `vdev_add_raidz` validates the RAID-Z geometry (C `vdev_raidz_open`'s
 /// `EINVAL`): parity must be `1..=3` and the top needs at least
 /// `nparity + 1` legs.

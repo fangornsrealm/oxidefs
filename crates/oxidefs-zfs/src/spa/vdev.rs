@@ -48,7 +48,7 @@ impl Spa {
         leaves: Vec<(String, VdevKind, Arc<dyn BlockIo>, u64)>,
         time: &dyn TimeSource,
     ) -> OxideResult<()> {
-        self.vdev_add_impl(leaves, 0, time)
+        self.vdev_add_impl(leaves, 0, None, time)
     }
 
     /// Add a new **RAID-Z** top to the pool (C `zpool add pool raidz[N]…`):
@@ -70,13 +70,44 @@ impl Spa {
         if nparity == 0 {
             return Err(Error::InvalidArgument);
         }
-        self.vdev_add_impl(leaves, nparity, time)
+        self.vdev_add_impl(leaves, nparity, None, time)
+    }
+
+    /// Add a new **DRAID** top to the pool (C `zpool add pool draid[N]…`):
+    /// the leaves become one `draid` composite with the geometry
+    /// `(ndata, nparity, nspares, ngroups)`. The same config-only / identity
+    /// contract as [`Self::vdev_add`] applies (the top is non-allocating, W1),
+    /// and the draid keys (`ndata` / `nparity` / `nspares` / `ngroups`) are
+    /// carried in the top's label so a re-import round-trips them (C
+    /// `vdev_draid_init` reads `draid_ndata` / `draid_nparity` /
+    /// `draid_nspares` / `draid_ngroups`).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidArgument`] — the geometry fails C `vdev_draid_init`'s
+    ///   gates or the `build_config` divisibility check (a map must exist for
+    ///   the child count), or `ndata == 0`;
+    /// - [`Self::vdev_add`]'s errors.
+    pub fn vdev_add_draid(
+        &mut self,
+        leaves: Vec<(String, VdevKind, Arc<dyn BlockIo>, u64)>,
+        ndata: u8,
+        nparity: u8,
+        nspares: u8,
+        ngroups: u8,
+        time: &dyn TimeSource,
+    ) -> OxideResult<()> {
+        if ndata == 0 || nparity == 0 {
+            return Err(Error::InvalidArgument);
+        }
+        self.vdev_add_impl(leaves, 0, Some((ndata, nparity, nspares, ngroups)), time)
     }
 
     fn vdev_add_impl(
         &mut self,
         leaves: Vec<(String, VdevKind, Arc<dyn BlockIo>, u64)>,
         nparity: u8,
+        draid: Option<(u8, u8, u8, u8)>,
         time: &dyn TimeSource,
     ) -> OxideResult<()> {
         if self.state != SpaState::Open {
@@ -88,6 +119,24 @@ impl Spa {
         if nparity > 0 {
             let max = crate::vdev::raidz_math::VDEV_RAIDZ_MAXPARITY as u8;
             if nparity < 1 || nparity > max || leaves.len() < nparity as usize + 1 {
+                return Err(Error::InvalidArgument);
+            }
+        }
+        if let Some((ndata, d_nparity, nspares, ngroups)) = draid {
+            // C `vdev_draid_init` gates (vdev_draid.c:2224) + the
+            // `build_config` divisibility check — the same the create path
+            // enforces: a fixed map must exist for the child count, and the
+            // group layout must divide evenly.
+            if crate::vdev::draid_types::lookup_map(leaves.len() as u64).is_none()
+                || crate::vdev::draid_types::build_config(
+                    ndata as u64,
+                    d_nparity as u64,
+                    nspares as u64,
+                    ngroups as u64,
+                    leaves.len() as u64,
+                )
+                .is_none()
+            {
                 return Err(Error::InvalidArgument);
             }
         }
@@ -135,7 +184,41 @@ impl Spa {
         let mut new_devices: Vec<Option<Arc<dyn BlockIo>>> = Vec::new();
         let mut new_psizes: Vec<u64> = Vec::new();
 
-        if nparity > 0 {
+        if let Some((ndata, d_nparity, nspares, ngroups)) = draid {
+            // A DRAID top (C `zpool add pool draid[N]…`): `root → draid → legs`,
+            // the same shape the create path builds in
+            // [`Self::create_setup_draid`] — `draid_new` + the `ndata` /
+            // `nparity` / `nspares` / `ngroups` keys (the import reads them
+            // back from the label's `draid_*` keys, C `vdev_draid_init`).
+            let mut draid =
+                crate::vdev::draid::draid_new(None, guid_from_seed(&self.name, top_index as u64))?;
+            draid.ndata = ndata;
+            draid.nparity = d_nparity;
+            draid.nspares = nspares;
+            draid.ngroups = ngroups;
+            draid.top = Some(top_id); // the draid is its own top
+            draid.parent = Some(root_id);
+            // oxide's MVP add is **config-only** (no metaslabs / space maps,
+            // W1): mark the top non-allocating so the re-emit is faithful and
+            // C's `vdev_metaslab_init` skips it (vdev.c:1632).
+            draid.noalloc = true;
+            new_vdevs.push(draid);
+            new_devices.push(None);
+            new_psizes.push(0);
+            for (path, kind, dev, psize) in &leaves {
+                let index = top_index + new_vdevs.len();
+                let mut leaf = new_leaf(*kind, path, guid_from_seed(path, index as u64))?;
+                leaf.top = Some(top_id);
+                leaf.parent = Some(top_id);
+                new_vdevs.push(leaf);
+                new_devices.push(Some(Arc::clone(dev)));
+                new_psizes.push(*psize);
+            }
+            let children = (top_index + 1..top_index + new_vdevs.len())
+                .map(|i| NonZeroU64::try_from(i as u64 + 1).expect("vdev id fits"))
+                .collect();
+            new_vdevs[0].children = children;
+        } else if nparity > 0 {
             // A RAID-Z top (C `zpool add pool raidz[N]…`): `root → raidz → legs`.
             // The first `nparity` legs are the parity columns, the rest data
             // (the legs keep the user's config order; the executor maps window
