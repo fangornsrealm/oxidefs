@@ -13,15 +13,15 @@ the real gaps.
 
 | Gap | What | Status |
 |-----|------|--------|
-| **G-1** | Compression mutate gate (non-`off`/`lz4`) | **open** (engine/CLI wiring) |
-| **G-2** | Encryption end-to-end | **open** (engine/CLI wiring) |
+| **G-1** | Compression mutate gate (non-`off`/`lz4`) | **DONE** (2026-12-29, `a0a1f261`: gate queries `ZioCompress::from_name(s).is_implemented()` — single source of truth; codec tests green incl. `compression_implemented_set`) |
+| **G-2** | Encryption end-to-end | **DONE** (2026-12-29, `e18e1168`: gate lifted + per-keyring registration under head's + snapshot's dsobj; `encrypted_write_read_roundtrip_and_key_binding` + all C-oracle cipher tests green) |
 | **G-3** | draid on `opool add` | **DONE** (CLI + dispatch + engine + live-verified) |
 | **G-4** | Kernel-leg redundant pool **create** | **DONE** (crash fix + multi-leg create + live-verified) |
 | **G-5** | Kernel-leg **ZPL data plane** (fs format / write / read / …) | **DONE** (2026-12-30: `get_data` infinite-loop + 1 MiB cap fixed; 8 KiB→4 MiB round-trip green; `lc_single_ox` data-plane chain — mount/write/read/rename/remove/chmod/utime/snapshot/clone — all PASS) |
 | **G-6** | Multi-leg **C→OxideFS import** (EIO on redundant tops) | **open** (single-leg imports work) |
 | **G-7** | Add-on vdev **surface** (spares/logs/specials/caches in status + topology) | **open** (create accepts them but drops them from the config) |
 | **G-8** | zfs-side `special=`/`log=`/`spare=` need **real block devices** | **environmental** (not an oxide defect — this box has no spare block devices) |
-| **G-9** | `make -C kernel` from cold state intermittently no-ops the nested kbuild | **open** (build-system quirk; warm-cache `ko` path works — see G-9 for the workaround + next steps) |
+| **G-9** | `make -C kernel` from cold state no-opsed the nested kbuild | **DONE** (2026-12-30: expansion-time `$(error)` guard in the `all` recipe aborted cold builds before the nested make ran; replaced with a run-time `test -f` check — cold `make -C kernel` now builds clean, rc 0, both gates green) |
 
 The 2026-12-30 lifecycle matrix (22 cells, box 6.18.67-1-lts, fresh
 insmod→rmmod, sentinels INTACT ×117) verified:
@@ -440,70 +440,44 @@ These are the gaps that are genuinely present on the Linux oxide legs today.
 - **Remaining (the import path):** the **multi-leg import** is still
   single-leg-only (G-6) — the create path is done, the import path is not.
 
-### G-9 — `make -C kernel` from a cold state intermittently no-ops the nested kbuild  *(priority: medium, build-system)* — **OPEN (documented 2026-12-30)**
+### G-9 — `make -C kernel` from a cold state no-opsed the nested kbuild  *(priority: medium, build-system)* — **DONE (2026-12-30): root-caused + fixed + verified; the guard was a make-expansion-time `$(error)`, not a cache quirk**
 
-- **Symptom:** `make -C kernel` (the canonical entry point, which runs `prep`
-  → recopy the kernel tree to `kernel/build-<release>` → then the nested
-  `modules` make) sometimes produces **no** `RUSTC [M] oxidefs_main.o` line:
-  the closure (`rust/build-libs.sh`) completes, `all` reports "oxidefs.ko not
-  found after modules build", and the module log ends after `== done ==`.
-  The exit is a clean failure (rc 2) but with **zero** kbuild output and
-  **no error message** — the nested `$(MAKE) -C $(KDIR) M=$(PWD) modules`
-  runs and exits 0 having built nothing.
-- **Confirmed working path:** the *identical* recipe, run as the module's
-  **`ko` target** (`make KDIR=<warm-cache> ko`), builds `LD [M] oxidefs.ko`
-  + `BTF` cleanly (Build ID `fc97b6d2…` reproduced). The difference is that
-  `ko` runs the nested kbuild against an *existing* (warm) cache, whereas
-  `prep` wipes + recopies it. I.e. **fresh recopied cache + nested kbuild =
-  silent no-op; warm cache + same kbuild = build.**
-- **What was ruled out (evidence, 2026-12-30):**
-  - Not a `RUSTFLAGS_MODULE` `--cfg` quote-stripping issue — the `all` recipe
-    single-quotes the whole value correctly (verified via `make -n` and by
-    `ko` succeeding with it).
-  - Not the `$(if … $(error …))` aborting `make -n` — that is a `make -n`
-    parse-time artifact (it evaluates `$(wildcard oxidefs.ko)` against the
-    *current* filesystem), not the real recipe.
-  - Not stale module-dir state — `make -C kernel clean` + a `find … -delete`
-    of `*.o *.ko *.cmd *.mod *.d modules.order Module.symvers` leaves the
-    module dir clean, yet the next `make -C kernel` still no-ops while `ko`
-    on the same cache works.
-  - Not a missing closure — `liballoc.rlib` + all 33 rlibs are present and
-    fresh under `rust/oxlibs-build-<release>/` before the failing run.
-- **Hypothesis (unconfirmed):** the freshly `cp -a`'d cache carries kbuild
-  build state (a `modules.order` / `Module.symvers` / `.command` / `.o`
-  residue, or a `scripts/target.json` the fresh tree regenerates) that makes
-  the nested kbuild believe the module is already up-to-date and skip it —
-  but a warm cache (from a prior successful build) has been rewritten by
-  kbuild so the same nested kbuild *does* rebuild. The exact state that
-  diverges has not been isolated.
-- **To do (next session):**
-  - [ ] Reproduce from a truly cold state: `make -C kernel clean-all`
-        (removes `build-<release>/` + the log) → `make -C kernel`. Confirm the
-        no-op is reproducible (not just a fluke of prior session state).
-  - [ ] Diff `kernel/build-<release>/` right after `prep` vs right after a
-        successful `ko` run: list every file that exists in one and not the
-        other (`diff <(ls -R after_prep) <(ls -R after_ko)`). That diff is
-        the root cause.
-  - [ ] Likely fix (to be confirmed by the diff): in `kernel/Makefile`
-        `prep`, also `rm -rf $(CACHE)/oxidefs.ko* $(CACHE)/modules.order
-        $(CACHE)/Module.symvers $(CACHE)/.tmp_versions` (or the specific
-        residue the diff reveals) *after* `cp -a`, so the nested kbuild never
-        sees a module as pre-built.
-  - [ ] If the fix is a one-line `prep` addition, fold it into G-9 and mark
-        DONE; if it is a deeper kbuild interaction (e.g. the fresh tree
-        re-runs `scripts/generate_rust_target` and the cache ends up with a
-        `target.json` whose recorded source paths don't match the cache),
-        document the workaround (build via `make KDIR=<warm-cache> ko` after
-        a one-time `prep`) in `kernel/Makefile` `help` and leave G-9 open.
-- **Workaround (works today, no box risk):** after a `clean-all`, run
-  `make -C kernel` **once** (it `prep`s + fails the nested build but leaves a
-  warm cache), then `make KDIR=$(cd kernel/build-<release> && pwd) ko`
-  (the committed `ko` target) — the second run always builds. Alternatively,
-  never `clean-all` and just `make -C kernel` (it reuses the warm cache and
-  the nested build succeeds). **Do not** `make -C kernel clean-all` casually
-  — it wipes the working closure rlibs and forces a full `rust/build-libs.sh`
-  rebuild (~5–10 min) that depends on the `build-libs.sh` RUSTSRC fix
-  (already committed, `4fe5942f`).
+- **Root cause (2026-12-30):** the `all` recipe's post-build guard
+
+  ```make
+  $(if $(wildcard $(PWD)/oxidefs.ko),, $(error oxidefs.ko not found after modules build))
+  ```
+
+  is a **make-expansion-time** construct: `$(wildcard …)` / `$(error …)` are
+  make functions, evaluated by make as it expands the recipe — *before any
+  shell line runs*. On a cold build (no `oxidefs.ko` on disk yet) `$(error)`
+  fires **at expansion time** and aborts the recipe *before the nested
+  `$(MAKE) … modules` line ever executes* — the whole "silent no-op": the
+  closure builds, then no `RUSTC [M]`, no kbuild output, rc 2, and the error
+  line number pointing *into* the recipe. It was not a cache quirk at all:
+  builds only ever "succeeded" when an `oxidefs.ko` already happened to be
+  present (making `$(wildcard)` true) — which is why a prior `ko` build made
+  the next `make -C kernel` look fine and `clean-all` made it fail.
+- **Fix (one line, `kernel/oxidefs-kmodule/Makefile`):** replace the
+  expansion-time guard with a **run-time** shell check that executes after
+  the nested make:
+
+  ```make
+  @test -f "$(PWD)/oxidefs.ko" || { echo "oxidefs.ko not found after modules build" >&2; exit 1; }
+  ```
+
+  with a comment warning that make expands `$( … )` calls in recipe lines
+  even inside comments, so a wildcard/error guard there would keep breaking
+  cold builds.
+- **Verified (2026-12-30):** truly cold state (`clean-all` + wipe `*.o *.ko
+  *.cmd *.mod *.d modules.order`), then `make -C kernel` → **rc 0**,
+  `RUSTC [M] oxidefs_main.o` + `LD [M] oxidefs.ko` + `BTF [M] oxidefs.ko`,
+  both stack gates pass (`GATE: worst segment 14448 B vs effective budget
+  14800 B → OK`; `3443 functions, all frames <= 16384 bytes OK`), `.ko` at
+  `kernel/oxidefs-kmodule/oxidefs.ko` (Build ID `fc97b6d2…`).
+- **Note:** `make -n all` on a cold state still shows a spurious
+  `modpost: No rule to make target 'modules.order'` — a dry-run artifact
+  (`make -n` never writes `modules.order`), not a real failure.
 
 ## Docs to fix (stale / inaccurate)
 

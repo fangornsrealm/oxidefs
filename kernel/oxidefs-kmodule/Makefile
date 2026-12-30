@@ -249,7 +249,13 @@ all: oxlibs
 	    OXLTREE='$(OXLTREE)' \
 	    modules
 	# A regression is a BUILD ERROR here, not a VM reboot on `insmod`.
-	$(if $(wildcard $(PWD)/oxidefs.ko),, $(error oxidefs.ko not found after modules build))
+	# NOTE: this is a *shell* (run-time) check. Do NOT replace it with a
+	# make-level guard: make expands function calls in recipe lines even
+	# inside comments, so a wildcard/error guard would fire at expansion
+	# time (before the nested modules make runs) and abort every cold
+	# build (the G-9 "silent no-op" — the live guard had been sitting in
+	# the old comment text all along).
+	@test -f "$(PWD)/oxidefs.ko" || { echo "oxidefs.ko not found after modules build" >&2; exit 1; }
 	# AUTHORITATIVE stack-depth gate (chain-aware, seam-aware) — see the
 	# STACK_* block above for why this is the real check.
 	@echo "== stack-depth gate: chain-aware oracle (tools/stack-audit) =="
