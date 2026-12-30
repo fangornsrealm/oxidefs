@@ -212,44 +212,106 @@ fn vdev_path(root: &str, name: Option<&str>, vdev_spec: &[u8]) -> OxideResult<St
 
 impl PoolBackend for OxidefsKernelBackend {
     fn create_pool(&self, name: &str, vdev_spec: &[u8]) -> OxideResult<Box<Spa>> {
-        let path = vdev_path(&self.root, Some(name), vdev_spec)?;
-        // Decode `size` allocation-free (via the BorrowedNvlist view) — the
-        // box-panic fix (no owned Nvlist, no String per field). `get_u64` is
-        // allocation-free (a scalar read).
-        // Decode `size` allocation-free (via the BorrowedNvlist view) — the
-        // box-panic fix (no owned Nvlist, no String per field). An EMPTY
-        // vdev_spec (no input) → the default (128M).
-        let size = match oxidefs_nvpair::BorrowedNvlist::parse(vdev_spec) {
-            Ok(view) => view.get_u64("size"),
-            Err(_) => None,
+        // Decode the multi-leg vdev spec (allocation-free, via the
+        // BorrowedNvlist view — the box-panic fix; no owned Nvlist, no
+        // String per field in the ioctl context). The spec carries:
+        //   kind          : "single" | "mirror" | "raidz" | "draid"
+        //   legcount      : number of legs
+        //   path0..pathN-1: per-leg device paths
+        //   size          : per-leg size (default 128 MiB)
+        //   parity        : raidz parity (1..=3)
+        //   draid_ndata, draid_nparity, draid_nspares, draid_ngroups
+        // The view must outlive any `&str` we borrow from it, so keep it
+        // alive to the end of the function.
+        let view = match oxidefs_nvpair::BorrowedNvlist::parse(vdev_spec) {
+            Ok(v) => v,
+            Err(_) => return Err(EngineError::InvalidArgument),
         };
-        let vdev_size = size.unwrap_or(128 << 20);
+        let kind = view
+            .get_string("kind")
+            .unwrap_or("single")
+            .to_string();
+        let legcount = view.get_u64("legcount").unwrap_or(1) as usize;
+        if legcount == 0 {
+            return Err(EngineError::InvalidArgument);
+        }
+        let vdev_size = view.get_u64("size").unwrap_or(128 << 20);
+        let parity = view.get_u64("parity").unwrap_or(1) as u8;
+        let d_ndata = view.get_u64("draid_ndata").unwrap_or(0) as u8;
+        let d_nparity = view.get_u64("draid_nparity").unwrap_or(parity as u64) as u8;
+        let d_nspares = view.get_u64("draid_nspares").unwrap_or(0) as u8;
+        let d_ngroups = view.get_u64("draid_ngroups").unwrap_or(1) as u8;
 
-        // `oxidefs_vdev_open` → C `filp_open` reads a NUL-terminated C string
-        // from kernel memory. A Rust `String` is *not* NUL-terminated, so pass
-        // a `CString` (bytes + trailing NUL) and keep it alive across the call.
-        let cpath = CString::new(path.as_str()).map_err(|_| EngineError::InvalidArgument)?;
-        let file = unsafe { oxidefs_vdev_open(cpath.as_ptr(), 1) };
-        let file = non_null(file)?;
-        unsafe {
-            if oxidefs_vdev_truncate(file.as_ptr(), vdev_size as i64) < 0 {
-                oxidefs_vdev_close(file.as_ptr());
-                return Err(EngineError::Io);
+        // Open each leg (create + truncate to vdev_size) and build the
+        // `Vec<(path, kind, device, psize)>` leaf list the engine wants.
+        let mut leaves: Vec<(String, VdevKind, Arc<dyn BlockIo>, u64)> =
+            Vec::with_capacity(legcount);
+        for i in 0..legcount {
+            // path0..pathN-1; a bare `path` key is honoured for the
+            // single-leg case (backward compat with the old wire format).
+            // `format!` is a bounded heap alloc (one small String per leg);
+            // safe in the ioctl's normal process context (not fault/atomic).
+            let key = format!("path{i}");
+            let path = view
+                .get_string(key.as_str())
+                .or_else(|| view.get_string("path"))
+                .map(|p| p.to_string())
+                .or_else(|| {
+                    // No explicit path: derive `{root}/{pool}.vdev{i}`
+                    // (single-leg → no suffix, the legacy form).
+                    if self.root.is_empty() {
+                        None
+                    } else if i == 0 && legcount == 1 {
+                        Some(format!("{}/{}.vdev", self.root, name))
+                    } else {
+                        Some(format!("{}/{}.vdev{i}", self.root, name))
+                    }
+                })
+                .ok_or(EngineError::InvalidArgument)?;
+            let cpath = CString::new(path.as_str()).map_err(|_| EngineError::InvalidArgument)?;
+            let file = unsafe { oxidefs_vdev_open(cpath.as_ptr(), 1) };
+            let file = non_null(file)?;
+            unsafe {
+                if oxidefs_vdev_truncate(file.as_ptr(), vdev_size as i64) < 0 {
+                    oxidefs_vdev_close(file.as_ptr());
+                    return Err(EngineError::Io);
+                }
             }
+            let io = KernelVdev(file);
+            let dev = Arc::from_concrete(Arc::new(io));
+            leaves.push((path, VdevKind::File, dev, vdev_size));
         }
 
-        let io = KernelVdev(file);
-        let dev = Arc::from_concrete(Arc::new(io));
-        let leaves = vec![(path, VdevKind::File, dev, vdev_size)];
         // The entropy source (Component 4): the deterministic
         // `SplitMixEntropy` fixture (C draws from `random_get_pseudo_bytes`;
         // the oracle masks the values).
-        Spa::create(
-            name,
-            leaves,
-            &self.time,
-            entropy_arc(SplitMixEntropy::default()),
-        )
+        let entropy = entropy_arc(SplitMixEntropy::default());
+        // Dispatch on the vdev kind.
+        match kind.as_str() {
+            "single" => Spa::create(name, leaves, &self.time, entropy),
+            "mirror" => Spa::create(name, leaves, &self.time, entropy), // 1 leaf → single, ≥2 → mirror
+            "raidz" => Spa::create_raidz(name, leaves, parity, &self.time, entropy),
+            "draid" => {
+                // The CLI derives `draid_ndata` from the leg count when not
+                // given explicitly (C `zpool create draid`'s default).
+                let ndata = if d_ndata == 0 {
+                    (legcount as u8).saturating_sub(d_nparity).saturating_sub(d_nspares)
+                } else {
+                    d_ndata
+                };
+                Spa::create_draid(
+                    name,
+                    leaves,
+                    ndata,
+                    d_nparity,
+                    d_nspares,
+                    d_ngroups,
+                    &self.time,
+                    entropy,
+                )
+            }
+            _ => Err(EngineError::InvalidArgument),
+        }
     }
 
     fn open_pool(&self, name: &str, vdev_spec: &[u8], force: bool) -> OxideResult<Box<Spa>> {

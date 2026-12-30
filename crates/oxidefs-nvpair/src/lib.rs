@@ -77,6 +77,14 @@ pub trait NvInput {
     fn get_string(&self, name: &str) -> Option<&str>;
     /// Get a `DATA_TYPE_UINT64` pair (allocation-free — a scalar read).
     fn get_u64(&self, name: &str) -> Option<u64>;
+    /// Get a `DATA_TYPE_BYTE_ARRAY` pair as a `&[u8]` (a borrow over the
+    /// wire bytes — no copy). Default: `None` (a backend without the
+    /// accessor treats every byte-array pair as absent). Used by the ZPL
+    /// data-plane handler (`ZFS_IOC_FS_OP`) to read a `write` payload
+    /// without an owned alloc on the fault/atomic path.
+    fn get_data(&self, _name: &str) -> Option<&[u8]> {
+        None
+    }
     // NOTE: `get_string_array` is deliberately NOT in this trait — it
     // inherently returns owned data (the tags are used as owned `String`s by
     // the handler), so it can't be allocation-free. The one handler that uses
@@ -914,6 +922,9 @@ impl NvInput for Nvlist {
     }
     fn get_u64(&self, name: &str) -> Option<u64> {
         self.get_u64(name)
+    }
+    fn get_data(&self, name: &str) -> Option<&[u8]> {
+        self.get_data(name)
     }
 }
 

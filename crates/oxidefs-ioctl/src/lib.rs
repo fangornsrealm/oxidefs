@@ -228,6 +228,23 @@ pub const ZFS_IOC_DDT_PRUNE: u32 = 0x5a59;
 /// `ZFS_IOC_POOL_CONDENSE` (0x5a5a).
 pub const ZFS_IOC_POOL_CONDENSE: u32 = 0x5a5a;
 
+/// `ZFS_IOC_FS_OP` (0x5a5b) — the ZPL data-plane (G-5): one ioctl
+/// covering the `ofs fs <op>` surface (create / mkdir / write / read /
+/// rm / rmdir / mv / chmod / utime / ls / stat). The input nvlist
+/// carries `op` (a name from the engine's VFS surface), `path`
+/// (relative to the dataset root, for the leaf-targeted ops), and the
+/// op-specific fields (`data` / `offset` / `len` / `mode` / `time` /
+/// `src` for mv). The output nvlist carries the `data` for a `read`
+/// (everything else is empty). The dispatch arm resolves the dataset
+/// (`pool_name` in `zc_name`), opens its `Zfs` (the `DslPool::
+/// zpl_mount_c` chain), runs the op, and commits the write
+/// (`Zfs::close` → `DslPool::adopt_dataset_objset_sb`). The op runs
+/// on the 15.12 engine kworker (a fresh 16 KiB stack) — the same
+/// context the working dataset arms (`handle_create` /
+/// `handle_snapshot` / `handle_clone`) use — so the deep `Zfs::
+/// write` / `Zfs::create` frames stay off the ioctl's stack.
+pub const ZFS_IOC_FS_OP: u32 = ZFS_IOC_FIRST + 91; // 0x5a5b
+
 /// `ZFS_IOC_RECEIVE` — deprecated alias for `ZFS_IOC_RECV` (0x5a1b).
 pub const ZFS_IOC_RECEIVE: u32 = ZFS_IOC_RECV;
 
@@ -307,6 +324,9 @@ pub enum IocCmd {
     SendSpace,
     Receive,
 
+    // -- ZPL data plane (G-5, kernel leg) ---------------------------------
+    FsOp,
+
     // -- Misc ----------------------------------------------------------------
     Clear,
     ErrorLog,
@@ -318,7 +338,7 @@ impl IocCmd {
     /// Note: `VdevGetProp` and `VdevGetProps` both map to
     /// `ZFS_IOC_VDEV_GET_PROPS` (`0x5a55`), so the 58 variants cover
     /// **57 unique** ioctl codes.
-    pub const ALL: [IocCmd; 58] = [
+    pub const ALL: [IocCmd; 59] = [
         Self::PoolCreate,
         Self::PoolDestroy,
         Self::PoolImport,
@@ -375,6 +395,7 @@ impl IocCmd {
         Self::SendProgress,
         Self::SendSpace,
         Self::Receive,
+        Self::FsOp,
         Self::Clear,
         Self::ErrorLog,
     ];
@@ -437,6 +458,7 @@ impl IocCmd {
             ZFS_IOC_SNAPSHOT_LIST_NEXT => Self::SnapshotListNext,
             ZFS_IOC_OBJ_TO_STATS => Self::ObjToStats,
             ZFS_IOC_SEND => Self::Send,
+            ZFS_IOC_FS_OP => Self::FsOp,
             ZFS_IOC_SEND_NEW => Self::SendNew,
             ZFS_IOC_SEND_PROGRESS => Self::SendProgress,
             ZFS_IOC_SEND_SPACE => Self::SendSpace,
@@ -507,6 +529,7 @@ impl IocCmd {
             Self::SendProgress => ZFS_IOC_SEND_PROGRESS,
             Self::SendSpace => ZFS_IOC_SEND_SPACE,
             Self::Receive => ZFS_IOC_RECEIVE,
+            Self::FsOp => ZFS_IOC_FS_OP,
             Self::Clear => ZFS_IOC_CLEAR,
             Self::ErrorLog => ZFS_IOC_ERROR_LOG,
         }

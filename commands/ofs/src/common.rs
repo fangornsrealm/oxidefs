@@ -219,7 +219,13 @@ pub fn dispatch_via_kernel_reply(cmd: IocCmd, name: &str, src: Option<&Nvlist>) 
     // Pack the payload (native wire format the kernel's `src_nvlist()`
     // decodes). The `Vec` outlives the ioctl call, so its pointer stays valid.
     let src_bytes = src.map(Nvlist::pack);
-    match ioctl_call_on_with_src(dev, name, cmd, src_bytes.as_deref(), 256 * 1024) {
+    // Reply buffer: 16 MiB, matching the kernel's `MAX_NVLIST_SRC_SIZE`
+    // cap (raised from 1 MiB for the G-5 data plane — a `fs read` of a
+    // 4 MiB file packs a 4 MiB reply nvlist, which overflows the old
+    // 256 KiB buffer and the kernel's old 1 MiB cap). The buffer is
+    // allocated once per ioctl (heap, process context — legal) and freed
+    // when `ioctl_call_on_with_src` returns.
+    match ioctl_call_on_with_src(dev, name, cmd, src_bytes.as_deref(), 16 * 1024 * 1024) {
         Ok((dst, cookie, _zc)) => {
             if cookie != 0 {
                 // In-band engine errno (the adapter sets `zc_cookie` on

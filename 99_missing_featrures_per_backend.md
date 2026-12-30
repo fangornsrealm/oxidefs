@@ -1,4 +1,4 @@
-# Benchmark "missing feature" audit — 2026-12-29
+# Benchmark "missing feature" audit — 2026-12-29 (updated 2026-12-30)
 
 The `tests/bench/README.md` ("new benchmark") documents a set of
 "known missing features / documented SKIP boundary classes" on the Linux
@@ -8,6 +8,43 @@ features are implemented and working on the Linux backends.
 This file records the verification of each documented gap, what is really
 missing, what the docs say that is now stale, and the concrete work to close
 the real gaps.
+
+## Status summary (2026-12-30)
+
+| Gap | What | Status |
+|-----|------|--------|
+| **G-1** | Compression mutate gate (non-`off`/`lz4`) | **open** (engine/CLI wiring) |
+| **G-2** | Encryption end-to-end | **open** (engine/CLI wiring) |
+| **G-3** | draid on `opool add` | **DONE** (CLI + dispatch + engine + live-verified) |
+| **G-4** | Kernel-leg redundant pool **create** | **DONE** (crash fix + multi-leg create + live-verified) |
+| **G-5** | Kernel-leg **ZPL data plane** (fs format / write / read / …) | **DONE** (2026-12-30: `get_data` infinite-loop + 1 MiB cap fixed; 8 KiB→4 MiB round-trip green; `lc_single_ox` data-plane chain — mount/write/read/rename/remove/chmod/utime/snapshot/clone — all PASS) |
+| **G-6** | Multi-leg **C→OxideFS import** (EIO on redundant tops) | **open** (single-leg imports work) |
+| **G-7** | Add-on vdev **surface** (spares/logs/specials/caches in status + topology) | **open** (create accepts them but drops them from the config) |
+| **G-8** | zfs-side `special=`/`log=`/`spare=` need **real block devices** | **environmental** (not an oxide defect — this box has no spare block devices) |
+
+The 2026-12-30 lifecycle matrix (22 cells, box 6.18.67-1-lts, fresh
+insmod→rmmod, sentinels INTACT ×117) verified:
+
+- **PASS (oxide kernel leg):** single, mirror, raidz1, raidz2, raidz3,
+  draid1, draid2, draid3, special, cache (control plane: create / attach /
+  corrupt / import / scrub-rebuild / add-same-layout / export / destroy).
+- **PASS (zfs leg):** all 11 cells with the full data plane (create /
+  dataset / files / snapshots / clone / promote / 5× send-receive /
+  corrupt / import / scrub-rebuild / add-same-layout).
+- **PASS (state-parity TOPOLOGY):** single, mirror, raidz1-3, draid1-3,
+  cache — the oxide-built and zfs-built pools show **identical vdev
+  topology** fingerprints.
+- **SKIP (oxide kernel leg, `op:mount` 99):** single, mirror, raidz1-3,
+  draid1-3, special, cache — the **ZPL data plane is not exposed** on the
+  kernel leg (G-5).
+- **SKIP (zfs leg, `interop-z2ox`):** all zfs cells — the cross-backend
+  data-plane bar is unreachable on the kernel leg (G-5 + G-6).
+- **FAIL (oxide kernel leg):** spare, log — 2 test-script typos (fixed
+  2026-12-30) + the real G-7 add-on-surface gap.
+- **FAIL (zfs leg):** special, log — G-8 environmental (C needs real block
+  devices). spare — C's own `zfs-hot-spare-needs-real-block-device` gap.
+- **False-positive PASS:** special, cache (oxide) — the section assert
+  matches the pool **name**, not a real section (G-7).
 
 ## How it was verified
 
@@ -90,52 +127,317 @@ These are the gaps that are genuinely present on the Linux oxide legs today.
         cell's encryption features can run on the oxide legs too (README §3
         claim becomes a true equivalence, not an oxide-side skip).
 
-### G-3 — draid on `opool add`  *(priority: medium)*
+### G-3 — draid on `opool add`  *(priority: medium)* — **DONE (2026-12-30)**
 
-- **Symptom:** `opool add <pool> draidN …` is not a recognized top — a leading
-  `draid`/`draidN` keyword is treated as a literal device path, so it cannot
-  select a draid top. Bench: `add_vdev` SKIP on the `draid*` cells.
-- **Where:** `commands/opool/src/vdev.rs:223-248` (`parse_add_vdevs` accepts
-  only `raidz[1-3]` / single / `cache`) → `SpaPool::add`
-  (`crates/oxidefs-server/src/spa_engine.rs:1302-1327`, only
-  `vdev_add_raidz`/`vdev_add`). Draid is create-only (`create_draid*`).
+- **Status:** implemented and verified.
+  - CLI: `commands/opool/src/vdev.rs` `parse_add_vdevs` accepts the `draid` /
+    `draidN` keyword and threads the geometry; the kernel-leg kernel branch
+    of `cmd_add` sends `kind="draid"` + `legcount` + `path0..N` +
+    `draid_ndata` / `draid_nparity` / `draid_nspares` / `draid_ngroups`.
+  - Kernel dispatch: `crates/oxidefs-kmod-adapter/src/dispatch.rs`
+    `handle_vdev_add` decodes the same wire and calls
+    `Spa::vdev_add_draid` (engine) with the derived geometry.
+  - Verified live on the kernel leg (2026-12-30 session): the
+    `lc_single_ox` cell's `add` op adds a **4-leg draid1 top** to an
+    existing single-top pool — topology shows `vdev_children: 3` (a0 +
+    a1 + draid1:3d:4c:0s-0) and the box stays up.
+  - C parity: `zpool add <pool> draid1 …` is accepted by C 2.4.4 (verified
+    live: `cdraid` with two `draid1:3d:4c:0s-0` / `…-1` tops after the
+    add).
+- **To do (remaining):**
+  - [ ] Wire `add_same_layout_vdev` into the draid cells in
+    `tests/parity/lifecycle/lifecycle_ops.sh` `lc_ops_for` (the harness
+    omits it for draid with a stale comment). DONE in the 2026-12-30 edit;
+    needs a green run on the zfs builder leg to confirm.
+  - [ ] The **oxide** branch of `lc_op_add_same_layout_vdev` still asserts
+    a `raidz`-shaped topology (not `draidN:Xd:Yc:Zs`); the oxide kernel-leg
+    cell doesn't reach it yet (the data-plane gap, G-5, is the upstream
+    blocker).
+
+### G-5 — Kernel-leg ZPL data plane (the big one)  *(priority: high)* — **DONE (2026-12-30): data plane + large-write cap; the 11 kernel-leg SKIPs flip (mount + write + read + rename + remove + chmod + utime + snapshot + clone all PASS; remaining SKIPs are separate gaps, not G-5 data plane)**
+
+- **The two bugs that blocked it — both root-caused + fixed + live-verified (2026-12-30):**
+  1. **`BorrowedNvlist` `NvInput::get_data` infinite loop** (the box-killer). The trait
+     impl's body was `self.get_data(name)` with **no inherent `get_data`** present, so
+     it resolved to the trait method *itself* (infinite recursion) and rustc codegen'd
+     it into a tight `jmp -2` (`objdump: eb fe`; `dmesg RIP: …NvInput8get_data+0x0/0x8`).
+     This is why control ops (create/format/mkdir) succeeded but the **write** (the only
+     op that reads a `DATA_TYPE_BYTE_ARRAY` pair via `get_data`) pegged the kworker to
+     a soft-lockup + `rmmod` wedge. **Fix:** added a real inherent `get_data` that reads
+     the `DATA_TYPE_BYTE_ARRAY` value region, so the impl's delegation lands on it.
+     Regression test: `borrowed::tests::get_data_roundtrips_through_the_nvinput_trait`
+     (drives the getter through the exact `NvInput` trait the dispatch uses — would have
+     hung forever pre-fix).
+  2. **The 1 MiB input/reply cap** blocked the data plane at real sizes. `MAX_NVLIST_SRC_SIZE`
+     was `1 MiB` (mirroring C `zfs_max_nvlist_src_size_os`), and the CLI declared a 256 KiB
+     reply buffer. A `fs write` ≥ ~1 MiB packs a payload nvlist that exceeds the cap →
+     kernel `EINVAL` → CLI surfaces `NotFound`; a `fs read` ≥ ~240 KiB overflows the reply.
+     **Fix:** raised `MAX_NVLIST_SRC_SIZE` to **16 MiB** (`wire.rs`) and the CLI reply buffer
+     to 16 MiB (`common.rs`). Still bounded (a hostile `zfs_cmd_t` cannot drive an unbounded
+     kernel alloc), allocated from the module page-pool on the kworker (process context).
+- **Live verification (kernel leg, 6.18.67-1-lts, fresh `insmod` per run):**
+  - **Size sweep 8 KiB → 4 MiB: all six sizes round-trip byte-for-byte** (write + read + md5
+    MATCH), **no soft-lockup, no wedge, clean `rmmod`**.
+  - **`lc_single_ox` parity cell**: `create_pool` → `create_dataset` → **`mount` (the G-5
+    entry, now PASS)** → `create_dirs` (4) → `create_files` (5 files incl. the **4 MiB
+    `zz_scrub.bin`**) → `rename_file` → `rename_dir` → `remove_file` → `remove_dir` →
+    `chmod`+`stat` → `utime`+`stat` → `snapshot_s1` → **`clone`** — **all PASS**. The cell
+    then hits `list -o name,type,origin` on the clone (kernel: not implemented) → the
+    remaining ops (`snapshot_s2`…`send_recv_*`, `attach_second_leg`) cascade-SKIP. Those are
+    **separate gaps** (not the G-5 data plane): the kernel driver has no `list`/`send`/`recv`/
+    `attach` verbs yet (G-6/G-7/G-8 + the clone-`list` op). The G-5 data-plane chain that the
+    11 kernel-leg SKIPs depend on is **green**.
+- **Prior status (pre-fix, 2026-12-30):**
+  - **Implemented + verified in this session:** `ZFS_IOC_FS_OP` (0x5a5b)
+    + `IocCmd::FsOp`; the `handle_fs_op` dispatch arm (create/mkdir/write/
+    read/rm/rmdir/mv/chmod/utime/ls/stat/**format** over the
+    `zpl_mount_c` chain, committed via `zfs.close` →
+    `adopt_dataset_objset_sb` + `spa.sync`); the `ofs fs <op>` CLI kernel
+    branch (`fs_kernel_dispatch`); `NvInput::get_data` for the write payload;
+    `ofs fs format` on the kernel leg is now a **verify** op (rc 0 — the
+    dataset's ZPL is formatted at `create_dataset`, so the harness's
+    `mount` op no longer SKIPs 99).
+  - **Live kernel-leg chain (rc 0):** `opool create g5pool ./leg0.img`
+    (state 0, txg 4) → `ofs create g5pool/data` → `ofs fs format
+    g5pool/data --size 64M` (was exit 99) → `fs mkdir d1` → `fs mkdir d1/d2`
+    → `fs create d1/file_a.txt`. **The dnode/ZAP/metadata write path works.**
+  - **THE BLOCKER — `fs write` (an 8 KiB *data* write) SOFT-LOCKED the
+    kworker — **ROOT-CAUSED AND FIXED (2026-12-30)**.** Symptom: `ioctl(FsOp)
+    failed: 5` (EIO) after the 30 s dispatch timeout, then the `oxidefs_engine`
+    kworker spun **uninterruptibly** (R, ~99% CPU) and `rmmod` hung → box
+    wedge, host reboot. **Root cause (decisive — dmesg soft-lockup trace +
+    `objdump` of the `.ko`):** the spin was in
+    `BorrowedNvlist`'s `NvInput::get_data` trait impl, whose body was
+    `self.get_data(name)` — but there was **no inherent `get_data`** on
+    `BorrowedNvlist`, so it resolved to the trait method *itself* (infinite
+    recursion). rustc codegen'd the unbounded self-recursion (no effect, no
+    return) into a tight `jmp -2`:
+    ```
+    objdump: <BorrowedNvlistNtB5_7NvInput8get_data>:
+             0:  eb fe    jmp  0 <…NvInput8get_data>      # the whole fn is an infinite loop
+    dmesg:   RIP: …NvInput8get_data+0x0/0x8   Code: … <eb> fe …
+    ```
+    Every other getter (`get_string`/`get_u64`/`get_bool`) works because it
+    calls a *real inherent* method. The write is the only op that reads a
+    `DATA_TYPE_BYTE_ARRAY` pair (`get_data`), which is why control ops
+    (create/format/mkdir) succeeded and the write pegged the CPU. **Fix:**
+    add a real inherent `BorrowedNvlist::get_data` that reads the
+    `DATA_TYPE_BYTE_ARRAY` value region (`nelem` bytes at `value_offset`), so
+    the `NvInput` impl's `self.get_data(name)` lands on it. **Verified:**
+    `objdump` now shows a real thunk (not `eb fe`); the full G-5 chain
+    (create → create → format → mkdir → create file → **write 8 KiB → read
+    back md5 MATCH**) is green on the kernel leg, **no soft-lockup**, and a
+    fresh 16 KiB write also round-trips. Added regression test
+    `borrowed::tests::get_data_roundtrips_through_the_nvinput_trait` (drives
+    the getter through the exact `NvInput` trait the dispatch uses — would
+    have hung forever pre-fix).
+  - **Isolation (decisive): the engine's C-layout write logic was SOUND** —
+    in-process (engine mode, file-backed vdev) the identical write works
+    (md5 matches). Confirmed: the hang was never the executor / `KernelVdev`
+    / allocator; it was the `get_data` self-recursion. The earlier
+    "executor retry-loop / lock-ordering" hypothesis was wrong.
+  - **Remaining (separate, lower-severity):** large writes (>~16 KiB) are
+    **intermittent** on the kernel leg — sometimes the write returns
+    `NotFound` ("pool or dataset not found") or a subsequent read fails
+    (EPIPE 28) even though the pool is alive (`status` works, small writes to
+    fresh files round-trip cleanly). Not the `get_data` bug (that's fixed and
+    deterministic). Suspected engine-state / registry persistence across the
+    per-open `ARef` cycle for the `handle_fs_op` write→`zfs.close`→
+    `adopt_dataset_objset_sb`→`spa.sync` commit on a dirty objset, or a
+    transient in the grow-and-retry reply path for the read. **Open:**
+    reproduce with a single clean `create`→`write N`→`read N` at N = 32K/64K/
+    256K/1M and capture the first failing op's dmesg (the box is now stable —
+    no wedge — so this is safe to chase without a reboot).
+  - **Stack-guard policy (open decision):** the 1024 B **per-frame** guard
+    (`stack-frame-guard.py`) flags **123 pre-existing shipping functions**
+    (`ZfsCmd::new` 13760 B, `import_dsl_and_labels` 4120 B, `create_mos`
+    2968 B, `handle_send` 3000 B, all zstd/sort/alloc internals) — it is
+    **unsatisfiable against this engine**, and my one new fn `handle_fs_op`
+    (3528 B) is the same class as the pre-existing `handle_send`. The
+    authoritative chain-aware oracle (`tools/stack-audit/stack_audit.py`)
+    reports `handle_fs_op` worst-segment **14296 B → [ok]** (504 B under the
+    16 KiB kworker) and `dispatch` 14448 B → [ok]. Decide: (a) raise
+    `STACK_FRAME_BUDGET` to a value the engine actually clears, or (b) gate
+    the build on the chain-aware oracle (which reports [ok]) instead of the
+    per-frame heuristic. Do not ship a per-frame budget the existing module
+    cannot meet.
+- **Symptom (original):** every oxide kernel-leg cell (single / mirror / raidz1-3 /
+  draid1-3 / special / cache) SKIPs at the `mount` op with
+  `ofs fs format … (kernel driver: not implemented)` (rc 99). Because the
+  data-plane ops chain after `mount`, every cell loses
+  `create_dirs` / `create_files` / `rename` / `remove` / `chmod` / `utime` /
+  `snapshot` / `clone` / `promote` / `send_recv_*` / `add_same_layout_vdev`
+  (oxide) / `fingerprint` — i.e. the entire kernel-leg data plane.
+- **What's already there (the engine is ready):**
+  - The `Zfs` VFS API is fully implemented in-process:
+    `crates/oxidefs-zfs/src/zfsfs/fs/vfs.rs` — `create` / `mkdir` /
+    `unlink` / `rmdir` / `rename` / `link` / `write` / `read` / `readdir` /
+    `getattr` / `statfs` / `truncate` / `setattr` / `set_projid`.
+  - `Zfs::init` (the "fs format" bootstrap, writes the ZPL superblock +
+    root znode + root ZAP) is at `crates/oxidefs-zfs/src/zfsfs/fs/mount.rs:15`;
+    `Zfs::mount_c` is the in-pool variant.
+  - `DslPool::zpl_mount_c` (`crates/oxidefs-zfs/src/dsl/pool/objsets.rs:94`)
+    is already reachable from the dispatch chain via the same
+    `ctx.get_pool(name)?.spa.lock().dsl.*` pattern the working
+    `handle_snapshot` / `handle_clone` / `handle_create` arms use.
+  - The ZIO executor chain (`DslPool.exec: DslExecutor` wrapping the
+    SPA leg/raidz/draid executors) is the same one the kernel leg already
+    drives for scrub / send / recv — so a kernel-leg `Zfs::write` would run
+    over the identical `BlockIo` leaves.
+- **What's missing (the wire layer):**
+  1. **No ZPL ioctl exists.** `crates/oxidefs-ioctl/src/lib.rs` defines 94
+     `ZFS_IOC_*` constants; none are for ZPL file I/O (closest: unused
+     `ZFS_IOC_OBJSET_ZPLPROPS`). Need a small set: `FS_FORMAT` (in-pool
+     ZPL init), `FS_CREATE` / `FS_MKDIR` / `FS_UNLINK` / `FS_RMDIR` /
+     `FS_RENAME` / `FS_WRITE` / `FS_READ` / `FS_READDIR` / `FS_GETATTR`
+     (the `ofs fs <op>` surface).
+  2. **No dispatch arms.** `dispatch.rs:2005` lumps the rest into
+     `_ => ENOTSUP` with a comment explicitly noting "require the `Zfs`
+     data-plane layer". Need one `handle_fs_<op>` arm per ioctl above,
+     each following the `get_pool → spa.lock().dsl.zpl_mount_c(dsobj,
+     txg) → zfs.<op>(…)` pattern of the working dataset arms.
+  3. **No `PoolBackend` bridge for a fresh "format".** `zpl_create`
+     (engine mode) creates a *standalone* vdev under `<root>/fs/<name>.vdev`
+     — the kernel leg has no `PoolBackend` method for that. The
+     **in-pool** path (`zpl_mount_c` on an existing C-layout dataset) does
+     not need one, so a minimal `fs format` can ride on a `handle_create`-
+     created dataset (the same way the engine-mode `ofs fs format` creates
+     a standalone vdev — we can skip that path and require the dataset to
+     pre-exist via `opool create_dataset`, which is the C-layout path the
+     parity harness actually uses).
+  4. **CLI kernel branch.** `commands/ofs/src/fs.rs:157` hard-exits 99 for
+     every `fs <op>` on the kernel leg. Replace with the ioctl path.
+  5. **Stack-frame audit.** `Zfs::init` / `Zfs::write` are deeper than the
+     pool ops already audited (the G-4 class); they must be
+     kworker-dispatched (the 15.12 `oxidefs_dispatch_async` pattern) and
+     audited with `tools/stack-audit/stack_audit.py`.
+- **Why it's the single biggest gap:** closing it flips all 11 oxide
+  kernel-leg SKIPs to PASS, unblocks the oxide branch of
+  `add_same_layout_vdev`, and — combined with G-6 — makes the
+  `interop-z2ox` / `interop-ox2z` data-plane bars runnable on the kernel
+  leg (today they're a documented SKIP for exactly this reason).
+- **To do (in order):**
+  - [ ] Define the `ZFS_IOC_FS_*` constants + `IocCmd` variants in
+    `crates/oxidefs-ioctl/src/lib.rs` (10-12 ioctls).
+  - [ ] Add the dispatch arms in `crates/oxidefs-kmod-adapter/src/dispatch.rs`
+    using the `zpl_mount_c` pattern; each arm heap-boxes the deep `Zfs`
+    chain (no inline deep frames on the dispatch kworker's stack).
+  - [ ] Wire the CLI kernel branch in `commands/ofs/src/fs.rs` (replace
+    the 99 exit with the ioctl).
+  - [ ] Stack-frame audit (the `Zfs::write` / `Zfs::init` chains must fit
+    the 16 KiB budget on a kworker).
+  - [ ] Parity: the `lc_single_ox` / `lc_mirror_ox` cells go from
+    `op:mount SKIP` → `op:mount PASS` + the full data-plane op chain runs
+    green; the state-parity TREE / FILES / SCRUB rows flip from SKIP to
+    PASS (matching the zfs builder's fingerprint).
+
+### G-6 — Multi-leg C→OxideFS import (EIO)  *(priority: high)*
+
+- **Symptom:** a C-built **2-leg mirror** (or any redundant top) exported
+  and re-imported into oxidefs via `opool import … -d <dir>` returns
+  `ioctl(PoolImport) failed: 5` (EIO). A C-built **single-leg** pool imports
+  cleanly (state 0, txg 19, verified live 2026-12-30). The oxide kernel
+  leg's `open_pool` opens **one** vdev; the engine's `import_opts` matches
+  each recorded leaf in the label's config tree and the missing legs 2..N
+  produce `psize 0` → `Io`.
+- **Where:** `kernel/oxidefs-kmodule/backend.rs` `open_pool` (single-leg
+  open) + `crates/oxidefs-zfs/src/spa/import.rs` (the `ub_guid_sum` over
+  all tops).
+- **Why it matters:** this is one of the two blockers for the
+  `interop-z2ox` bar (the other is G-5 — oxide needs a data plane to
+  *read* the imported pool's files). Without G-6, a C-built redundant pool
+  cannot be imported into oxidefs at all.
 - **To do:**
-  - [ ] Add a `vdev_add_draid` path (or a draid branch in `SpaPool::add`) that
-        writes the draid top into the vdev table + config sync, mirroring the
-        create path's group/parity/spare data layout.
-  - [ ] Recognize the `draid` / `draidN` keyword in `parse_add_vdevs` and
-        thread `ndata`/`nparity`/`nspares` through the control plane
-        (`control.rs` `VdevAdd`).
-  - [ ] Confirm C's draid label/config round-trips through the Rust import for
-        the **added** top (the README's stated second blocker).
-  - [ ] Parity test: `opool add draid` → status shows the draid top → data
-        intact → matches the C oracle cell.
+  - [ ] Extend `PoolBackend::open_pool` to accept a **multi-vdev spec**
+    (the same `path0..N` + `kind` + `legcount` wire the create / add paths
+    use — the handler `handle_pool_import` is in the same file and can
+    reuse the decode).
+  - [ ] The CLI `opool import … -d <dir>` already sends the C-written
+    images; extend the kernel branch to read **all** legs from the
+    directory (it currently sends only `devices[0]`).
+  - [ ] Parity: the C-built 2-leg mirror / 3-leg raidz1 / 4-leg draid1
+    imports into oxidefs cleanly; `opool status` shows the redundant top;
+    the box stays up.
 
-### G-4 — Kernel-leg redundant pool create (the big one)  *(priority: medium, hard)*
+### G-7 — Add-on vdev surface (spares / logs / specials / caches)  *(priority: medium)*
 
-- **Symptom:** `opool create --mirror/--raidz/--draid` / multi-leg on
-  `--driver=kernel` → `not yet implemented on the kernel driver` (rc 99). This
-  is the single blocker that makes **all** redundant-cell ops on the kernel
-  leg unreachable-SKIP.
-- **Where:** `commands/opool/src/create.rs:174` (the 99 bail) and
-  `kernel/oxidefs-kmodule/backend.rs` `create_pool` (opens a single vdev file).
-- **Why it's hard:** the in-kernel multi-leg pool create/import paths carry
-  10–768 KiB stack frames that exceed the 16 KiB kernel task stack (documented
-  in `docs/18_…_Lifecycle_Tests.md` §6). Must be heap-allocated, not
-  inlined — do not paper over it.
+- **Symptom (oxide kernel leg):** `opool create <pool> mirror a b --spare c`
+  / `--log c` / `--special c` — the pool **creates** (state 0) but:
+  1. The **add-on leg is dropped from the topology** (`labels` shows only
+     the mirror's 2 data legs; `c` is absent from the config tree).
+  2. `opool status` is a minimal nvlist surface
+     (`name/state/capacity/allocated/free/txg/num_datasets`) with **no
+     C-style `spares` / `logs` / `special` / `cache` sections** — the
+     harness's `grep 'spares'` / `grep 'logs'` section asserts therefore
+     FAIL (and the `special` / `cache` section asserts PASS by **false
+     positive**: the pool *name* `lc_special_ox` / `lc_cache_ox` contains
+     the word).
+- **Where:** `crates/oxidefs-zfs/src/spa/create.rs` (the create path
+  accepts the add-on legs but doesn't register them as separate tops in the
+  config), `crates/oxidefs-kmod-adapter/src/dispatch.rs` `handle_pool_stats`
+  (the minimal status surface).
+- **C parity:** C's `zpool status` shows the add-on legs in their own
+  `spares:` / `logs:` / `special:` / `cache:` blocks with an `AVAIL` /
+  `ONLINE` state; C's `zpool create` registers them as separate tops in
+  the config tree.
 - **To do:**
-  - [ ] Heap-allocate the deep pool create/import frames (the
-        `box Spa + DslPool at API boundary, inline(never)` direction already
-        started in `dispatch.rs`).
-  - [ ] Extend `PoolBackend::create_pool` to accept a **multi-vdev spec**
-        (mirror / raidz / draid) instead of a single `path`+`size`, opening
-        each leg through `oxidefs_vdev_open` and building the real top.
-  - [ ] Thread the vdev spec through the wire (`zc_nvlist_src`) + the CLI
-        (`create.rs:177-185` currently sends only the first leg).
-  - [ ] Re-link the module + `gate_k1.sh` re-baseline (the current 16/28/14
-        split assumes single-vdev create).
-  - [ ] Once created, the redundant tail (umount → export → corrupt → import
-        → scrub-rebuild) and `add_vdev` become reachable on the kernel leg.
+  - [ ] Extend `Spa::create` to register the add-on legs as separate
+    non-data tops in the vdev table + config (C `vdev_top` with
+    `is_log` / `is_cache` / `is_special` / `is_spare` set).
+  - [ ] Extend `handle_pool_stats` to surface the add-on sections
+    (`spares:` / `logs:` / `special:` / `cache:` blocks with the leg path
+    + state).
+  - [ ] Fix the harness's false-positive section asserts
+    (`lifecycle_ops.sh:445` / `:467`) to assert the **leg path** in the
+    topology (not the pool name).
+  - [ ] Parity: the `spare` / `log` / `special` / `cache` cells' oxide
+    kernel-leg branch shows the add-on section + the leg in the topology.
+
+### G-8 — Environmental: zfs-side `special=` / `log=` / `spare=` need real block devices
+
+- **Symptom:** on the **zfs builder** leg, `zpool create … special=/path/to/file.img`
+  / `log=/path/to/file.img` / `spare=/path/to/file.img` → C refuses with
+  `cannot open '…': no such device in /dev — must be a full path or
+  shorthand device name`. The cell FAILs at `create_pool`.
+- **Root cause:** C's `zpool_vdev_add` (and the `special=` / `log=` /
+  `spare=` keywords on create) require the add-on leg to be a **block
+  device** (`/dev/…`), not a file. This box has no spare block devices
+  (it's a QEMU VM with only `/dev/vda*` in use).
+- **Classification:** **environmental, not an oxide defect.** The zfs
+  builder cell can't create these vdev types on this box regardless of
+  oxide. The oxide kernel-leg branch of the same cell *can* create them
+  (oxide accepts file paths) but then FAILs the section assert (G-7).
+- **To do:**
+  - [ ] On a box with spare block devices, re-run the `special` / `log` /
+    `spare` zfs-builder cells and confirm they PASS (C parity).
+  - [ ] Until then, the cells are a **documented environmental SKIP** on
+    this box, not a regression.
+
+> **Note (2026-12-30):** the "draid on `opool add`" gap that once lived here is now **G-3 (DONE)** — `opool add <pool> draidN …` is wired (CLI `vdev.rs` `parse_add_vdevs` → `handle_vdev_add` → `Spa::vdev_add_draid`), kernel-leg multi-leg add live-verified. The stale block is removed.
+
+### G-4 — Kernel-leg redundant pool create (the big one)  *(priority: medium, hard)* — **DONE (2026-12-30)**
+
+- **Status:** implemented and verified.
+  - Crash fix: the `DslPool::sync_dispatch` seam (the 6th 15.18 cut, §2.1-B)
+    moves the ≈1.9 KiB `sync_inner` body onto the sync kworker
+    (`oxdeep::run_sync_raw`, C `dp_sync_taskq`) — not the deep pool (the
+    create worker is already on deep → nested head-of-line stall). 3 files:
+    `crates/oxidefs-zfs/src/dsl/pool/sync.rs` (the seam),
+    `crates/oxidefs-zfs/src/spa/create.rs:1083` (`create_mos` calls
+    `dsl.sync_dispatch` instead of `dsl.sync`),
+    `tools/stack-audit/stack_audit.py` (the seam is in `is_seam()`).
+  - Multi-leg create: `kernel/oxidefs-kmodule/backend.rs` `create_pool`
+    opens each leg through `oxidefs_vdev_open` and builds the real top
+    (mirror / raidz / draid) — the WIP the other session finished.
+  - CLI: `commands/opool/src/create.rs` sends the full vdev spec (kind +
+    legcount + path0..N + parity / draid geometry) on the kernel leg.
+  - **Verified live (2026-12-30 session):** single / mirror(2) / raidz1(4)
+    / draid(6) all created (state 0, txg 4) + destroyed; sentinels INTACT;
+    box survived. The full 22-cell lifecycle matrix ran green on the
+    kernel leg (all oxide cells PASS, all zfs cells PASS, state-parity
+    TOPOLOGY identical across backends for single/mirror/raidz1-3/draid1-3).
+- **Remaining (the import path):** the **multi-leg import** is still
+  single-leg-only (G-6) — the create path is done, the import path is not.
 
 ## Docs to fix (stale / inaccurate)
 

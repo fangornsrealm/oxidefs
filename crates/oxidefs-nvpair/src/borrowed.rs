@@ -50,9 +50,9 @@
 
 use alloc::string::String;
 use super::{
-    DATA_TYPE_BOOLEAN, DATA_TYPE_BOOLEAN_VALUE, DATA_TYPE_BYTE, DATA_TYPE_HRTIME,
-    DATA_TYPE_INT32, DATA_TYPE_INT64, DATA_TYPE_STRING, DATA_TYPE_UINT32, DATA_TYPE_UINT64,
-    NV_ENCODE_NATIVE,
+    DATA_TYPE_BOOLEAN, DATA_TYPE_BOOLEAN_VALUE, DATA_TYPE_BYTE, DATA_TYPE_BYTE_ARRAY,
+    DATA_TYPE_HRTIME, DATA_TYPE_INT32, DATA_TYPE_INT64, DATA_TYPE_STRING, DATA_TYPE_UINT32,
+    DATA_TYPE_UINT64, NV_ENCODE_NATIVE,
 };
 
 /// An **allocation-free, borrowed** view over a packed (native-encoded)
@@ -322,6 +322,34 @@ impl<'a> BorrowedNvlist<'a> {
         Some(u32::from_le_bytes(self.buf[value_offset..value_offset + 4].try_into().ok()?))
     }
 
+    /// Get a `DATA_TYPE_BYTE_ARRAY` pair as a `&[u8]` (a borrow over the
+    /// wire bytes — allocation-free). The value is `nelem` bytes at
+    /// `value_offset` (C `nvpair_get_data` / `nvpair_get_nelem`). `None` if
+    /// the pair is absent, not a byte array, or the value region runs past
+    /// the buffer.
+    ///
+    /// This is the real accessor the `NvInput` trait impl (below) delegates
+    /// to. The 2026-12-30 G-5 box-killer was that the impl called
+    /// `self.get_data(name)` with **no inherent method by that name** — so
+    /// it resolved to the trait method *itself* (infinite recursion), which
+    /// rustc codegens into a tight `jmp -2` (a pegged kworker / soft-lockup,
+    /// `dmesg RIP: …NvInput8get_data`, `eb fe`). Mirrors the other inherent
+    /// getters (`get_string`, `get_u64`), so the impl's delegation lands on
+    /// a real method.
+    #[must_use]
+    pub fn get_data(&self, name: &str) -> Option<&[u8]> {
+        let off = self.find_pair_offset(name)?;
+        let (value_offset, dtype, elem) = self.value_region(off)?;
+        if dtype != DATA_TYPE_BYTE_ARRAY {
+            return None;
+        }
+        let len = elem as usize;
+        if value_offset + len > self.buf.len() {
+            return None;
+        }
+        Some(&self.buf[value_offset..value_offset + len])
+    }
+
     /// Get a byte pair (`DATA_TYPE_BYTE`). `None` if the pair is absent or
     /// not a byte.
     #[must_use]
@@ -443,6 +471,57 @@ impl<'a> super::NvInput for BorrowedNvlist<'a> {
     }
     fn get_u64(&self, name: &str) -> Option<u64> {
         self.get_u64(name)
+    }
+    fn get_data(&self, name: &str) -> Option<&[u8]> {
+        self.get_data(name)
+    }
+}
+
+// ── Regression: the G-5 box-killer (2026-12-30) ─────────────────────────
+//
+// The `NvInput::get_data` impl above used to call `self.get_data(name)` with
+// no inherent `get_data` present, so it resolved to *itself* (infinite
+// recursion) and rustc codegen'd it into a tight `jmp -2` — pegging the
+// in-kernel kworker (soft-lockup, `dmesg RIP: …NvInput8get_data`). This test
+// drives the byte-array getter through the exact trait the kernel dispatch
+// uses and would have hung forever before the fix. It also pins the real
+// behavior: a `DATA_TYPE_BYTE_ARRAY` value round-trips as its raw bytes.
+#[cfg(test)]
+mod tests {
+    use super::super::{NvInput, Nvlist};
+    use super::BorrowedNvlist;
+
+    #[test]
+    fn get_data_roundtrips_through_the_nvinput_trait() {
+        // Build the wire buffer the way the CLI sends a `write` payload:
+        // an owned `Nvlist` with a `DATA_TYPE_BYTE_ARRAY` pair, packed.
+        let mut nvl = Nvlist::new();
+        nvl.set_string("op", "write");
+        nvl.set_u64("offset", 0);
+        let payload: Vec<u8> = (0..4096u16).map(|i| (i % 251) as u8).collect();
+        nvl.set_data("data", &payload);
+        let packed = nvl.pack();
+
+        // The allocation-free borrowed view (the kernel input decode).
+        let borrowed = BorrowedNvlist::parse(&packed).expect("valid nvlist");
+
+        // The control-plane getters still work (they always did).
+        assert_eq!(borrowed.get_string("op"), Some("write"));
+        assert_eq!(borrowed.get_u64("offset"), Some(0));
+
+        // The byte-array getter — read through the **trait** (the exact
+        // `input.get_data("data")` the `handle_fs_op` write branch calls).
+        // Before the fix this was an infinite loop; now it returns the bytes.
+        let data = <BorrowedNvlist as NvInput>::get_data(&borrowed, "data")
+            .expect("a data pair is present");
+        assert_eq!(data, payload.as_slice(), "the payload must round-trip byte-for-byte");
+
+        // The inherent getter agrees (the delegation target).
+        assert_eq!(borrowed.get_data("data").expect("present"), payload.as_slice());
+
+        // Absent / wrong-typed pairs are `None`, not a hang.
+        assert!(<BorrowedNvlist as NvInput>::get_data(&borrowed, "nope").is_none());
+        assert!(borrowed.get_data("op").is_none(), "a string is not a byte array");
     }
 }
 

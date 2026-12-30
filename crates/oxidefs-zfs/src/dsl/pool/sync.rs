@@ -3,6 +3,28 @@
 
 use super::*;
 
+/// The heap-resident context for [`DslPool::sync_dispatch`] (the 15.18 §2.1-B
+/// sync seam). The kernel build boxes this and passes it to the **sync**
+/// worker as a raw pointer (R6: heap-resident, no stack local crosses the
+/// seam).
+///
+/// * `pool` — the raw pointer to the caller's `DslPool` (the caller holds
+///   unique `&mut` access and is blocked in `wait_for_completion` for the
+///   whole dispatch — R2, so the worker's reconstructed `&mut DslPool` is
+///   the only accessor).
+/// * `txg` — the txg to sync (`Txg` is `Copy`, moved in by value).
+///
+/// A raw pointer is `!Send`, but that is fine: the box is moved across the
+/// seam as a `*mut c_void` (no `Send` bound at the `run_sync_raw` FFI), and
+/// the worker reconstructs `&mut DslPool` from it under the R2 blocked-caller
+/// invariant. `DslPool: Send` itself is asserted at
+/// `dsl::pool::tests::dsl_pool_is_send_assert`.
+#[cfg(feature = "no_std")]
+struct SyncPoolArgs {
+    pool: *mut DslPool,
+    txg: Txg,
+}
+
 impl DslPool {
     /// The last txg that completed a [`Self::sync`] ([`Txg::INITIAL`] until
     /// the first one).
@@ -627,6 +649,132 @@ impl DslPool {
     #[inline(never)]
     pub fn sync(&mut self, txg: Txg) -> OxideResult<()> {
         self.sync_inner(txg)
+    }
+
+    /// The **15.18 §2.1-B sync dispatch seam** — the 6th 15.18 cut, added
+    /// 2026-12-30 to fix the create-path kworker stack overflow (the
+    /// `assemble_mos_root → convert_range → quicksort` double-fault on the
+    /// deep worker's 16 KiB stack during `Spa::create_mos` → `DslPool::sync`).
+    ///
+    /// # Why this is a separate method (NOT a dispatcher inside `sync`)
+    ///
+    /// `DslPool::sync` is called from **two** workers:
+    ///   * the **create** path (`Spa::create_mos`, on the *deep* kworker) —
+    ///     where the overflow happened;
+    ///   * the **sync** path (`Spa::sync_inner`, on the *single-slot sync*
+    ///     kworker) — which must stay **inline**.
+    /// If `DslPool::sync` itself dispatched to a kworker, the sync worker
+    /// would queue its own `sync_inner` onto the single-slot sync pool and
+    /// block on it → **self-dispatch deadlock**. (This is the 15.20 trap:
+    /// `stack_audit.py` listed `DslPool::sync` as a phantom seam *without*
+    /// the trampoline ever being implemented, masking the create chain's
+    /// true depth.)
+    ///
+    /// So the cut lives here, at the method level, and **only** the create
+    /// call site (`spa/create.rs`) invokes it. The sync call site
+    /// (`spa/sync.rs`) keeps calling [`Self::sync`] inline — it fits,
+    /// because the sync worker's stack never carries the `create_mos` /
+    /// `create_dsl_and_labels_inner` / `create_deep_fn` frames (~3.5 KiB)
+    /// that pushed the create path over budget.
+    ///
+    /// # Kernel build
+    ///
+    /// `self` is moved into a heap `Box<DslPool>` (R6: heap-resident
+    /// context, not a stack local), the `sync_inner` body is dispatched
+    /// onto the **sync** kworker (C's `dp_sync_taskq` — the same pool
+    /// `Spa::sync` already uses for its sync body), and the caller (the
+    /// create worker on the *deep* pool) blocks in `wait_for_completion`
+    /// for the whole call (R2). This is a clean **forward cross-pool**
+    /// dispatch (deep → sync) — **not** a nested same-pool dispatch,
+    /// because the create worker is already on the deep pool (so a
+    /// deep-pool target would be a head-of-line stall competing with the
+    /// zio leaves). `DslPool: Send` is asserted at
+    /// `dsl::pool::tests::dsl_pool_is_send_assert`. The trampoline
+    /// reconstructs `&mut DslPool` (unique — no other thread can observe
+    /// the pool mid-sync, R4) and runs [`Self::sync_inner`].
+    ///
+    /// **Deadlock-safe**: the only caller of this method is
+    /// `Spa::create_mos` (on the deep worker). The sync worker
+    /// (`Spa::sync_inner`) keeps calling [`Self::sync`] *inline* — never
+    /// this method — so the single-slot sync pool never dispatches onto
+    /// itself (which would be a self-wait deadlock).
+    ///
+    /// # Host build
+    ///
+    /// Runs [`Self::sync`] inline (no box, no thread — the 3,000+ tests
+    /// assume inline execution, R7). Byte-identical behavior to
+    /// [`Self::sync`], so every `DslPool::sync`-driven test exercises this
+    /// path exactly as before.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Io`] on a dispatch failure (`-ENOMEM` / `-EIO` from the
+    /// kworker), or the first task's check / sync error from
+    /// [`Self::sync_inner`] (the same as [`Self::sync`]).
+    #[inline(never)]
+    pub fn sync_dispatch(&mut self, txg: Txg) -> OxideResult<()> {
+        #[cfg(not(feature = "no_std"))]
+        {
+            return self.sync(txg);
+        }
+        #[cfg(feature = "no_std")]
+        {
+            // The trampoline returns (a) `0` on Ok, (b) a heap `Error`
+            // pointer with bit 0 set on the sync's own failure, or (c) a
+            // negative errno (`-ENOMEM` / `-EIO`) if the kworker dispatch
+            // itself failed / timed out — mirror `Spa::sync`'s three-way
+            // decode (the errno is NOT a pointer; decoding it as one would
+            // be UB).
+            let ptr = Self::sync_dispatch_sync(self, txg) as usize;
+            if ptr & 1 != 0 {
+                Err(unsafe { *Box::from_raw((ptr & !1) as *mut Error) })
+            } else if ptr == 0 {
+                Ok(())
+            } else {
+                Err(Error::Io)
+            }
+        }
+    }
+
+    /// The kernel dispatch for [`Self::sync_dispatch`]: box `self`, hand the
+    /// box to [`sync_pool_sync_fn`], block in `run_sync_raw` (the sync
+    /// kworker runs `sync_inner` on its own 16 KiB stack), recover the
+    /// tagged result pointer, and rebuild the `&mut DslPool` from the raw
+    /// pointer the trampoline returned. The `Box<DslPool>` is moved into
+    /// the args box (R6: heap-resident, `Send`), so the caller's stack pays
+    /// only the dispatch frame — not the `sync_inner → assemble_mos_root
+    /// → convert_range → quicksort` subtree.
+    #[inline(never)]
+    #[cfg(feature = "no_std")]
+    fn sync_dispatch_sync(this: &mut DslPool, txg: Txg) -> isize {
+        use oxidefs_kernel::deep as oxdeep;
+
+        // (R7: `DslPool: Send` — asserted at
+        // `dsl::pool::tests::dsl_pool_is_send_assert`; `Box<DslPool>` is
+        // moved into the heap args box, so it crosses to the worker.)
+        let args = Box::new(SyncPoolArgs {
+            pool: this as *mut DslPool,
+            txg,
+        });
+        let args_raw = Box::into_raw(args) as *mut core::ffi::c_void;
+
+        extern "C" fn sync_pool_sync_fn(arg: *mut core::ffi::c_void) -> isize {
+            let args = unsafe { Box::from_raw(arg as *mut SyncPoolArgs) };
+            let pool = unsafe { &mut *args.pool };
+            let result = pool.sync_inner(args.txg);
+            // The `DslPool` box is still owned by the caller (recovered from
+            // the raw pointer below) — drop only the args box.
+            drop(args);
+            match result {
+                Ok(()) => 0,
+                Err(e) => {
+                    let e_box = Box::new(e);
+                    (Box::into_raw(e_box) as isize) | 1
+                }
+            }
+        }
+
+        oxdeep::run_sync_raw(sync_pool_sync_fn, args_raw)
     }
 
     /// The txg-sync dispatch body (the C `dsl_pool_sync` → `dsl_pool_sync_done`

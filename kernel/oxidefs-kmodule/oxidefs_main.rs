@@ -101,6 +101,13 @@ extern "C" {
     fn oxidefs_kmalloc(size: usize, align: usize) -> *mut core::ffi::c_void;
     fn oxidefs_kfree(ptr: *mut core::ffi::c_void);
     fn oxidefs_alloc_failed(size: usize, align: usize);
+    /// Print a NUL-terminated C string to dmesg at KERN_ERR level, then
+    /// `dump_stack()`. Used by the Rust `#[panic_handler]` so the panic's
+    /// message + file:line land in dmesg *before* the `#UD` trap kills the
+    /// kworker (the 2026-12-29 18:00 bluescreen: "Fatal exception in
+    /// interrupt" with the real panic message scrolled off the top of the
+    /// screen).
+    fn oxidefs_panic_log(msg: *const core::ffi::c_char);
     /// One cooperative yield slice (cond_resched + msleep) for the OOM wait
     /// loop — see `oxidefs_yield_wait` in backend.c. Must not be inlined away.
     fn oxidefs_yield_wait();
@@ -354,11 +361,12 @@ const IOC_TABLE: [Option<&'static str>; IOC_TABLE_LEN] = {
     t[0x42] = Some("CLONE");
     t[0x55] = Some("VDEV_GET_PROPS"); // VdevGetProp and VdevGetProps share this code
     t[0x57] = Some("POOL_SCRUB");
+    t[0x5b] = Some("FS_OP"); // G-5 (2026-12-30): the ZPL data plane
 
     t
 };
 
-// Sanity: exactly 43 registered MVP codes (44 IocCmd variants, 43 unique).
+// Sanity: exactly 44 registered MVP codes (59 IocCmd variants, 44 unique).
 const fn ioc_table_count(t: &[Option<&str>]) -> usize {
     let mut n = 0;
     let mut i = 0;
@@ -371,7 +379,7 @@ const fn ioc_table_count(t: &[Option<&str>]) -> usize {
     n
 }
 const _IOC_COUNT: usize = ioc_table_count(&IOC_TABLE);
-const _: () = assert!(_IOC_COUNT == 43);
+const _: () = assert!(_IOC_COUNT == 44);
 
 // ─────────────────────────────────────────────────────────────────────
 // C-shim externs

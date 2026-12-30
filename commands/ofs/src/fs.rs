@@ -151,11 +151,17 @@ fn fs_run(
 /// `ofs fs <op>` (engine mode).  The D04 data plane over a ZPL dataset vdev:
 /// one sub-command per VFS op.
 pub fn run(op: &FsOp) -> Result<()> {
-    // M3 kernel driver (18_PLAN §4.1): the ZPL data plane (the D04 `fs` ops)
-    // is FUSE-only — there is no kernel seam for it, so the scope gap is
-    // reported (SKIP) rather than a spurious FAIL.
+    // M3 kernel driver (18_PLAN §4.1) — G-5 (2026-12-30): the ZPL data
+    // plane on the kernel leg. One `ZFS_IOC_FS_OP` ioctl carries the whole
+    // `ofs fs <op>` surface (create / mkdir / write / read / rm / rmdir /
+    // mv / chmod / utime / ls / stat), keyed by the input nvlist's `op`
+    // field. The dispatch arm (`handle_fs_op` in
+    // `oxidefs-kmod-adapter/dispatch.rs`) resolves the dataset, opens its
+    // `Zfs` (the `DslPool::zpl_mount_c` chain), runs the op on the engine
+    // kworker (15.12), and commits via `adopt_dataset_objset_sb` +
+    // `spa.sync` (the `Spa::sync` seam — 15.18 §2.1-B).
     if driver_is_kernel() {
-        kernel_unsupported("fs");
+        return fs_kernel_dispatch(op);
     }
     if !engine_mode() {
         eprintln!("ofs: fs I/O is available in engine mode (set OFS_ROOT to the engine root)");
@@ -391,4 +397,187 @@ mod tests {
         assert_eq!(fs_error_detail(&Error::NotEmpty), "directory not empty");
         assert_eq!(fs_error_detail(&Error::AlreadyExists), "file exists");
     }
+}
+
+// ─────────────────────────────────────────────────────────────
+// G-5 (2026-12-30): the kernel-leg ZPL data plane dispatch
+// ─────────────────────────────────────────────────────────────
+
+/// The kernel-leg `ofs fs <op>` dispatch (the G-5 seam's CLI side).
+///
+/// Builds the input nvlist (the `op` field + the op-specific args),
+/// dispatches over `ZFS_IOC_FS_OP`, and reads the reply nvlist for the
+/// read-only ops (`read` → the `data` pair; `ls` → the `entries` string
+/// array; `stat` → the `st_*` fields). The dataset name is passed as the
+/// ioctl's `name` argument (the `IocCmd::FsOp` arm's `zc_name`).
+fn fs_kernel_dispatch(op: &FsOp) -> Result<()> {
+    use oxidefs_ioctl::IocCmd;
+    use oxidefs_user::Nvlist;
+
+    let mut src = Nvlist::new();
+    let dataset: String;
+    let out_kind = match op {
+        FsOp::Create { dataset: ds, path } => {
+            dataset = ds.clone();
+            src.set_string("op", "create");
+            src.set_string("path", path);
+            Out::None
+        }
+        FsOp::Mkdir { dataset: ds, path } => {
+            dataset = ds.clone();
+            src.set_string("op", "mkdir");
+            src.set_string("path", path);
+            Out::None
+        }
+        FsOp::Rm    { dataset: ds, path } => {
+            dataset = ds.clone();
+            src.set_string("op", "rm");
+            src.set_string("path", path);
+            Out::None
+        }
+        FsOp::Rmdir { dataset: ds, path } => {
+            dataset = ds.clone();
+            src.set_string("op", "rmdir");
+            src.set_string("path", path);
+            Out::None
+        }
+        FsOp::Ls    { dataset: ds, path } => {
+            dataset = ds.clone();
+            src.set_string("op", "ls");
+            src.set_string("path", path);
+            Out::Entries
+        }
+        FsOp::Stat  { dataset: ds, path } => {
+            dataset = ds.clone();
+            src.set_string("op", "stat");
+            src.set_string("path", path);
+            Out::Stat
+        }
+        FsOp::Chmod { dataset: ds, path, mode } => {
+            dataset = ds.clone();
+            let m = u64::from_str_radix(mode, 8)
+                .map_err(|_| anyhow::anyhow!("invalid mode '{mode}': use octal (e.g. 640)"))?;
+            if m > 0o7777 { bail!("invalid mode '{mode}': permission bits exceed 0o7777"); }
+            src.set_string("op", "chmod");
+            src.set_string("path", path);
+            src.set_u64("mode", m);
+            Out::None
+        }
+        FsOp::Utime { dataset: ds, path, time } => {
+            dataset = ds.clone();
+            let t = time.parse::<u64>()
+                .map_err(|_| anyhow::anyhow!("invalid time '{time}': use epoch seconds"))?;
+            src.set_string("op", "utime");
+            src.set_string("path", path);
+            src.set_u64("time", t);
+            Out::None
+        }
+        FsOp::Write { dataset: ds, path, data, file, offset } => {
+            dataset = ds.clone();
+            let payload: Vec<u8> = match (data, file) {
+                (Some(d), None) => d.as_bytes().to_vec(),
+                (None, Some(f)) => std::fs::read(f).map_err(|e| anyhow::anyhow!("cannot read '{f}': {e}"))?,
+                _ => bail!("write requires exactly one of --data or --file"),
+            };
+            src.set_string("op", "write");
+            src.set_string("path", path);
+            src.set_u64("offset", *offset);
+            src.set_data("data", &payload);
+            Out::None
+        }
+        FsOp::Read { dataset: ds, path, offset, len } => {
+            dataset = ds.clone();
+            src.set_string("op", "read");
+            src.set_string("path", path);
+            if *offset != 0 { src.set_u64("offset", *offset); }
+            if let Some(l) = len { src.set_u64("len", *l); }
+            Out::Data
+        }
+        FsOp::Mv    { dataset: ds, src: s, dst } => {
+            dataset = ds.clone();
+            src.set_string("op", "mv");
+            src.set_string("path", s);
+            src.set_string("dst", dst);
+            Out::None
+        }
+        FsOp::Format { dataset: ds, .. } => {
+            // `fs format` on the kernel leg (G-5, 2026-12-30): a C-layout
+            // dataset's ZPL is formatted **at create** — `ofs create`
+            // (`ZFS_IOC_CREATE` → `create_dataset`) already ran
+            // `Zfs::init` (the superblock + root znode + root ZAP) when
+            // the dataset's data objset was allocated. There is nothing
+            // to format here: verify the dataset exists + its ZPL opens
+            // (the `fs stat` op over the dataset root — a read-only
+            // no-op that proves the mount chain works end to end) and
+            // return rc 0 (C `zfs create` is silent on success).
+            dataset = ds.clone();
+            src.set_string("op", "format");
+            Out::None
+        }
+    };
+
+    let dst = crate::common::dispatch_via_kernel_reply(IocCmd::FsOp, &dataset, Some(&src));
+
+    // DEBUG (G-5 bring-up): the dispatch surfaces engine errors in the
+    // reply nvlist's `error` field — print it (remove once green).
+    if let Some(n) = &dst {
+        if let Some(err) = n.get_string("error") {
+            eprintln!("ofs: fs op on '{dataset}' failed in kernel: {err}");
+            std::process::exit(1);
+        }
+    }
+
+    match out_kind {
+        Out::None => Ok(()),
+        Out::Data => {
+            let data = dst.as_ref().and_then(|n| n.get_data("data")).unwrap_or_default().to_vec();
+            use std::io::Write as _;
+            std::io::stdout().lock().write_all(&data)
+                .map_err(|e| anyhow::anyhow!("cannot write stdout: {e}"))?;
+            Ok(())
+        }
+        Out::Entries => {
+            let entries = dst.as_ref().and_then(|n| n.get_string_array("entries")).map(|a| a.to_vec()).unwrap_or_default();
+            for e in entries { println!("{e}"); }
+            Ok(())
+        }
+        Out::Stat => {
+            let n = dst.ok_or_else(|| anyhow::anyhow!("stat: empty reply"))?;
+            let st_ino   = n.get_u64("st_ino").unwrap_or(0);
+            let st_mode  = n.get_u64("st_mode").unwrap_or(0);
+            let st_size  = n.get_u64("st_size").unwrap_or(0);
+            let st_uid   = n.get_u64("st_uid").unwrap_or(0);
+            let st_gid   = n.get_u64("st_gid").unwrap_or(0);
+            let st_atime = n.get_u64("st_atime").unwrap_or(0);
+            let st_mtime = n.get_u64("st_mtime").unwrap_or(0);
+            let st_ctime = n.get_u64("st_ctime").unwrap_or(0);
+            const S_IFMT: u64 = 0o170000;
+            const S_IFDIR: u64 = 0o040000;
+            const S_IFREG: u64 = 0o100000;
+            let kind = match st_mode & S_IFMT {
+                S_IFDIR => "directory",
+                S_IFREG => "regular file",
+                _ => "other",
+            };
+            let path = src.get_string("path").unwrap_or("/").to_string();
+            println!("path: {path}");
+            println!("size: {st_size}");
+            println!("mode: {:04o} ({kind})", st_mode & 0o7777);
+            println!("uid: {st_uid}");
+            println!("gid: {st_gid}");
+            println!("atime: {st_atime}");
+            println!("mtime: {st_mtime}");
+            println!("ctime: {st_ctime}");
+            let _ = st_ino;
+            Ok(())
+        }
+    }
+}
+
+/// The reply kind (what to read back from the dispatch's reply nvlist).
+enum Out {
+    None,
+    Data,
+    Entries,
+    Stat,
 }

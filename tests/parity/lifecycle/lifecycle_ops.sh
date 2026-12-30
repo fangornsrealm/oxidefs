@@ -144,6 +144,7 @@ lc_ops_for() { # <vdev> → ordered op list on stdout
                 corrupt_leg \
                 import_pool \
                 scrub_rebuild \
+                add_same_layout_vdev \
                 fingerprint \
                 umount \
                 export_pool
@@ -428,7 +429,7 @@ lc_op_create_pool() {
             lc_opool status "$POOL"
             assert_rc 0 "$RC" "status (spares section)"
             local sp; sp="$(printf '%s\n' "$OUT" | grep -m1 'spares' || true)"
-            [ -n "$sp" ] || fail "no `spares` section in status: $OUT"
+            [ -n "$sp" ] || fail "no 'spares' section in status: $OUT"
             ok "spares section present (the spare is registered)"
             local av; av="$(printf '%s\n' "$OUT" | grep -c "AVAIL" || true)"
             [ "$av" -ge 1 ] || fail "spare not shown AVAIL: $OUT"
@@ -442,7 +443,7 @@ lc_op_create_pool() {
             lc_opool status "$POOL"
             assert_rc 0 "$RC" "status (special section)"
             local spc; spc="$(printf '%s\n' "$OUT" | grep -m1 'special' || true)"
-            [ -n "$spc" ] || fail "no `special` section in status: $OUT"
+            [ -n "$spc" ] || fail "no 'special' section in status: $OUT"
             ok "special section present (the special vdev is registered)"
         fi
         # The log (SLOG) vdev is registered and shown ONLINE in the `logs`
@@ -453,7 +454,7 @@ lc_op_create_pool() {
             lc_opool status "$POOL"
             assert_rc 0 "$RC" "status (logs section)"
             local lg; lg="$(printf '%s\n' "$OUT" | grep -m1 'logs' || true)"
-            [ -n "$lg" ] || fail "no `logs` section in status: $OUT"
+            [ -n "$lg" ] || fail "no 'logs' section in status: $OUT"
             ok "logs section present (the log vdev is registered)"
         fi
         # The cache (L2ARC) vdev is registered and shown ONLINE in the
@@ -464,7 +465,7 @@ lc_op_create_pool() {
             lc_opool status "$POOL"
             assert_rc 0 "$RC" "status (cache section)"
             local cch; cch="$(printf '%s\n' "$OUT" | grep -m1 'cache' || true)"
-            [ -n "$cch" ] || fail "no `cache` section in status: $OUT"
+            [ -n "$cch" ] || fail "no 'cache' section in status: $OUT"
             ok "cache section present (the cache vdev is registered)"
         fi
     fi
@@ -1666,6 +1667,12 @@ lc_op_add_same_layout_vdev() {
         raidz1) n=3 ;;
         raidz2) n=4 ;;
         raidz3) n=5 ;;
+        # draid1/2/3: same leg count as the cell's base (the cell table
+        # defines legs=4 for draid1, legs=6 for draid2/3 — the same
+        # geometry C's draid add accepts).
+        draid1) n=4 ;;
+        draid2) n=6 ;;
+        draid3) n=6 ;;
     esac
     local i
     for i in $(seq 0 $((n - 1))); do
@@ -1676,6 +1683,7 @@ lc_op_add_same_layout_vdev() {
     case "$LC_VDEV" in
         mirror) kw=mirror ;;
         raidz*) kw="$LC_VDEV" ;;   # both backends: raidz1|2|3 (parity matches the cell)
+        draid*) kw="$LC_VDEV" ;;   # both backends: draid1|2|3 (parity matches the cell)
     esac
     if [ "$BACKEND" = zfs ]; then
         if [ "$LC_VDEV" = mirror ]; then
@@ -1688,7 +1696,9 @@ lc_op_add_same_layout_vdev() {
             assert_rc 0 "$RC" "zpool add $POOL $kw"
         fi
         lc_run_c 20 "zpool status -v" zpool status -v "$POOL"
-        assert_contains "added top vdev ($kw-1) in the config tree" "$kw-1" "$OUT"
+        # raidz shows as "raidzN-1"; draid shows as "draidN:Xd:Yc:Zs-0/1"
+        # — just assert the type prefix is present.
+        assert_contains "added top vdev ($kw) in the config tree" "$kw" "$OUT"
         for d in "${legs[@]}"; do assert_contains "added leg $d in the config tree" "$d" "$OUT"; done
     else
         if [ "$LC_VDEV" = mirror ]; then

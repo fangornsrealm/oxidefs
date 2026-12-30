@@ -1080,7 +1080,19 @@ impl Spa {
         let data_root_bp = dsl.assemble_data_objset_root(dsl_txg)?;
         dsl.wire_root_dataset_bp(dsl_txg, data_root_bp)?;
         dsl.assemble_mos_root(dsl_txg)?;
-        dsl.sync(dsl_txg)?;
+        // 15.18 §2.1-B (the 6th seam, 2026-12-30): dispatch the sync body
+        // onto a fresh deep kworker. `create_mos` runs on the deep worker
+        // (via `create_deep_fn`), and the inline `sync → sync_inner →
+        // assemble_mos_root → convert_range → quicksort` subtree pushed
+        // that single 16 KiB stack over budget (the 2026-12-30
+        // double-fault). The cut moves the sync subtree onto its own
+        // 16 KiB worker stack, exactly what C ZFS does with
+        // `dp->dp_sync_taskq` for `dsl_pool_create` → `dsl_sync_task_sync`.
+        //
+        // (`sync_dispatch` is byte-identical to `sync` in the host build —
+        // the 3,000+ tests assume inline execution — so this is a
+        // kernel-only behavior change.)
+        dsl.sync_dispatch(dsl_txg)?;
         // K9 item 5 (config stamp): the `metaslab_array` object created by
         // the sync above must be named in both configs the C reader sees —
         // the vdev-label config (written below) and the MOS config object

@@ -17,19 +17,55 @@ use crate::common::{
 pub(crate) fn cmd_add(name: &str, vdevs: &[String]) -> Result<()> {
     PoolConfig::validate_name(name)
         .map_err(|e| anyhow::anyhow!("invalid pool name '{name}': {e}"))?;
-    // M3 kernel driver: the kernel adds one top-level file vdev (the leg
-    // must already exist — C never creates a vdev on add); multi-leg /
-    // raidz tops have no kernel command.
+    // M3 kernel driver: the kernel adds a top-level vdev top (single /
+    // mirror / raidz / draid) over the given legs. Each leg's file must
+    // already exist (C never creates a vdev on add — `opool create` is the
+    // only verb that makes one); the kernel opens each leg read-only and
+    // sizes it from the file (C `fstat`). The engine's
+    // `Spa::vdev_add` / `vdev_add_raidz` / `vdev_add_draid` enforce the C
+    // `zpool add` gates (in-use / duplicate legs, parity/geometry).
+    //
+    // 15.18 §2.1-C (the 7th seam, 2026-12-30): this routes through the same
+    // `oxidefs_engine_dispatch_async` kworker (15.12) that `opool create`
+    // does, and the engine's `vdev_add_impl` / `vdev_attach` route their
+    // deep sync through `Spa::sync` → `run_sync_raw` (the sync worker) —
+    // so the create-path stack-overflow fix applies here too. No new
+    // dispatch is needed for add to be as safe as create.
     if driver_is_kernel() {
         let (layout, devices) = parse_add_vdevs(vdevs)?;
         if devices.is_empty() {
             bail!("missing vdev specification");
         }
-        if !matches!(layout, AddLayout::SingleOrMirror) || devices.len() != 1 {
-            kernel_unsupported("add (multi-leg / raidz / draid top)");
-        }
+        // The engine's `Spa::vdev_add` builds a single top for one leg and a
+        // mirror top for ≥2 (the same rule `Spa::create` uses), so the
+        // `SingleOrMirror` layout maps to "single" (the handler dispatches
+        // on leg count, like the create path's `Spa::create`).
+        let kind = match layout {
+            AddLayout::SingleOrMirror => "single",
+            AddLayout::Raidz(_) => "raidz",
+            AddLayout::Draid { .. } => "draid",
+        };
         let mut src = oxidefs_user::Nvlist::new();
-        src.set_string("path", &devices[0]);
+        src.set_string("kind", kind);
+        src.set_u64("legcount", devices.len() as u64);
+        for (i, p) in devices.iter().enumerate() {
+            src.set_string(&format!("path{i}"), p);
+        }
+        if let AddLayout::Raidz(nparity) = layout {
+            src.set_u64("parity", nparity as u64);
+        }
+        if let AddLayout::Draid {
+            ndata,
+            nparity,
+            nspares,
+            ngroups,
+        } = layout
+        {
+            src.set_u64("draid_ndata", ndata as u64);
+            src.set_u64("draid_nparity", nparity as u64);
+            src.set_u64("draid_nspares", nspares as u64);
+            src.set_u64("draid_ngroups", ngroups as u64);
+        }
         return dispatch_via_kernel(IocCmd::VdevAdd, name, Some(&src), false);
     }
     if !engine_mode() {

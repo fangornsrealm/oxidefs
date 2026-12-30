@@ -150,6 +150,17 @@ def is_seam(sym):
     # `Zap → Objset → Dnode → Arc` deep subtree) onto the second kworker.
     if sym.endswith("DslPool27create_with_config_dispatch"):
         return True
+    # DslPool::sync_dispatch — the 6th seam (2026-12-30 create/sync fix):
+    # dispatches `DslPool::sync_inner` (the `sync_immer → assemble_mos_root
+    # → convert_range → quicksort` subtree) onto a fresh kworker so the
+    # create path's `create_mos → dsl.sync → sync_inner → …` chain no longer
+    # piles the whole sync subtree on top of the create frames (the
+    # 2026-12-30 `Fatal exception in interrupt` double-fault on the deep
+    # worker's 16 KiB stack). Added the instant the real trampoline landed
+    # (the is_seam contract: a cut must match a function that *actually*
+    # dispatches — `sync_dispatch` does, via `run_deep_raw`).
+    if sym.endswith("DslPool13sync_dispatch"):
+        return True
     return False
 
 
@@ -291,8 +302,10 @@ def main():
     print(f"functions: {len(frames)}  | budget (kworker stack): {budget} B "
           f"(effective ~{eff} B)")
     print(f"seam model: DslPool::open_impl / Zio::execute / "
-          f"create_dsl_and_labels_dispatch / create_with_config_dispatch "
-          f"(15.18/15.20 — DslPool::sync is NOT a seam: it is inline, see is_seam)")
+          f"create_dsl_and_labels_dispatch / create_with_config_dispatch / "
+          f"DslPool::sync_dispatch "
+          f"(15.18/15.20 — DslPool::sync is the INLINE wrapper, not a seam; "
+          f"the 6th seam, DslPool::sync_dispatch, dispatches sync_inner, see is_seam)")
     print(f"\n== Functions whose *un-cut* chain reaches >= {threshold} B ==\n")
     seen = set()
     for d, s in ranked:

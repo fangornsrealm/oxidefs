@@ -162,24 +162,46 @@ pub(crate) fn cmd_create(args: CreateArgs<'_>) -> Result<()> {
     PoolConfig::validate_name(name)
         .map_err(|e| anyhow::anyhow!("invalid pool name '{name}': {e}"))?;
 
-    // M3 kernel driver (18_PLAN §4.1): route through `/dev/oxidefs`. The
-    // kernel backend opens a single vdev file (`path`) truncated to `size`,
-    // so the pre-created leg's size is stat'd from the filesystem (C reads
-    // the vdev size from the file itself, `fstat`).
+    // M3 kernel driver (18_PLAN §4.1): route through `/dev/oxidefs`.
+    // The kernel backend opens one or more vdev files (legs) truncated to
+    // `size`, so the pre-created leg size is stat'd from the filesystem (C
+    // reads the vdev size from the file itself, `fstat`).
     if driver_is_kernel() {
-        // The kernel backend opens a SINGLE vdev file (path + size): a
-        // mirror / raidz / multi-leg create has no in-kernel path (V3 = the
-        // single-leg cell). Bail 99 (harness SKIP) — silently creating a
-        // single-leg pool from the first leg would be a topology lie.
-        if mirror || raidz || draid || paths.len() > 1 {
-            kernel_unsupported("create (mirror / raidz / draid / multi-leg)");
-        }
         let mut src = oxidefs_user::Nvlist::new();
+        // The vdev kind: single / mirror / raidz / draid.
+        let kind = if draid {
+            "draid"
+        } else if raidz {
+            "raidz"
+        } else if mirror || paths.len() > 1 {
+            "mirror"
+        } else {
+            "single"
+        };
+        src.set_string("kind", kind);
+        // Leg count + per-leg paths (`path0`, `path1`, …).
+        src.set_u64("legcount", paths.len() as u64);
+        for (i, p) in paths.iter().enumerate() {
+            src.set_string(&format!("path{i}"), p);
+        }
+        // The leg size (applied to each leg): stat the first leg's file,
+        // else default (128 MiB — the kernel backend's own default).
         if let Some(path) = paths.first() {
-            src.set_string("path", path);
             if let Some(len) = std::fs::metadata(path).ok().map(|m| m.len()) {
                 src.set_u64("size", len);
             }
+        }
+        // RAID-Z parity.
+        if raidz {
+            src.set_u64("parity", parity as u64);
+        }
+        // DRAID geometry.
+        if draid {
+            let ndata = draid_data.unwrap_or(0);
+            src.set_u64("draid_ndata", ndata as u64);
+            src.set_u64("draid_nparity", parity as u64);
+            src.set_u64("draid_nspares", draid_spares as u64);
+            src.set_u64("draid_ngroups", draid_groups as u64);
         }
         src.set_bool("force", force);
         return dispatch_via_kernel(IocCmd::PoolCreate, name, Some(&src), json);

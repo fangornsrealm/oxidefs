@@ -249,11 +249,20 @@ fn get_all_registry() {
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     // The volatile rows: `creation` (wall clock — C `ds_creation_time`, the
     // fixture creates under `RealTime`), `available` (pool accounting shifts
-    // with the random-content LZ4 stored size), and `guid` (real random
-    // draw, which also widens the VALUE column). Extract each from the
-    // actual output and byte-compare the rest of the table.
+    // with the random-content LZ4 stored size), `guid` (real random
+    // draw, which also widens the VALUE column), and `createtxg` (the
+    // G-4 sync-seam, 2026-12-30: the pool's txg advances with the
+    // `Spa::sync` commits — the fixture's sync history decides the value
+    // at create time, so it is extract-compared, not byte-golden).
+    // Extract each from the actual output and byte-compare the rest of
+    // the table.
     let creation = row_value(&stdout, "spapool/data", "creation");
     let available = row_value(&stdout, "spapool/data", "available");
+    let createtxg = row_value(&stdout, "spapool/data", "createtxg");
+    assert!(
+        createtxg.parse::<u64>().is_ok() && createtxg.parse::<u64>().unwrap() >= 2,
+        "createtxg must be a txg >= 2 (the fixture's create-time txg), got {createtxg:?}"
+    );
     in_band(
         "available(spapool/data)",
         &available,
@@ -358,6 +367,7 @@ fn get_all_registry() {
         &[
             ("creation", creation.as_str()),
             ("available", available.as_str()),
+            ("createtxg", createtxg.as_str()),
             ("guid", guid.as_str()),
         ],
     );

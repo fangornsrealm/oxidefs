@@ -1253,6 +1253,35 @@ void oxidefs_alloc_failed(size_t size, size_t align)
 }
 
 /**
+ * oxidefs_panic_log - diagnostic hook for the Rust `#[panic_handler]`.
+ * @msg: NUL-terminated C string (the Rust side formats the panic's
+ *       message + location into a `CString` and hands over the pointer).
+ *
+ * The module is built with `-Cpanic=abort` (no `#[panic_handler]`), so a
+ * Rust `panic!` lowers to an unreachable `#UD` trap. In the kworker (the
+ * deep-create seam) that trap is a fatal exception in atomic context →
+ * `Kernel panic — not syncing: Fatal exception in interrupt` → the box
+ * dies, and the *real* panic message (the `&'static str` / `Location`
+ * the `panic!` macro printed) is lost in the kernel's generic report.
+ *
+ * A minimal `#[panic_handler]` (this module only — it is the crate root)
+ * calls this hook **before** the `unreachable_unchecked()` that stands
+ * in for the `#UD` trap, so the panic's message + file:line land in
+ * dmesg for post-mortem. `printk` + `dump_stack` are allocation-free in
+ * atomic context (they only touch already-mapped pages), so this is safe
+ * to call from the kworker (the 13:25 double-fault class is the
+ * *allocation* path, not the print path).
+ */
+void oxidefs_panic_log(const char *msg)
+{
+	if (msg)
+		pr_emerg("oxidefs DIAG: RUST PANIC: %s\n", msg);
+	else
+		pr_emerg("oxidefs DIAG: RUST PANIC (no message)\n");
+	dump_stack();
+}
+
+/**
  * oxidefs_yield_wait - one cooperative yield slice for the Rust alloc-error
  * handler's wait loop.
  *

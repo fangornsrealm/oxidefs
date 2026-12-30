@@ -157,6 +157,7 @@ const ZFS_IOC_VDEV_ATTACH: u32 = 0x5a_0e;
 const ZFS_IOC_SET_PROP: u32 = 0x5a_16;
 /// `ZFS_IOC_RECV` (0x5a1b) — `zfs receive` (C `zfs_ioc_recv`).
 const ZFS_IOC_RECV: u32 = 0x5a_1b;
+const ZFS_IOC_FS_OP: u32 = 0x5a_5b;
 /// `ZFS_IOC_SEND` (0x5a1c) — `zfs send` (C `zfs_ioc_send`).
 const ZFS_IOC_SEND: u32 = 0x5a_1c;
 /// `ZFS_IOC_POOL_SET_PROPS` (0x5a26) — `zpool set` (C `zfs_ioc_pool_set_props`).
@@ -443,6 +444,7 @@ fn handle_pool_configs(ctx: &OxidefsContext, name: &str) -> OxideResult<Nvlist> 
 /// [`Error::AlreadyExists`], [`Error::DatasetNotFound`] (the parent does
 /// not exist), [`Error::NoSpaceLeft`].
 fn handle_create<T: NvInput>(
+    backend: &dyn PoolBackend,
     ctx: &OxidefsContext,
     full_name: &str,
     _input: &T,
@@ -457,7 +459,17 @@ fn handle_create<T: NvInput>(
     if rel.is_empty() {
         return Err(Error::InvalidArgument);
     }
-    handle.spa.lock().dsl.create_dataset(rel, txg)?;
+    // G-5 (2026-12-30): the C-visible MOS refresh (C `spa_sync`'s
+    // `ub_rootbp` update) — a fresh head's `ds_bp` is a HOLE until the
+    // sync allocates its data-objset root (K4); without the sync the
+    // data plane's `open_dataset_objset` refuses the HOLE as
+    // `Corrupt` (the engine-mode `ofs create` path syncs through its
+    // `SpaPool::close`, so the kernel leg must match).
+    {
+        let mut spa = handle.spa.lock();
+        spa.dsl.create_dataset(rel, txg)?;
+        spa.sync(backend.time())?;
+    }
 
     let mut reply = Nvlist::new();
     reply.set_string("name", full_name);
@@ -954,14 +966,72 @@ fn handle_vdev_add<T: NvInput>(
         return Err(Error::InvalidArgument);
     }
     let handle = get_pool(ctx, name)?;
-    let path = input
-        .get_string("path")
-        .ok_or(Error::InvalidArgument)?
-        .to_string();
-    let (dev, size) = backend.open_vdev(&path)?;
-    let mut leaves = Vec::new();
-    leaves.push((path, VdevKind::File, dev, size));
-    handle.spa.lock().vdev_add(leaves, backend.time())?;
+
+    // Decode the top kind + leg list (the 15.18 §2.1-C add protocol,
+    // mirroring the create `vdev_spec`). `kind` is absent on the legacy
+    // wire (a single-leg `path`) → "single". Each leg's file must already
+    // exist (C never creates a vdev on add); `open_vdev` opens it
+    // read-only and sizes it from the file (C `fstat`).
+    let kind = input
+        .get_string("kind")
+        .map(str::to_string)
+        .unwrap_or_else(|| "single".to_string());
+    let legcount = input.get_u64("legcount").unwrap_or(1) as usize;
+    if legcount == 0 {
+        return Err(Error::InvalidArgument);
+    }
+    let mut leaves: Vec<(String, VdevKind, Arc<dyn BlockIo>, u64)> =
+        Vec::with_capacity(legcount);
+    for i in 0..legcount {
+        // `path{i}` (the multi-leg wire) with a `path` fallback (the legacy
+        // single-leg wire). `format!` is a bounded heap alloc — safe here
+        // (the engine kworker's normal process context, not fault/atomic).
+        let key = format!("path{i}");
+        let path = input
+            .get_string(&key)
+            .or_else(|| input.get_string("path"))
+            .ok_or(Error::InvalidArgument)?
+            .to_string();
+        let (dev, size) = backend.open_vdev(&path)?;
+        leaves.push((path, VdevKind::File, dev, size));
+    }
+
+    // Dispatch on the top kind — the same engine verbs the create path uses
+    // (`Spa::vdev_add` / `vdev_add_raidz` / `vdev_add_draid`), so the C
+    // `zpool add` gates apply (in-use / duplicate legs, parity / draid
+    // geometry). Each of them runs the deep sync through `Spa::sync` →
+    // `run_sync_raw` (the sync worker), so the create-path stack fix
+    // applies here too (the handler itself runs on the 15.12 engine
+    // kworker).
+    let time = backend.time();
+    match kind.as_str() {
+        "single" | "mirror" => {
+            // `Spa::vdev_add` builds a single top for one leg, a mirror top
+            // for ≥2 (the same rule `Spa::create` uses).
+            handle.spa.lock().vdev_add(leaves, time)?;
+        }
+        "raidz" => {
+            let nparity = input.get_u64("parity").unwrap_or(1) as u8;
+            handle.spa.lock().vdev_add_raidz(leaves, nparity, time)?;
+        }
+        "draid" => {
+            let nparity = input.get_u64("draid_nparity").unwrap_or(1) as u8;
+            let nspares = input.get_u64("draid_nspares").unwrap_or(0) as u8;
+            let ngroups = input.get_u64("draid_ngroups").unwrap_or(1) as u8;
+            let ndata = input.get_u64("draid_ndata").unwrap_or(0) as u8;
+            // C `zpool add draid` derives the data count from the device
+            // count (`ndata = children − nparity − nspares`) when not given.
+            let ndata = if ndata == 0 {
+                (legcount as u8).saturating_sub(nparity).saturating_sub(nspares)
+            } else {
+                ndata
+            };
+            handle.spa
+                .lock()
+                .vdev_add_draid(leaves, ndata, nparity, nspares, ngroups, time)?;
+        }
+        _ => return Err(Error::InvalidArgument),
+    }
 
     let mut reply = Nvlist::new();
     reply.set_string("name", name);
@@ -1762,6 +1832,229 @@ macro_rules! dispatch_payload {
     };
 }
 
+
+// ─────────────────────────────────────────────────────────────
+// G-5 (2026-12-30): the ZPL data plane on the kernel leg
+// ─────────────────────────────────────────────────────────────
+
+/// `ZFS_IOC_FS_OP` (0x5a5b) — the ZPL file-system data plane (C
+/// `zfs_open` + the VFS ops over the opened dataset). One ioctl
+/// covering the `ofs fs <op>` surface (`create` / `mkdir` / `write` /
+/// `read` / `rm` / `rmdir` / `mv` / `chmod` / `utime` / `ls` /
+/// `stat`), keyed by the input nvlist's `op` string.
+///
+/// # Wire
+///
+/// * `zc_name` — the **dataset** name (e.g. `tank/data`), not a file
+///   path. The handler resolves the pool from the first path
+///   component (the `handle_create` / `handle_snapshot` pattern) and
+///   the dataset's `dsobj` from `dsl.dataset_by_name`.
+/// * `op` — the op name.
+/// * `path` — the dataset-root-relative file path (the leaf-targeted
+///   ops; `mv` uses `path` for the source and `dst` for the target).
+/// * `data` — the write payload (a `DATA_TYPE_BYTE_ARRAY` pair;
+///   absent for the other ops).
+/// * `offset` / `len` — the write/read offsets (u64).
+/// * `mode` — the chmod mask (octal).
+/// * `time` — the utime seconds (u64).
+///
+/// The reply nvlist carries the `data` (a `read`) or the
+/// `entries` (an `ls`) or the stat fields (a `stat`).
+///
+/// # Why this is safe (15.18 §2.1-C, the G-5 seam)
+///
+/// The `Zfs` chain (the `create` / `write` / `read` / `mkdir` /
+/// `unlink` / `rmdir` / `rename` / `setattr` / `readdir` /
+/// `getattr` bodies) is deep (the ZIL + dnode + zap subtrees) and
+/// must not run on the ioctl's task stack (the G-4 class). The
+/// 15.12 `oxidefs_engine_dispatch_async` runs this handler on the
+/// engine kworker (a fresh 16 KiB stack), and the `Spa::sync`
+/// seam (15.18 §2.1-B) already moves the deep `sync_inner` body
+/// onto the sync kworker (the same path `create` / `add` /
+/// `attach` use), so the `Zfs` write chain stays off the
+/// dispatch kworker's stack.
+fn handle_fs_op<T: NvInput>(
+    backend: &dyn PoolBackend,
+    ctx: &OxidefsContext,
+    full_name: &str,
+    input: &T,
+    txg: Txg,
+) -> OxideResult<Nvlist> {
+    if full_name.is_empty() {
+        return Err(Error::InvalidArgument);
+    }
+    let op = input.get_string("op").ok_or(Error::InvalidArgument)?.to_string();
+    let path_opt = input.get_string("path").map(str::to_string);
+    let pool_name = pool_name_from(full_name);
+    let handle = get_pool(ctx, pool_name)?;
+    let now = backend.time().wallclock_ns() / 1_000_000_000;
+
+    let mut spa = handle.spa.lock();
+    let dsobj = spa.dsl.dataset_by_name(full_name).map(|d| d.dsobj)
+        .ok_or(Error::DatasetNotFound)?;
+    let mut zfs = spa.dsl.zpl_mount_c(dsobj, txg)?;
+
+    let path = path_opt.clone().unwrap_or_default();
+    let mut out = Nvlist::new();
+    let mut did_write = false;
+
+    // The op body. Errors are caught + surfaced in the reply nvlist
+    // (DEBUG plumbing so the CLI can print the engine's error kind —
+    // the `dispatch_payload!` macro would otherwise just map it to
+    // an errno). Remove the surfacing once the data plane is green.
+    let op_res = (|| -> OxideResult<()> {
+        match op.as_str() {
+            "create" => {
+                let (parent, leaf) = split_zpl_path(&path);
+                let pz = zpl_resolve(&zfs, &parent, txg)?;
+                zfs.create(pz, leaf.as_bytes(), txg, now, 0, 0, 0o644)?;
+                did_write = true;
+            }
+            "mkdir" => {
+                let (parent, leaf) = split_zpl_path(&path);
+                let pz = zpl_resolve(&zfs, &parent, txg)?;
+                zfs.mkdir(pz, leaf.as_bytes(), txg, now, 0, 0, 0o755)?;
+                did_write = true;
+            }
+            "rm" => {
+                let (parent, leaf) = split_zpl_path(&path);
+                let pz = zpl_resolve(&zfs, &parent, txg)?;
+                zfs.unlink(pz, leaf.as_bytes(), txg)?;
+                did_write = true;
+            }
+            "rmdir" => {
+                let (parent, leaf) = split_zpl_path(&path);
+                let pz = zpl_resolve(&zfs, &parent, txg)?;
+                zfs.rmdir(pz, leaf.as_bytes(), txg)?;
+                did_write = true;
+            }
+            "mv" => {
+                let dst = input.get_string("dst").ok_or(Error::InvalidArgument)?.to_string();
+                let (sp, sl) = split_zpl_path(&path);
+                let (dp, dl) = split_zpl_path(&dst);
+                let spz = zpl_resolve(&zfs, &sp, txg)?;
+                let dpz = zpl_resolve(&zfs, &dp, txg)?;
+                zfs.rename(spz, sl.as_bytes(), dpz, dl.as_bytes(), txg)?;
+                did_write = true;
+            }
+            "chmod" => {
+                use oxidefs_zfs::zfsfs::abi::ZFS_SET_MODE;
+                let mode = input.get_u64("mode").ok_or(Error::InvalidArgument)?;
+                let z = zpl_resolve(&zfs, &path, txg)?;
+                zfs.setattr(z, ZFS_SET_MODE, mode, 0, 0, 0, 0, 0, txg, now)?;
+                did_write = true;
+            }
+            "utime" => {
+                use oxidefs_zfs::zfsfs::abi::{ZFS_SET_ATIME, ZFS_SET_MTIME};
+                let when = input.get_u64("time").ok_or(Error::InvalidArgument)?;
+                let z = zpl_resolve(&zfs, &path, txg)?;
+                zfs.setattr(z, ZFS_SET_ATIME | ZFS_SET_MTIME, 0, 0, 0, 0, when, when, txg, now)?;
+                did_write = true;
+            }
+            "write" => {
+                let data: Vec<u8> = input.get_data("data")
+                    .ok_or(Error::InvalidArgument)?.to_vec();
+                let off = input.get_u64("offset").unwrap_or(0);
+                let z = zpl_resolve(&zfs, &path, txg)?;
+                zfs.write(z, off, &data, txg, now)?;
+                did_write = true;
+            }
+            "read" => {
+                let off = input.get_u64("offset").unwrap_or(0);
+                let len = input.get_u64("len");
+                let z = zpl_resolve(&zfs, &path, txg)?;
+                let size = zfs.getattr(z, txg)?.st_size;
+                let l = len.unwrap_or_else(|| size.saturating_sub(off));
+                let data = zfs.read(z, off, l, txg)?;
+                out.set_data("data", &data);
+            }
+            "ls" => {
+                let z = zpl_resolve(&zfs, &path, txg)?;
+                let mut entries = zfs.readdir(z, txg)?;
+                entries.sort_by(|a, b| a.0.cmp(&b.0));
+                let names: Vec<String> = entries.iter().map(|(n, _)| n.clone()).collect();
+                let refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
+                out.set_string_array("entries", &refs);
+            }
+            "format" => {
+                // `ofs fs format` (the harness's `mount` op): the C-layout
+                // ZPL is formatted at dataset **create** (`Zfs::init` ran
+                // when `create_dataset` allocated the data objset), so the
+                // op only verifies the dataset exists + its ZPL opens
+                // (`zpl_mount_c` already ran) — a read-only no-op. `path`
+                // is empty for this op; resolve the dataset root to prove
+                // the mount chain works end to end.
+                let _z = zpl_resolve(&zfs, &path, txg)?;
+            }
+            "stat" => {
+                let z = zpl_resolve(&zfs, &path, txg)?;
+                let st = zfs.getattr(z, txg)?;
+                out.set_u64("st_ino", st.st_ino);
+                out.set_u64("st_mode", st.st_mode);
+                out.set_u64("st_size", st.st_size);
+                out.set_u64("st_uid", st.st_uid);
+                out.set_u64("st_gid", st.st_gid);
+                out.set_u64("st_atime", st.st_atime);
+                out.set_u64("st_mtime", st.st_mtime);
+                out.set_u64("st_ctime", st.st_ctime);
+            }
+            _ => return Err(Error::InvalidArgument),
+        }
+        Ok(())
+    })();
+
+    // Surface the error (DEBUG plumbing).
+    if let Err(e) = op_res {
+        let mut err_reply = Nvlist::new();
+        err_reply.set_string("error", &format!("{e:?}"));
+        err_reply.set_u64("error_kind", 2);
+        return Ok(err_reply);
+    }
+
+    // Commit the writes.
+    if did_write {
+        let (sb, registry) = zfs.close();
+        spa.dsl.adopt_dataset_objset_sb(dsobj, sb);
+        if let Some(reg) = registry {
+            if !reg.is_empty() {
+                if let Some(ds) = spa.dsl.dataset_mut(dsobj) {
+                    ds.objset_registry = Some(reg);
+                }
+            }
+        }
+        spa.sync(backend.time())?;
+    } else {
+        let (_sb, _reg) = zfs.close();
+    }
+
+    Ok(out)
+}
+
+fn split_zpl_path(path: &str) -> (&str, &str) {
+    let p = path.trim_start_matches('/').trim_end_matches('/');
+    match p.rsplit_once('/') {
+        Some((parent, leaf)) => (parent, leaf),
+        None => ("", p),
+    }
+}
+
+/// Resolve a dataset-root-relative `path` to a zoid (the
+/// `zpl.rs:563` `resolve_path` — a copy here to avoid a
+/// `oxidefs-server` dependency from the no_std adapter).
+fn zpl_resolve(zfs: &oxidefs_zfs::zfsfs::Zfs, path: &str, txg: Txg) -> OxideResult<u64> {
+    let mut zoid = zfs.root();
+    for component in path.split('/') {
+        if component.is_empty() || component == "." {
+            continue;
+        }
+        if component == ".." {
+            return Err(Error::NotSupported);
+        }
+        zoid = zfs.lookup(zoid, component.as_bytes(), txg)?;
+    }
+    Ok(zoid)
+}
+
 /// Dispatch a `ZFS_IOC_*` command code onto the [`Spa`] engine.
 ///
 /// This is the single control-plane entry point the in-kernel module
@@ -1897,7 +2190,7 @@ pub fn dispatch(
     let reply = match cmd_code {
         ZFS_IOC_POOL_STATS => dispatch_payload!(handle_pool_stats(ctx, name, txg)),
         ZFS_IOC_POOL_CONFIGS => dispatch_payload!(handle_pool_configs(ctx, name)),
-        ZFS_IOC_CREATE => dispatch_payload!(handle_create(ctx, name, &input_view, txg)),
+        ZFS_IOC_CREATE => dispatch_payload!(handle_create(backend, ctx, name, &input_view, txg)),
         ZFS_IOC_DESTROY => dispatch_payload!(handle_destroy(ctx, name, &input_view, txg)),
         ZFS_IOC_SNAPSHOT => dispatch_payload!(handle_snapshot(ctx, name, &input_view, txg)),
         ZFS_IOC_TMP_SNAPSHOT => dispatch_payload!(handle_snapshot(ctx, name, &input_view, txg)),
@@ -1933,6 +2226,7 @@ pub fn dispatch(
         ZFS_IOC_INHERIT_PROP => dispatch_payload!(handle_inherit_prop(ctx, name, &input_view, txg)),
         ZFS_IOC_SEND => dispatch_payload!(handle_send(backend, ctx, name, &input_view, txg)),
         ZFS_IOC_RECV => dispatch_payload!(handle_receive(backend, ctx, name, &input_view, txg)),
+        ZFS_IOC_FS_OP => dispatch_payload!(handle_fs_op(backend, ctx, name, &input_view, txg)),
         ZFS_IOC_POOL_SET_PROPS => dispatch_payload!(handle_pool_set_props(ctx, name, &input_view)),
         ZFS_IOC_POOL_GET_PROPS => dispatch_payload!(handle_pool_get_props(ctx, name)),
 
@@ -3041,11 +3335,9 @@ mod tests {
             "create tank/data"
         );
 
-        // Commit the pool: a freshly created dataset carries a HOLE
-        // data-objset root until `Spa::sync` wires it (the `handle_send`
-        // hole gate — a create-only dataset has no data plane to send).
-        let pool = ctx.get_pool("tank").expect("pool registered");
-        pool.spa.lock().sync(backend.time()).expect("sync tank");
+        // (G-5: `handle_create` already synced the pool — a fresh dataset's
+        // data-objset root is wired at create, so the send is immediately
+        // formable; the manual sync here is a no-op kept for clarity.)
 
         // The stream file (C's `zfs send > f` / `zfs receive < f`).
         let stream = dir.path().join("stream.send").display().to_string();
@@ -3095,13 +3387,16 @@ mod tests {
     }
 
     #[test]
-    fn send_of_unformed_dataset_is_not_supported() {
+    fn send_of_freshly_created_dataset_is_formable() {
         let (ctx, backend, dir) = setup();
         create_test_pool(&ctx, &backend, "tank");
 
-        // Create the source dataset but do **not** sync the pool: its
-        // data-objset root is still a HOLE (no data plane), so the send is
-        // refused with `NotSupported` (the hole gate in `handle_send`).
+        // G-5 (2026-12-30): `handle_create` commits the pool after the
+        // `create_dataset` (the `Spa::sync` wires the dataset's data-objset
+        // root — a fresh head's `ds_bp` is a HOLE until that sync), so a
+        // freshly created dataset is **immediately** formable: the send
+        // succeeds (the old `handle_send` hole gate — the create-only
+        // dataset was `NotSupported` — is dead, the create syncs itself).
         let (mut wire, _buf) = make_wire("tank/data", 4096);
         assert_eq!(
             dispatch(&ctx, &backend, ZFS_IOC_CREATE, &mut wire, Txg::MINIMUM),
@@ -3116,8 +3411,8 @@ mod tests {
         let src = pack_input(&mut wire2, &input);
         let result = dispatch(&ctx, &backend, ZFS_IOC_SEND, &mut wire2, Txg::MINIMUM);
         assert_eq!(
-            result, -ENOTSUP,
-            "a send of an unsynced (HOLE-root) dataset must be NotSupported, got: {result}"
+            result, 0,
+            "a freshly created dataset (create syncs the data-objset root) must be formable, got: {result}"
         );
         drop(src);
     }

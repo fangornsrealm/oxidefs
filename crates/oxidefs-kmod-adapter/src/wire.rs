@@ -78,11 +78,21 @@ use std::vec::Vec;
 /// `write_bytes` across the ioctl boundary.
 pub const ZFS_CMD_T_SIZE: usize = 4096 * 3 + 256 + 1200; // 13848
 
-/// The cap on `zc_nvlist_src_size` the adapter will accept (§2.3 step 2 —
-/// mirror of C `zfs_max_nvlist_src_size_os`, which is `1 MiB` on Linux).
-/// A `zfs_cmd_t` whose source nvlist buffer exceeds this is rejected with
-/// `InvalidArgument` before any nvlist bytes are read.
-pub const MAX_NVLIST_SRC_SIZE: usize = 1 << 20;
+/// The cap on `zc_nvlist_src_size` / the reply buffer the adapter will
+/// accept (§2.3 step 2). The C `zfs_max_nvlist_src_size_os` is `1 MiB` on
+/// Linux, but the G-5 ZPL data plane carries a **write payload** in the
+/// input nvlist and a **read payload** in the reply nvlist, both of which
+/// can be many MiB (the harness's `zz_scrub.bin` is 4 MiB). A 1 MiB cap
+/// rejects any write ≥ ~1 MiB (kernel → `EINVAL` → the CLI surfaces it as
+/// `NotFound`) and any read ≥ ~240 KiB (the reply overflows the 256 KiB
+/// buffer the CLI declared) — both are G-5 data-plane regressions.
+///
+/// 16 MiB is generous (the engine's largest single-block write is 128 KiB;
+/// the payload here is the *file* size the CLI hands over, not a block),
+/// still bounded (a hostile `zfs_cmd_t` cannot drive an unbounded kernel
+/// allocation), and the kernel allocates it from the module page-pool on
+/// the kworker (process context, not fault context — legal).
+pub const MAX_NVLIST_SRC_SIZE: usize = 1 << 24;
 
 // ─────────────────────────────────────────────────────────────────────
 // ZfsCmdWire — the adapter's view of `zfs_cmd_t`
