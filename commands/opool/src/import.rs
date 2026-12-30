@@ -33,10 +33,10 @@ pub(crate) fn cmd_import(
     }
 
     // M3 kernel driver (18_PLAN §4.1): route through `/dev/oxidefs`. The
-    // kernel backend opens a single vdev file (V3 = the single-leg path), so
-    // the `-d` directory is scanned and the first (only) candidate is passed
-    // as an explicit `path` — the `{root}/{name}.vdev` fallback cannot find
-    // the harness's `leg_0.img` naming.
+    // kernel backend opens each leg of the pool — the `-d` directory is
+    // scanned and **every** candidate is passed as `path0..pathN-1` (G-6:
+    // a C-built 2-leg mirror / raidz / draid imports cleanly; the engine
+    // matches each leaf to its label by path).
     if driver_is_kernel() {
         let n = name.ok_or_else(|| {
             anyhow::anyhow!("opool import: a pool name is required (kernel driver)")
@@ -47,12 +47,14 @@ pub(crate) fn cmd_import(
         if devices.is_empty() {
             bail!("opool import: no devices found in '{dir}'");
         }
-        let path = &devices[0];
         let mut src = oxidefs_user::Nvlist::new();
-        src.set_string("path", path.to_string_lossy().as_ref());
-        if let Some(len) = std::fs::metadata(path).ok().map(|m| m.len()) {
-            src.set_u64("size", len);
+        for (i, path) in devices.iter().enumerate() {
+            src.set_string(format!("path{i}").as_str(), path.to_string_lossy().as_ref());
+            if let Some(len) = std::fs::metadata(path).ok().map(|m| m.len()) {
+                src.set_u64("size", len);
+            }
         }
+        src.set_u64("legcount", devices.len() as u64);
         src.set_bool("force", force);
         return dispatch_via_kernel(IocCmd::PoolImport, n, Some(&src), json);
     }

@@ -315,28 +315,64 @@ impl PoolBackend for OxidefsKernelBackend {
     }
 
     fn open_pool(&self, name: &str, vdev_spec: &[u8], force: bool) -> OxideResult<Box<Spa>> {
-        let path = vdev_path(&self.root, Some(name), vdev_spec)?;
-        // Decode `size` allocation-free (via the BorrowedNvlist view) — the
-        // box-panic fix (no owned Nvlist, no String per field).
-        // Decode `size` allocation-free (via the BorrowedNvlist view) — the
-        // box-panic fix (no owned Nvlist, no String per field). An EMPTY
-        // vdev_spec (no input) → the default (128M).
-        let size = match oxidefs_nvpair::BorrowedNvlist::parse(vdev_spec) {
-            Ok(view) => view.get_u64("size"),
-            Err(_) => None,
-        };
-        let vdev_size = size.unwrap_or(128 << 20);
+        // Multi-leg import (G-6): the wire carries the same leg list as the
+        // create / add paths — `legcount` + `path0..pathN-1` + `size` — and
+        // the engine matches each leaf to its label by path (falling back to
+        // the basename, `spa/build.rs` `build_node`). A single `path` key
+        // (or an EMPTY spec) is the single-leg fallback: `{root}/{pool}.vdev`.
+        let view = oxidefs_nvpair::BorrowedNvlist::parse(vdev_spec);
+        let legcount = view
+            .as_ref()
+            .ok()
+            .and_then(|v| v.get_u64("legcount"))
+            .unwrap_or(1) as usize;
+        if legcount == 0 {
+            return Err(EngineError::InvalidArgument);
+        }
+        let vdev_size = view
+            .as_ref()
+            .ok()
+            .and_then(|v| v.get_u64("size"))
+            .unwrap_or(128 << 20);
 
-        // `filp_open` reads a NUL-terminated C string; a Rust `String` is not
-        // NUL-terminated, so hand it a `CString` kept alive across the call.
-        let cpath = CString::new(path.as_str()).map_err(|_| EngineError::InvalidArgument)?;
-        let file = unsafe { oxidefs_vdev_open(cpath.as_ptr(), 0) };
-        let file = non_null(file)?;
+        let mut leaves: Vec<(String, Arc<dyn BlockIo>, u64)> = Vec::with_capacity(legcount);
+        for i in 0..legcount {
+            // `path{i}` per leg; a bare `path` key is honoured (single-leg
+            // wire + backward compat); else `{root}/{pool}.vdev` (legacy).
+            let key = format!("path{i}");
+            let path = view
+                .as_ref()
+                .ok()
+                .and_then(|v| v.get_string(key.as_str())
+                    .or_else(|| v.get_string("path"))
+                    .map(|p| p.to_string()))
+                .unwrap_or_else(|| {
+                    if self.root.is_empty() {
+                        // No root + no explicit path: refuse early (a
+                        // `/{pool}.vdev` on the host rootfs would run the
+                        // full engine path against the wrong file).
+                        String::new()
+                    } else if i == 0 && legcount == 1 {
+                        format!("{}/{}.vdev", self.root, name)
+                    } else {
+                        format!("{}/{}.vdev{i}", self.root, name)
+                    }
+                });
+            if path.is_empty() {
+                return Err(EngineError::InvalidArgument);
+            }
+            // Import opens an EXISTING leg — never create / truncate (C
+            // `zpool import` refuses missing devices; `create: 0` below).
+            let cpath = CString::new(path.as_str()).map_err(|_| EngineError::InvalidArgument)?;
+            let file = unsafe { oxidefs_vdev_open(cpath.as_ptr(), 0) };
+            let file = non_null(file)?;
 
-        let io = KernelVdev(file);
-        let dev = Arc::from_concrete(Arc::new(io));
+            let io = KernelVdev(file);
+            let dev = Arc::from_concrete(Arc::new(io));
+            leaves.push((path, dev, vdev_size));
+        }
         Spa::import_opts(
-            vec![(path, dev, vdev_size)],
+            leaves,
             None,
             None,
             force,
