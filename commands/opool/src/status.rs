@@ -11,7 +11,8 @@ use oxidefs_user::pool::{render_pool_status, VDEV_STATE_HEALTHY, VS_STATE};
 use oxidefs_user::{pool_names, Nvlist, PoolStatus};
 
 use crate::common::{
-    dispatch_via_fuse, dispatch_via_kernel, driver_is_kernel, engine_mode, CommandDescriptor,
+    dispatch_via_fuse, dispatch_via_kernel, dispatch_via_kernel_reply, driver_is_kernel,
+    engine_mode, render_nvlist, CommandDescriptor,
 };
 use crate::probe::probe_dispatch;
 
@@ -29,9 +30,32 @@ pub(crate) fn cmd_status(
 
     // M3 kernel driver (18_PLAN §4.1): route `zpool status` through
     // `/dev/oxidefs` (the real pool stats, not the M2 dispatch probe).
+    // G-7 (add-on vdev surface): the reply carries the pool's config
+    // (`Spa::status`, C `spa_config_generate`); render it with the C
+    // `zpool status` renderer (the `special:` / `logs:` / `spares:`
+    // sections). If the reply lacks `config` (an older module without the
+    // G-7 status surface), fall back to the flat key-value render.
     if driver_is_kernel() {
         let pool = name.unwrap_or("");
-        return dispatch_via_kernel(IocCmd::PoolStats, pool, None, json);
+        if json {
+            return dispatch_via_kernel(IocCmd::PoolStats, pool, None, true);
+        }
+        let dst = dispatch_via_kernel_reply(IocCmd::PoolStats, pool, None);
+        if let Some(dst) = dst {
+            if let Some(config) = dst.get_nvlist("config") {
+                let status = PoolStatus {
+                    name: pool.to_string(),
+                    config: config.clone(),
+                    props: Nvlist::new(),
+                    cookie: 0,
+                };
+                print!("{}", render_pool_status(&status));
+                return Ok(());
+            }
+            // No `config` field — the legacy flat key-value render.
+            render_nvlist(&dst, 0);
+        }
+        return Ok(());
     }
 
     // M2 gate: `--dev` runs the dispatch-table probe — issue all 58 `IocCmd`

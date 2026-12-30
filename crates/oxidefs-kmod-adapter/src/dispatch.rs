@@ -390,16 +390,52 @@ fn get_pool(ctx: &OxidefsContext, name: &str) -> OxideResult<Arc<PoolHandle>> {
 /// [`Error::PoolNotFound`] if the pool is not registered.
 fn handle_pool_stats(ctx: &OxidefsContext, name: &str, txg: Txg) -> OxideResult<Nvlist> {
     let handle = get_pool(ctx, name)?;
-    let pool = &handle.spa.lock().dsl;
+
+    // The per-pool `Mutex` is **non-reentrant** (kernel `sync::Mutex` fails
+    // fast on recursive acquisition — a self-deadlock guard). The space
+    // accounting (below) and the `status_no_io` config (after) each take
+    // the lock *separately*, so the first guard must be **dropped before
+    // the second lock** — `let pool = &handle.spa.lock().dsl;` keeps its
+    // temporary guard alive for the whole scope (the borrow), which would
+    // make the later `.lock()` re-entrant. Scope the first lock into a
+    // block and copy the needed values out so the guard drops here.
+    let (name_str, capacity, allocated, free, num_datasets) = {
+        let pool = &handle.spa.lock().dsl;
+        (
+            pool.name().to_string(),
+            pool.used_space() + pool.free_space(),
+            pool.used_space(),
+            pool.free_space(),
+            pool.datasets().len() as u64,
+        )
+    }; // the per-pool `Mutex` guard drops here
 
     let mut reply = Nvlist::new();
-    reply.set_string("name", pool.name());
+    reply.set_string("name", &name_str);
     reply.set_u64("state", 0); // 0 = online (C `POOL_STATE_ACTIVE`)
-    reply.set_u64("capacity", pool.used_space() + pool.free_space());
-    reply.set_u64("allocated", pool.used_space());
-    reply.set_u64("free", pool.free_space());
+    reply.set_u64("capacity", capacity);
+    reply.set_u64("allocated", allocated);
+    reply.set_u64("free", free);
     reply.set_u64("txg", txg.to_u64());
-    reply.set_u64("num_datasets", pool.datasets().len() as u64);
+    reply.set_u64("num_datasets", num_datasets);
+    // G-7 (add-on vdev surface): the full pool config (C
+    // `spa_config_generate` / `vdev_config_generate`) — the `vdev_tree`
+    // with the data top and any add-on tops (special / log) as root
+    // children, plus the `spares` / `l2cache` arrays. The CLI's
+    // `render_pool_status` (C `zpool status`) reads this to emit the
+    // `special:` / `logs:` / `spares:` sections.
+    //
+    // **`status_no_io`, not `status` (the 2026-12-30 kernel-leg deadlock
+    // fix):** `Spa::status` ends in `dsl.feature_stats`, the one MOS read
+    // in the method (opens the feature ZAPs → `Zio::execute` → a deep
+    // kworker dispatch). This handler runs *on* the deep worker, so that
+    // call self-deadlocks (`engine dispatch timed out after 30 s
+    // (kworker parked / dead)` → `rmmod` D-state). `status_no_io` emits
+    // an identical config minus the `feature_stats` key (the
+    // `FEAT_DISABLED` gate — invisible on a healthy pool, so the render
+    // is unchanged). See `Spa::status_no_io` for the full note.
+    let config = handle.spa.lock().status_no_io();
+    reply.set_nvlist("config", config);
     Ok(reply)
 }
 

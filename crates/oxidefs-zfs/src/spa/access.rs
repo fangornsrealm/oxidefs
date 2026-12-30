@@ -76,6 +76,68 @@ impl Spa {
         nv
     }
 
+    /// The pool's status config **without** the `feature_stats` MOS read
+    /// (everything [`Self::status`] does, minus the one call that performs
+    /// I/O — `dsl.feature_stats`). Identical in every other key: the same
+    /// `vdev_tree` (data top + the special / log add-on tops as root
+    /// children), the same `spares` / `l2cache` arrays, the same capacity
+    /// surface.
+    ///
+    /// **Why this exists (the 2026-12-30 G-7 kernel-leg deadlock):**
+    /// `dsl.feature_stats` opens the MOS feature ZAPs (`Zap::open` →
+    /// `Zio::execute`), which in the kernel build dispatches a leaf onto
+    /// the **deep** engine kworker (`oxidefs_kernel::deep::run_deep_raw`).
+    /// The `PoolStats` ioctl handler (`handle_pool_stats`) runs *on* that
+    /// deep worker, so the inner `Zio::execute` is a self-dispatch the
+    /// deep worker is already servicing — a deadlock that the 30 s
+    /// dispatch timeout surfaces as
+    /// `FATAL — engine dispatch timed out after 30 s (kworker parked /
+    /// dead)` and the subsequent `rmmod` then blocks in D state behind
+    /// the parked worker. The `create` and data-plane paths do no such
+    /// MOS read (verified: create mirror + special + data plane md5-MATCH
+    /// in the kernel leg), so they are unaffected.
+    ///
+    /// The `feature_stats` nvlist is the `zpool status` `FEAT_DISABLED`
+    /// gate (C `libzfs zpool_status_reason`); a healthy pool carries all
+    /// module features and the block is suppressed — omitting the key
+    /// renders **exactly the same** output for the pools this module
+    /// creates (C-equivalent to a pre-features / broken pool, which the
+    /// `if let Ok(…)` already tolerates). The C `zpool status`
+    /// `special:` / `logs:` / `spares:` sections (G-7) render from the
+    /// `vdev_tree` + `spares` / `l2cache` keys, all of which this method
+    /// still emits.
+    #[must_use]
+    pub fn status_no_io(&self) -> Nvlist {
+        let top_idx = if self.vdevs[0].children.len() == 1 {
+            self.vdevs[0].children[0].get() as usize - 1
+        } else {
+            0
+        };
+        let txg = self.txg.lock().current_txg();
+        let mut nv = vdev_config_generate(
+            &self.vdevs,
+            &self.name,
+            self.guid,
+            txg,
+            POOL_STATE_ACTIVE,
+            self.create_txg,
+            self.dsl.metaslab_array_obj(),
+            self.vdevs[top_idx].guid,
+            true,
+        );
+        nv.set_u64("size", self.data_region_size);
+        nv.set_u64("allocated", self.dsl.used_space());
+        nv.set_u64("free", self.dsl.free_space());
+        crate::spa::spare::attach_spares(&mut nv, &self.spares, |spare| {
+            self
+                .vdevs
+                .iter()
+                .any(|v| v.path.as_deref() == Some(spare.path.as_str()))
+        });
+        crate::spa::l2cache::attach_l2cache(&mut nv, &self.l2cache);
+        nv
+    }
+
     /// The pool's dataset layer (C `spa->spa_dsl`).
     #[must_use]
     /// The pool's registered hot spares (C `spa->spa_spares.sav_vdevs[]`):

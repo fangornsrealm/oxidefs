@@ -209,7 +209,7 @@ pub(crate) fn kernel_unsupported(verb: &str) -> ! {
 
 /// Render a reply nvlist as indented `key: value` lines (the human path for
 /// the kernel driver's read verbs: status / list / get).
-fn render_nvlist(nvl: &Nvlist, depth: usize) {
+pub(crate) fn render_nvlist(nvl: &Nvlist, depth: usize) {
     for (k, v) in nvl.iter() {
         let pad = "  ".repeat(depth);
         match v {

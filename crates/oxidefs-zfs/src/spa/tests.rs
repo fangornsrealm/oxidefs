@@ -13,6 +13,7 @@ mod access;
 mod common;
 mod create;
 mod export;
+mod special_log;
 mod import;
 mod live_export;
 mod scan;

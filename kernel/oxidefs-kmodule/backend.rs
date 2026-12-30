@@ -282,11 +282,77 @@ impl PoolBackend for OxidefsKernelBackend {
             leaves.push((path, VdevKind::File, dev, vdev_size));
         }
 
+        // G-7 (add-on vdev surface): the special (C `zpool create … special
+        // <dev>`) and log (SLOG, C `zpool create … log <dev>`) tops. The
+        // engine's `Spa::create_special` / `Spa::create_log` /
+        // `Spa::create_special_log` build them as real allocating root
+        // children (the same surfaces the fuse leg's `create_special_impl`
+        // uses). The CLI already refuses special / log on raidz / draid (the
+        // engine has no add-on-on-raidz surface), so the data kind here is
+        // always single / mirror when an add-on is present.
+        let special_path = view
+            .get_string("special")
+            .map(|p| p.to_string())
+            .filter(|p| !p.is_empty());
+        let log_path = view
+            .get_string("log")
+            .map(|p| p.to_string())
+            .filter(|p| !p.is_empty());
+
+        // Open an add-on leaf (create + truncate to vdev_size) — the same
+        // `KernelVdev` shape as a data leg (a `VdevKind::File` leaf).
+        let open_addon =
+            |path: &str| -> Result<(String, VdevKind, Arc<dyn BlockIo>, u64), EngineError> {
+                let cpath =
+                    CString::new(path).map_err(|_| EngineError::InvalidArgument)?;
+                let file = unsafe { oxidefs_vdev_open(cpath.as_ptr(), 1) };
+                let file = non_null(file)?;
+                unsafe {
+                    if oxidefs_vdev_truncate(file.as_ptr(), vdev_size as i64) < 0 {
+                        oxidefs_vdev_close(file.as_ptr());
+                        return Err(EngineError::Io);
+                    }
+                }
+                let io = KernelVdev(file);
+                let dev = Arc::from_concrete(Arc::new(io));
+                Ok((path.to_string(), VdevKind::File, dev, vdev_size))
+            };
+
         // The entropy source (Component 4): the deterministic
         // `SplitMixEntropy` fixture (C draws from `random_get_pseudo_bytes`;
         // the oracle masks the values).
         let entropy = entropy_arc(SplitMixEntropy::default());
-        // Dispatch on the vdev kind.
+
+        // G-7: special / log add-on tops (2-D dispatch).
+        if special_path.is_some() || log_path.is_some() {
+            if (kind == "raidz" || kind == "draid")
+                && (special_path.is_some() || log_path.is_some())
+            {
+                // Defensive: the CLI refuses this; the engine has no
+                // add-on-on-raidz surface.
+                return Err(EngineError::NotSupported);
+            }
+            let special = if let Some(p) = special_path {
+                Some(open_addon(p.as_str())?)
+            } else {
+                None
+            };
+            let log = if let Some(p) = log_path {
+                Some(open_addon(p.as_str())?)
+            } else {
+                None
+            };
+            return match (special, log) {
+                (Some(s), Some(l)) => {
+                    Spa::create_special_log(name, leaves, s, l, &self.time, entropy)
+                }
+                (Some(s), None) => Spa::create_special(name, leaves, s, &self.time, entropy),
+                (None, Some(l)) => Spa::create_log(name, leaves, l, &self.time, entropy),
+                (None, None) => unreachable!(),
+            };
+        }
+
+        // Dispatch on the vdev kind (the data-only path — no add-on tops).
         match kind.as_str() {
             "single" => Spa::create(name, leaves, &self.time, entropy),
             "mirror" => Spa::create(name, leaves, &self.time, entropy), // 1 leaf → single, ≥2 → mirror

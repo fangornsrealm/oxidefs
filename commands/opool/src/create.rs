@@ -203,6 +203,16 @@ pub(crate) fn cmd_create(args: CreateArgs<'_>) -> Result<()> {
             src.set_u64("draid_nspares", draid_spares as u64);
             src.set_u64("draid_ngroups", draid_groups as u64);
         }
+        // G-7 (add-on vdev surface): thread the special / log tops through to
+        // the kernel backend (it dispatches to the engine's `Spa::create_special`
+        // / `create_log` / `create_special_log`). `cache` is a post-create
+        // `opool add` (refused above); `spare` has no create surface yet.
+        if let Some(sp) = special {
+            src.set_string("special", sp.as_str());
+        }
+        if let Some(lg) = log {
+            src.set_string("log", lg);
+        }
         src.set_bool("force", force);
         return dispatch_via_kernel(IocCmd::PoolCreate, name, Some(&src), json);
     }
