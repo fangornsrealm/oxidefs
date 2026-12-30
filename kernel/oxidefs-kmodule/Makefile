@@ -201,20 +201,44 @@ OXLTREE := $(notdir $(abspath $(KDIR)))
 # the kernel's recipe shell to turn into the literal `"` rustc wants).
 # EXTRA_CFLAGS -> gcc.
 # ─────────────────────────────────────────────────────────────────────
-.PHONY: all oxlibs clean insmod rmmod
+.PHONY: all oxlibs ko clean insmod rmmod
 
-# Stack-frame budget gate: the max bytes any one function may reserve
-# (`subq $N, %rsp`). 1 KiB default: the Linux kworker stack is 16 KiB
-# (THREAD_SIZE) and the FreeBSD kernel stack is 8 KiB (KSTACK_PAGES=2, no
-# guard page) — a single 2–4 KiB frame plus a normal dispatch chain is a
-# double fault on either. Override with STACK_FRAME_BUDGET=<bytes>.
-STACK_FRAME_BUDGET ?= 1024
+# Stack-depth gate (the 2026-12-12 Linux "bluescreen" and the 2026-12-20
+# FreeBSD double fault were the same failure class: a `ZfsCmdWire` / zstd
+# frame walked the 16 KiB kworker stack into its guard page — a host
+# double-fault that costs a full VM reboot). Two checks, both run after
+# `modules`:
+#   1. AUTHORITATIVE — the chain-aware oracle `tools/stack-audit/stack_audit.py
+#      --gate`: sums per-frame allocations along each in-module call chain
+#      (seam-aware: a dispatch onto the second kworker resets the budget), and
+#      exits non-zero if any chain's worst segment exceeds the kworker stack.
+#      This is the real double-fault metric — a single 1 KiB frame is fine, a
+#      14 KiB *chain* is not, and only the oracle sees chains.
+#   2. SECONDARY — the per-frame `stack-frame-guard.py`: refuses a single
+#      function that reserves more than STACK_FRAME_BUDGET. 16384 B is the
+#      meaningful floor for this engine (its largest legitimate frame,
+#      `ZfsCmd::new`, is 13.7 KiB — a per-frame cap below that, e.g. the old
+#      1024 B default, can never be met); the *chain* depth that a small
+#      per-frame number was meant to catch is the oracle's job. Override with
+#      STACK_FRAME_BUDGET=<bytes>.
+STACK_FRAME_BUDGET ?= 16384
 STACK_GUARD_PY ?= $(shell command -v python3.12 || command -v python3 || command -v python)
 STACK_GUARD ?= ../oxidefs-kmodule-freebsd/stack-frame-guard.py
+STACK_AUDIT ?= ../../tools/stack-audit/stack_audit.py
 
 oxlibs:
 	@echo "== engine closure: rust/build-libs.sh against $(KDIR) -> $(OXLDIR)"
 	sh "$(PWD)/rust/build-libs.sh" "$(KDIR)" "$(OXLDIR)"
+
+# Build the module object against an EXISTING (warm) cache without the
+# top-level `prep` recopy. Useful when `make -C kernel` (which wipes + recopies
+# the cache, and then kbuild no-ops on the fresh tree) fails — this runs the
+# same nested kbuild directly. (The `all` recipe is the normal entry point.)
+ko: oxlibs
+	RUSTC_BOOTSTRAP=1 $(MAKE) -C "$(KDIR)" M="$(PWD)" RUSTC="$(RUSTC)" \
+	    RUSTFLAGS_MODULE='$(RUSTFLAGS) $(OX_ENGINE_RUSTFLAGS)' EXTRA_CFLAGS='$(OX_CFLAGS)' \
+	    OXLTREE='$(OXLTREE)' \
+	    modules
 
 all: oxlibs
 	# RUSTC_BOOTSTRAP=1 lets the module crate use `#![feature(alloc_error_handler)]`
@@ -224,14 +248,13 @@ all: oxlibs
 	    RUSTFLAGS_MODULE='$(RUSTFLAGS) $(OX_ENGINE_RUSTFLAGS)' EXTRA_CFLAGS='$(OX_CFLAGS)' \
 	    OXLTREE='$(OXLTREE)' \
 	    modules
-	# Stack-frame budget gate (the 2026-12-12 Linux "bluescreen" was the same
-	# failure class as the 2026-12-20 FreeBSD double fault: a 13 KiB
-	# `ZfsCmdWire` / 4 KiB zstd frame walked the 16 KiB kworker stack into its
-	# guard page). The kworker stack is THREAD_SIZE = 16 KiB, but a single
-	# function frame should stay small so the *chain* fits — same 1 KiB
-	# per-frame rule as the FreeBSD module (STACK_FRAME_BUDGET to override).
 	# A regression is a BUILD ERROR here, not a VM reboot on `insmod`.
 	$(if $(wildcard $(PWD)/oxidefs.ko),, $(error oxidefs.ko not found after modules build))
+	# AUTHORITATIVE stack-depth gate (chain-aware, seam-aware) — see the
+	# STACK_* block above for why this is the real check.
+	@echo "== stack-depth gate: chain-aware oracle (tools/stack-audit) =="
+	@$(STACK_GUARD_PY) "$(STACK_AUDIT)" "$(PWD)/oxidefs.ko" --gate
+	# Secondary per-frame floor (the oracle cannot see a single oversized frame).
 	@$(STACK_GUARD_PY) "$(STACK_GUARD)" "$(PWD)/oxidefs.ko" "$(STACK_FRAME_BUDGET)"
 
 clean:

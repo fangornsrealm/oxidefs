@@ -165,9 +165,20 @@ def is_seam(sym):
 
 
 def main():
-    ko = sys.argv[1] if len(sys.argv) > 1 else "kernel/oxidefs-kmodule/oxidefs.ko"
-    threshold = int(sys.argv[2]) if len(sys.argv) > 2 else 14000
+    # Positional args: [ko] [threshold]. Flags: --gate (build-gate mode: exit
+    # non-zero if any chain's worst segment exceeds the effective budget),
+    # --budget N (override the kworker-stack budget, default 16384 = THREAD_SIZE).
+    args = sys.argv[1:]
+    gate = "--gate" in args
+    if gate:
+        args.remove("--gate")
     budget = 16384  # THREAD_SIZE on x86_64
+    if "--budget" in args:
+        i = args.index("--budget")
+        budget = int(args[i + 1])
+        del args[i:i + 2]
+    ko = args[0] if len(args) > 0 else "kernel/oxidefs-kmodule/oxidefs.ko"
+    threshold = int(args[1]) if len(args) > 1 else 14000
     # The *effective* budget after subtracting the ~1.5 KiB of kernel frames
     # (process_one_work, worker_thread, ret_from_fork, exception bookkeeping).
     eff = budget - 1584
@@ -329,11 +340,15 @@ def main():
     print(f"\n== Cut-aware ranking (worst segment, effective budget {eff} B) "
           f"==\n")
     worst_rank = []
+    global_worst = 0
+    global_worst_sym = None
     for s in frames:
         if frames[s] == 0:
             continue
         worst, _ = cut_analysis(s)
         worst_rank.append((worst, s))
+        if worst > global_worst:
+            global_worst, global_worst_sym = worst, s
     worst_rank.sort(reverse=True)
     seen2 = set()
     shown = 0
@@ -346,6 +361,22 @@ def main():
         flag = "OVER " if worst > eff else "ok   "
         print(f"  {worst:>6} B  [{flag}]  margin {worst - eff:>+6} B  {s[:80]}")
         shown += 1
+
+    if gate:
+        # Build-gate mode: the build FAILS if any chain's worst segment
+        # (the deepest stack a single kworker task pays, seam-aware) exceeds
+        # the effective budget. This is the authoritative check — the
+        # per-frame `stack-frame-guard.py` cannot see chain depth. Exit 0 =
+        # safe, non-zero = a chain walks the kworker stack into its guard
+        # page (the double-fault class the 2026-12-12 bluescreen / 2026-12-20
+        # FreeBSD hang were).
+        print(f"\n== GATE: worst segment {global_worst} B vs effective budget {eff} B ==")
+        if global_worst > eff:
+            print(f"  OVER by {global_worst - eff} B: ...{global_worst_sym[-72:]}")
+            print("  => a dispatch chain exceeds the kworker stack; split it at a seam "
+                  "or move the frame to the heap. (host double-fault class — refuse the build)")
+            raise SystemExit(1)
+        print("  => all chains within budget — OK")
 
 if __name__ == "__main__":
     main()

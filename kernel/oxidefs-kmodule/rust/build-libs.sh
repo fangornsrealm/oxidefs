@@ -58,7 +58,16 @@ OUT=$(cd "$2" && pwd)
 RUSTC=${RUSTC:-/usr/bin/rustc}
 CARGO=${CARGO:-/usr/bin/cargo}
 ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
-RUSTSRC=${RUSTSRC:-/home/alexander/.rustup/toolchains/1.98.1-x86_64-unknown-linux-gnu/lib/rustlib/src/rust/library}
+# rust-src for `liballoc` (the kernel tree ships only `core`; `alloc` is
+# compiled here against it). Must be from the *same* toolchain as the
+# tree's `libcore.rmeta` (CONFIG_RUSTC_VERSION) — the 1.98.1 rust-src
+# against the 1.100.1 tree core fails (`rustc_unsafe_specialization_marker`
+# is a reserved attribute + `core::pin::PinCoerceUnsized` missing).
+# `stable` is the active 1.100.1 toolchain on this host (matches
+# CONFIG_RUSTC_VERSION=110001); the toolchain directory name is
+# `stable-x86_64-unknown-linux-gnu` (not a version-pinned name). Override
+# with RUSTSRC=... to point at a different rust-src tree.
+RUSTSRC=${RUSTSRC:-/home/alexander/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/lib/rustlib/src/rust/library}
 VENDOR="$ROOT/kernel/oxidefs-kmodule/rust/vendor"
 SHIMS="$ROOT/kernel/oxidefs-kmodule/rust/shims"
 CORE_SRC="$ROOT/crates/oxidefs-core/src/lib.rs"
