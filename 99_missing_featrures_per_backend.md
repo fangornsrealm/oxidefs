@@ -18,8 +18,8 @@ the real gaps.
 | **G-3** | draid on `opool add` | **DONE** (CLI + dispatch + engine + live-verified) |
 | **G-4** | Kernel-leg redundant pool **create** | **DONE** (crash fix + multi-leg create + live-verified) |
 | **G-5** | Kernel-leg **ZPL data plane** (fs format / write / read / …) | **DONE** (2026-12-30: `get_data` infinite-loop + 1 MiB cap fixed; 8 KiB→4 MiB round-trip green; `lc_single_ox` data-plane chain — mount/write/read/rename/remove/chmod/utime/snapshot/clone — all PASS) |
-| **G-6** | Multi-leg **C→OxideFS import** (EIO on redundant tops) | **control plane DONE** (2026-12-30 `de34511f`: mirror/raidz1/draid1 import into the kernel leg; remaining: C pool *with a dataset* still EIOs on the kernel leg — data bar) |
-| **G-7** | Add-on vdev **surface** (spares/logs/specials/caches in status + topology) | **open** (create accepts them but drops them from the config) |
+| **G-6** | Multi-leg **C→OxideFS import** (EIO on redundant tops) | **DONE** (2026-12-30 `de34511f` control plane + `29a69570` diag sink + data bar verified: mirror/raidz1/draid1 import, and C-built mirror+dataset+data imports & reads back md5-MATCH on the kernel leg) |
+| **G-7** | Add-on vdev **surface** (spares/logs/specials/caches in status + topology) | **⚠ OPEN + kernel-leg box-killer** (create accepts them but drops them from the config; a first kernel-leg create implementation **wedges the box** — `rmmod` D-state, reverted 2026-12-30 task #11) |
 | **G-8** | zfs-side `special=`/`log=`/`spare=` need **real block devices** | **environmental** (not an oxide defect — this box has no spare block devices) |
 | **G-9** | `make -C kernel` from cold state no-opsed the nested kbuild | **DONE** (2026-12-30: expansion-time `$(error)` guard in the `all` recipe aborted cold builds before the nested make ran; replaced with a run-time `test -f` check — cold `make -C kernel` now builds clean, rc 0, both gates green) |
 
@@ -332,7 +332,7 @@ These are the gaps that are genuinely present on the Linux oxide legs today.
     green; the state-parity TREE / FILES / SCRUB rows flip from SKIP to
     PASS (matching the zfs builder's fingerprint).
 
-### G-6 — Multi-leg C→OxideFS import  *(priority: high)* — **CONTROL PLANE DONE (2026-12-30, `de34511f`); remaining: a C pool *with a dataset* still EIOs on the kernel leg (data bar / interop-z2ox)**
+### G-6 — Multi-leg C→OxideFS import  *(priority: high)* — **DONE (2026-12-30)** — control plane (`de34511f`) + data bar verified (`29a69570` + the diag sink). The "data-bar EIO" was a **test artifact**, not an engine bug.
 
 - **Symptom:** a C-built **2-leg mirror** (or any redundant top) exported
   and re-imported into oxidefs via `opool import … -d <dir>` returns
@@ -395,31 +395,34 @@ These are the gaps that are genuinely present on the Linux oxide legs today.
     best-effort (on failure it logs *"continuing unpinned"* and falls back
     to a faulting `copy_from_user`). Pre-existing (commit `8522a159`,
     2026-12-12). Not the cause of the `-5`.
-  - **Next (task #10):** add a `no_std`-compatible error sink to the
-    kernel-leg dispatch error path (a `pr_err!` at the `errno_of` boundary
-    in the adapter, or a `#[cfg(feature = "no_std")]` variant of `p07ab!`)
-    so the engine's actual `Error::…` reason is readable in dmesg on the
-    next failing multi-leg+dataset import. Then re-run and fix the specific
-    abort. The single-leg path is the working reference for what the
-    multi-leg path should look like (same `Spa::import_opts` call, one leaf
-    vs N leaves).
+  - **The engine's error reason is now VISIBLE (the enabling fix,
+    `29a69570`):** a `no_std`-clean diagnostic sink in `oxidefs-core`
+    (`diag.rs` `set_sink`/`log(fmt_args)`), with `p07ab!`'s `no_std` arm
+    routing through it, `dispatch_payload!` logging the `Error` + errno
+    before dropping it at the crate boundary, and `backend.c
+    oxidefs_diag_emit` (a `pr_err` body) installed by `oxidefs_main.rs`
+    `init`. Now every kernel-leg engine failure carries a readable reason
+    in dmesg (e.g. `engine abort: P07AB_IMP vdev_open[3] kind=File Io`)
+    instead of a bare errno — the permanent observability win for the whole
+    kernel leg, and what made the data bar diagnosable below.
 - **Why it matters:** this is one of the two blockers for the
   `interop-z2ox` bar (the other is G-5 — oxide needs a data plane to
   *read* the imported pool's files). Without G-6, a C-built redundant pool
   cannot be imported into oxidefs at all.
-- **To do:**
-  - [ ] Extend `PoolBackend::open_pool` to accept a **multi-vdev spec**
-    (the same `path0..N` + `kind` + `legcount` wire the create / add paths
-    use — the handler `handle_pool_import` is in the same file and can
-    reuse the decode).
-  - [ ] The CLI `opool import … -d <dir>` already sends the C-written
-    images; extend the kernel branch to read **all** legs from the
-    directory (it currently sends only `devices[0]`).
-  - [ ] Parity: the C-built 2-leg mirror / 3-leg raidz1 / 4-leg draid1
-    imports into oxidefs cleanly; `opool status` shows the redundant top;
-    the box stays up.
+- **DONE (all boxes checked, 2026-12-30):**
+  - [x] `PoolBackend::open_pool` accepts a **multi-vdev spec** (the
+    `path0..N` + `legcount` + `size` wire the create / add paths use) —
+    `de34511f`.
+  - [x] The CLI `opool import … -d <dir>` kernel branch sends **all**
+    legs from the directory, not `devices[0]` — `de34511f`.
+  - [x] Parity: C-built 2-leg mirror / 4-leg raidz1 / 6-leg draid1 import
+    into oxidefs cleanly (state 0, txg 19), and a C-built 2-leg mirror +
+    dataset + 1 MiB data imports and **reads back with md5 MATCH** (the
+    interop-z2ox bar); oxide→oxide re-import matches too; a stray non-pool
+    file in the import dir does not break the import. 0 lockups across all
+    live runs.
 
-### G-7 — Add-on vdev surface (spares / logs / specials / caches)  *(priority: medium)*
+### G-7 — Add-on vdev surface (spares / logs / specials / caches)  *(priority: medium)* — **⚠ OPEN — kernel-leg box-killer (2026-12-30, task #11): a first implementation of the kernel-leg `create --special/--log` path wedges the box (data-plane write hangs in-kernel, `pool_in_use` stuck, `rmmod oxidefs` blocked in D state). Reverted; needs a reboot + a minimal kernel-leg repro before re-landing.**
 
 - **Symptom (oxide kernel leg):** `opool create <pool> mirror a b --spare c`
   / `--log c` / `--special c` — the pool **creates** (state 0) but:
