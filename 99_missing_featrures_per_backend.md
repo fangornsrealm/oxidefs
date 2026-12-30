@@ -360,31 +360,49 @@ These are the gaps that are genuinely present on the Linux oxide legs today.
     each exported by C, imported into the oxide kernel leg (state 0, txg
     19), destroyed, clean `rmmod`, 0 lockups. Adapter (52) + opool (18)
     suites green.
-- **Remaining (the data bar / interop-z2ox) — root-caused to a kernel-leg
-  user-buffer bug (2026-12-30, tracked as task #10):**
-  - **Reproduced both directions:** an oxide-built **2-leg mirror + dataset
-    + 1 MiB data** exports then fails to re-import (`ioctl(PoolImport)
-    failed: 5`), and a **C-built** mirror + dataset + data also fails the
-    same way on the kernel leg. The **single-leg** pool + dataset + data
-    re-imports **fine** (write → export → import → read, md5 MATCH) — so
-    it is the **multi-leg + dataset** surface, not the dataset surface alone
-    and not the single-leg path.
-  - **dmesg (the real signal, `log_level=7`):** a **page fault inside
-    `oxidefs_pin_user_pages`**, reached via `UserSliceReader::read_slice`
-    in the PoolImport ioctl (`do_user_addr_fault` → `handle_mm_fault` →
-    `do_anonymous_page` on the process's user pages, `RAX=-5` EIO). I.e.
-    the engine aborts *while pinning/reading the ioctl's user buffer* — a
-    kernel-leg user-copy / pinning bug, not a data-plane (vdev/label) gap.
-  - **Why the engine's error is invisible:** `p07ab!` (the abort-hook
-    diagnostics) is `#[cfg(not(feature = "no_std"))]` — a **no-op in the
-    kernel build** — so the kernel leg returns a bare errno with no message.
-    To root-cause: make the kernel leg surface the engine's `Error` string
-    (e.g. a `pr_err` in the dispatch error path, or a `no_std` variant of
-    the `p07ab` sink), then re-run the multi-leg+dataset import and read the
-    actual abort reason.
-  - **Not caused by the G-6 control-plane change:** the single-leg import
-    (which goes through the same new `open_pool`) still works, and the
-    fault is in `oxidefs_pin_user_pages` (untouched by the wire change).
+- **Remaining (the data bar / interop-z2ox) — open, kernel-leg specific
+  (2026-12-30, tracked as task #10). Investigation summary:**
+  - **Reproduced, both directions, in one clean module session (no rmmod
+    between export and import — the box-scarce-resource-safe path):** an
+    oxide-built **2-leg mirror + dataset + 1 MiB data** exports then fails
+    to re-import (`ioctl(PoolImport) failed: 5`); a **C-built** mirror +
+    dataset + data fails the same way. The **single-leg** pool + dataset +
+    data re-imports **fine** (write → export → import → read, md5 MATCH).
+    So it is the **multi-leg + dataset** surface on the kernel leg.
+  - **The engine is correct — the gap is kernel-leg specific:** the
+    `fuse` (in-process engine) `lc_mirror_ox` cell **PASSES** the full
+    redundant flow including `opool import after corruption (rc=0)` +
+    `scrub -w` + data-intact. Same engine code, same multi-leg+dataset
+    shape — the in-process leg succeeds, the kernel leg `-5`s. The delta is
+    the kernel leg's `KernelVdev` BlockIo (or the kworker dispatch context),
+    not the engine's import logic.
+  - **The kernel-leg harness cells are a deliberately shortened flow**
+    (they stop after `clone`+fingerprint; `export_pool`/`import_pool`/
+    `scrub_rebuild` are not exercised on the kernel leg — the `lc_*_ox`
+    `lifecycle PASS` rows only cover the data-plane portion up to clone).
+    So the import gap is real and currently only visible via a manual
+    repro, not the harness.
+  - **The engine's actual error reason is invisible on the kernel leg:**
+    `p07ab!` (the abort-hook diagnostics) is `#[cfg(not(feature = "no_std"))]`
+    — a **no-op in the kernel build** — and the `dispatch_payload!` macro
+    drops the `Error` at the crate boundary (`errno_of` → `i32`, no message
+    carried out). Every kernel-leg engine failure therefore returns a bare
+    errno with no human-readable reason.
+  - **Red herring, ruled out:** `WARNING: at include/linux/rwsem.h:80
+    get_user_pages+0x314` (inside `oxidefs_pin_user_pages`) fires on the
+    import ioctl — but it also fires on the **succeeding** single-leg import
+    and the box survives it (taint `W`/`B`/`E`, no wedge). The pin shim is
+    best-effort (on failure it logs *"continuing unpinned"* and falls back
+    to a faulting `copy_from_user`). Pre-existing (commit `8522a159`,
+    2026-12-12). Not the cause of the `-5`.
+  - **Next (task #10):** add a `no_std`-compatible error sink to the
+    kernel-leg dispatch error path (a `pr_err!` at the `errno_of` boundary
+    in the adapter, or a `#[cfg(feature = "no_std")]` variant of `p07ab!`)
+    so the engine's actual `Error::…` reason is readable in dmesg on the
+    next failing multi-leg+dataset import. Then re-run and fix the specific
+    abort. The single-leg path is the working reference for what the
+    multi-leg path should look like (same `Spa::import_opts` call, one leaf
+    vs N leaves).
 - **Why it matters:** this is one of the two blockers for the
   `interop-z2ox` bar (the other is G-5 — oxide needs a data plane to
   *read* the imported pool's files). Without G-6, a C-built redundant pool
