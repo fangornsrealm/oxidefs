@@ -84,39 +84,50 @@ pub fn log(args: fmt::Arguments<'_>) {
 }
 
 #[cfg(test)]
+#[cfg(not(feature = "no_std"))]
 mod tests {
+    // These tests run in std mode only (the kernel build uses
+    // `build-libs.sh`/rustc directly, not `cargo test`), so `std::sync::Mutex`
+    // is available and `Send + Sync` (a shared `static` must be both).
     use super::*;
     use alloc::string::String;
-    use core::sync::atomic::AtomicBool;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Mutex;
 
-    // NOTE: a single `static` capture buffer per test module — these
-    // tests run sequentially within one test binary, so this is safe.
     static RECEIVED: AtomicBool = AtomicBool::new(false);
-    static LAST: core::cell::Cell<Option<String>> = core::cell::Cell::new(None);
+    static LAST: Mutex<Option<String>> = Mutex::new(None);
 
     extern "C" fn capture(ptr: *const u8, len: usize) {
         let bytes = unsafe { core::slice::from_raw_parts(ptr, len) };
         let s = core::str::from_utf8(bytes).unwrap().to_string();
-        LAST.set(Some(s));
+        *LAST.lock().unwrap() = Some(s);
         RECEIVED.store(true, core::sync::atomic::Ordering::SeqCst);
     }
 
     #[test]
     fn log_delivers_when_installed() {
-        unsafe { set_sink(capture as *const core::ffi::c_void); }
+        unsafe {
+            set_sink(capture as *const core::ffi::c_void);
+        }
         RECEIVED.store(false, core::sync::atomic::Ordering::SeqCst);
         log(format_args!("hello {}", "kernel"));
         assert!(RECEIVED.load(core::sync::atomic::Ordering::SeqCst));
-        assert_eq!(LAST.get().unwrap(), "hello kernel");
-        set_sink(core::ptr::null_mut());
+        assert_eq!(LAST.lock().unwrap().as_deref(), Some("hello kernel"));
+        unsafe {
+            set_sink(core::ptr::null_mut());
+        }
     }
 
     #[test]
     fn log_flattens_newlines() {
-        unsafe { set_sink(capture as *const core::ffi::c_void); }
+        unsafe {
+            set_sink(capture as *const core::ffi::c_void);
+        }
         RECEIVED.store(false, core::sync::atomic::Ordering::SeqCst);
         log(format_args!("line1\nline2"));
-        assert_eq!(LAST.get().unwrap(), "line1 line2");
-        set_sink(core::ptr::null_mut());
+        assert_eq!(LAST.lock().unwrap().as_deref(), Some("line1 line2"));
+        unsafe {
+            set_sink(core::ptr::null_mut());
+        }
     }
 }
