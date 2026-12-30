@@ -135,6 +135,35 @@ impl Spa {
                 .any(|v| v.path.as_deref() == Some(spare.path.as_str()))
         });
         crate::spa::l2cache::attach_l2cache(&mut nv, &self.l2cache);
+        // Stamp `vdev_stats` (the `zpool status` STATE / READ / WRITE /
+        // CKSUM columns) on the tree: `vdev_config_generate` (label-only)
+        // does not, and the renderer reads `vdev_stats[1]` (VS_STATE) to
+        // decide ONLINE vs UNKNOWN (a missing array renders UNKNOWN —
+        // the 2026-12-30 kernel-leg `state: UNKNOWN` gap). The server
+        // leg stamps the same array on import (`inject_vdev_stats`,
+        // `oxidefs-server/spa_engine.rs`); this is the engine-leg
+        // equivalent — HEALTHY (7) for every vdev, with each vdev's live
+        // checksum-error count folded into CKSUM (index 22) from the
+        // in-memory vdev table (no I/O). The `spares` / `l2cache`
+        // entries attach their own arrays (`attach_spares` /
+        // `attach_l2cache`), and are stamped below (they are root
+        // children of the `vdev_tree`, reached by the recursion).
+        let tree = nv
+            .get_nvlist("vdev_tree")
+            .map(|t| inject_vdev_stats_live(t.clone(), &self.vdevs))
+            .expect("vdev_config_generate always emits a vdev_tree");
+        nv.set_nvlist("vdev_tree", tree);
+        // `version = 0`: `status` (the feature-capable path) stamps
+        // `SPA_VERSION`, which arms the renderer's `FEAT_DISABLED` gate
+        // (a pool with `version >= SPA_VERSION_FEATURES` and a
+        // `feature_stats` nvlist shorter than the build's feature table —
+        // or none at all — renders the "Some supported and requested
+        // features are not enabled" block). This method has no
+        // `feature_stats` by design, so report a pre-features version:
+        // the gate is suppressed and the render is identical (the
+        // `version` key is display-only — nothing in the engine reads it
+        // back).
+        nv.set_u64("version", 0);
         nv
     }
 
@@ -714,6 +743,43 @@ struct DeepDestroyArgs {
 /// - `DeepDestroyArgs.spa` must point to a valid `Spa` the caller holds
 ///   `&mut` access to (unique — no other thread can use the pool
 ///   mid-destroy).
+/// Stamp `vdev_stats` (the `zpool status` STATE / CKSUM columns) on `nv`
+/// and every `children` node, from the live in-memory vdev table (the
+/// engine-leg equivalent of the server leg's `inject_vdev_stats`, which
+/// does the same on import). Every node starts HEALTHY (VS_STATE = 7,
+/// `vdev_state_to_name` → `ONLINE`); a node whose `guid` matches a vdev
+/// in `vdevs` carries that vdev's live checksum-error count in CKSUM
+/// (index 22, zero for the common healthy path) and its live DTL size
+/// (`vdev_dtl_bytes`, C `zpool status -v`). No I/O: both fields are
+/// in-memory counters (`vdev.stats` / `vdev.dtl`), so this is safe in
+/// the kernel deep-kworker context (the G-7 box-killer was a MOS read —
+/// `Zio` dispatch — and this function performs none).
+fn inject_vdev_stats_live(mut nv: Nvlist, vdevs: &[Vdev]) -> Nvlist {
+    const VS_STATE: usize = 1;
+    const VS_CHECKSUM_ERRORS: usize = 22;
+    const VDEV_STATS_LEN: usize = 35;
+    let mut stats = [0u64; VDEV_STATS_LEN];
+    stats[VS_STATE] = 7; // VDEV_STATE_HEALTHY (ONLINE)
+    if let Some(guid) = nv.get_u64("guid") {
+        if let Some(vdev) = vdevs.iter().find(|v| v.guid == guid) {
+            stats[VS_CHECKSUM_ERRORS] = vdev.stats.lock().checksum_errors;
+            let dtl_bytes = vdev.dtl.lock().size_bytes();
+            if dtl_bytes != 0 {
+                nv.set_u64("vdev_dtl_bytes", dtl_bytes);
+            }
+        }
+    }
+    nv.set_u64_array("vdev_stats", &stats);
+    if let Some(children) = nv.get_nvlist_array("children") {
+        let mut cloned = children.to_vec();
+        for child in &mut cloned {
+            *child = inject_vdev_stats_live(core::mem::take(child), vdevs);
+        }
+        nv.set_nvlist_array("children", cloned);
+    }
+    nv
+}
+
 extern "C" fn destroy_dataset_deep_fn(arg: *mut core::ffi::c_void) -> isize {
     // SAFETY: see `destroy_dataset_deep_fn`'s caller (`Spa::destroy_dataset`
     // dispatch site): `arg` is a valid `Box<DeepDestroyArgs>` with unique

@@ -65,6 +65,41 @@ pub(super) fn special_create_emits_root_child_with_alloc_bias() {
     );
     // `is_log` is 0 (it is a special, not a SLOG).
     assert_eq!(special_child.get_u64("is_log"), Some(0));
+
+    // `status_no_io` (the kernel-leg path) stamps `vdev_stats` (the
+    // `zpool status` STATE / CKSUM columns) on the tree — the
+    // `vdev_config_generate` label-only surface does not, and the
+    // renderer reads `vdev_stats[1]` (VS_STATE) to decide ONLINE vs
+    // UNKNOWN. HEALTHY (7) on every node (data top + leaves + special
+    // top), CKSUM (index 22) zero on a fresh pool.
+    let noio = spa.status_no_io();
+    let noio_tree = noio
+        .get_nvlist("vdev_tree")
+        .expect("status_no_io must carry a vdev_tree");
+    let noio_children = noio_tree
+        .get_nvlist_array("children")
+        .expect("the root must have children");
+    fn assert_healthy(nv: &oxidefs_nvpair::Nvlist, what: &str) {
+        let stats = nv
+            .get_u64_array("vdev_stats")
+            .unwrap_or_else(|| panic!("{what} must carry vdev_stats"));
+        assert_eq!(stats[1], 7, "{what} must be HEALTHY (VS_STATE = 7)");
+        assert_eq!(stats[22], 0, "{what} must have zero checksum errors");
+    }
+    for (i, child) in noio_children.iter().enumerate() {
+        assert_healthy(child, &format!("top child {i}"));
+        if let Some(leafs) = child.get_nvlist_array("children") {
+            for (j, leaf) in leafs.iter().enumerate() {
+                assert_healthy(leaf, &format!("child {i} leaf {j}"));
+            }
+        }
+    }
+    // `version = 0` (pre-features): with no `feature_stats` the renderer's
+    // `FEAT_DISABLED` gate must be suppressed (a feature-capable version
+    // with no `feature_stats` renders the spurious "features not enabled"
+    // block — the 2026-12-30 kernel-leg cosmetic gap).
+    assert_eq!(noio.get_u64("version"), Some(0));
+    assert!(noio.get_nvlist("feature_stats").is_none());
 }
 
 #[test]
