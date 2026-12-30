@@ -122,6 +122,10 @@ extern "C" {
     ) -> i64;
     /// Release a pin taken by `oxidefs_pin_user_pages`. A 0 handle is a no-op.
     fn oxidefs_unpin_user_pages(handle: usize) -> i64;
+    /// The `oxidefs_core::diag` sink body (the kernel-leg observability install):
+    /// emits a human-readable abort reason (a UTF-8 byte slice of `len` bytes)
+    /// to dmesg via `pr_err`. See `oxidefs_diag_emit` in backend.c.
+    fn oxidefs_diag_emit(msg: *const u8, len: usize);
     /// 15.05: allocate the pre-pinned pool backing (`@mb` MiB) at `insmod`,
     /// while the box is idle and `GFP_KERNEL` is legal. Returns 0 on success
     /// or a negative errno. See `oxidefs_pool_init` in backend.c.
@@ -968,6 +972,20 @@ impl kernel::InPlaceModule for OxidefsModule {
         // A failed `init` after this point leaks the two boxes (kmalloc'd
         // memory) — acceptable at module-load failure: the module never
         // becomes usable, and the leak is bounded and one-time.
+        // Kernel-leg observability: install the `oxidefs_core::diag` sink so
+        // the engine's abort reasons (the `p07ab!` no_std hooks + the
+        // `dispatch_payload!` Err arm) reach dmesg. Without this every
+        // kernel-leg engine failure returned a bare errno (e.g. `-5` EIO)
+        // with no reason — the 2026-12-30 G-6 data-bar diagnosis was
+        // blocked exactly here (the multi-leg+dataset import `-5` was
+        // invisible because the engine's error was dropped at the crate
+        // boundary). Now the sink is a C function (backend.c
+        // `oxidefs_diag_emit`) that copies the message into a bounded
+        // stack buffer and emits it via `pr_err`.
+        unsafe {
+            oxidefs_core::diag::set_sink(oxidefs_diag_emit as *const core::ffi::c_void);
+        }
+
         let ctx = Box::new(oxidefs_kmod_adapter::OxidefsContext::new());
         let backend = Box::new(backend::OxidefsKernelBackend::new());
         unsafe {

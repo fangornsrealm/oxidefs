@@ -75,6 +75,7 @@ pub use alloc::vec::Vec;
 pub mod cabi;
 pub mod cabi_fields;
 pub mod dataset;
+pub mod diag;
 pub mod error;
 pub mod feature;
 pub mod format;

@@ -67,6 +67,17 @@ macro_rules! p07ab {
         if std::env::var_os("OFS_DEBUG_P07AB").is_some() {
             eprintln!($($arg)*);
         }
+        #[cfg(feature = "no_std")]
+        {
+            // Kernel-leg observability (the 2026-12-30 G-6 data-bar fix):
+            // the same abort hook now reaches the `oxidefs_core::diag` sink
+            // (installed by the kernel module's `init` to a `pr_err` shim),
+            // so the engine's abort reason is visible in dmesg on the
+            // kernel leg instead of a bare errno. The sink is a no-op
+            // (silently dropped) if not installed, so host `no_std`
+            // builds without a kernel install stay silent as before.
+            oxidefs_core::diag::log(core::format_args!($($arg)*));
+        }
     }};
 }
 

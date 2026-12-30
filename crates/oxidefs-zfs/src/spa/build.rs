@@ -454,6 +454,15 @@ pub(super) fn build_node(
             devices.push(Some(Arc::clone(dev)));
             psizes.push(*psize);
         } else {
+            // The leaf's recorded path did not match any provided leaf — the
+            // import will fail `vdev_open` (psize 0). Log the mismatch so a
+            // kernel-leg import failure (the diag sink) carries the real
+            // reason instead of a bare `Io`.
+            crate::p07ab!(
+                "P07AB_BN UNMATCHED leaf path={:?} (provided: {:?})",
+                path,
+                leaves.iter().map(|(p, _, _)| p.as_str()).collect::<Vec<_>>()
+            );
             devices.push(None);
             psizes.push(0);
         }

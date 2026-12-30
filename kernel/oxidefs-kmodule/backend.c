@@ -2317,3 +2317,41 @@ char *oxidefs_vdev_root_path(void)
 {
 	return oxidefs_vdev_root;
 }
+
+/* ─────────────────────────────────────────────────────────────────────
+ * Kernel-leg diagnostic sink (the `oxidefs_core::diag` install).
+ *
+ * The engine + adapter abort paths (`p07ab!` in `no_std`, the
+ * `dispatch_payload!` `Err` arm) call `oxidefs_core::diag::log(msg)` with
+ * a human-readable reason. In the kernel build that sink is installed to
+ * the C function below (the module's `init` calls
+ * `oxidefs_core::diag::set_sink(oxidefs_diag_emit)`), which emits the
+ * message to dmesg via `pr_err`. This is the observability that makes
+ * the kernel-leg dispatch errors readable: without it every engine
+ * failure returned a bare errno (`-5` EIO) with no reason, so a bug in
+ * the engine (or the kernel leg's BlockIo) was invisible.
+ *
+ * The signature is a raw `*const u8` + `usize` byte length (a C-ABI
+ * surface) so the Rust `diag` sink (a `no_std` crate, no `&str` layout
+ * assumptions) can call it without knowing `str` internals. `msg` is a
+ * valid UTF-8 byte slice for the duration of the call; it is copied into
+ * the kernel's log buffer (it is not kept).
+ */
+void oxidefs_diag_emit(const unsigned char *msg, unsigned long len)
+{
+	/* Cap at 512 bytes (a kernel log line; a longer abort message is
+	 * a bug, not a signal — the caller should keep reasons short). */
+	if (len > 512)
+		len = 512;
+	/* `pr_err` takes a format string; the message is a *value*, not a
+	 * format, so copy it into a NUL-terminated stack buffer and emit it
+	 * as the single `%s` argument (the standard safe-printk pattern).
+	 * A 513-byte stack buffer is a bounded, one-shot alloc on the
+	 * caller's stack (the dispatch kworker / ioctl task — both 16 KiB). */
+	char buf[513];
+	unsigned long i;
+	for (i = 0; i < len; i++)
+		buf[i] = (char)msg[i];
+	buf[len] = '\0';
+	pr_err("oxidefs: engine abort: %s\n", buf);
+}

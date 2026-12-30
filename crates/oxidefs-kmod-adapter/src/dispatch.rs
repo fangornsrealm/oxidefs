@@ -1827,7 +1827,22 @@ macro_rules! dispatch_payload {
     ($result:expr) => {
         match $result {
             Ok(value) => value,
-            Err(error) => return crate::errno::errno_of(&error),
+            Err(error) => {
+                // Kernel-leg observability (the 2026-12-30 G-6 data-bar
+                // fix): surface the engine's `Error` reason before it is
+                // dropped at the crate boundary. The `oxidefs_core::diag`
+                // sink is a no-op when not installed (a host `std` build),
+                // so this is zero-cost in the common path; on the kernel
+                // leg (the sink is installed to a `pr_err` shim in the
+                // module's `init`) the abort reason lands in dmesg
+                // instead of a bare errno.
+                oxidefs_core::diag::log(core::format_args!(
+                    "oxidefs dispatch: {:?} (errno {})",
+                    error,
+                    crate::errno::errno_of(&error)
+                ));
+                return crate::errno::errno_of(&error);
+            }
         }
     };
 }
