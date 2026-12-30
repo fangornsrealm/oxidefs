@@ -18,7 +18,7 @@ the real gaps.
 | **G-3** | draid on `opool add` | **DONE** (CLI + dispatch + engine + live-verified) |
 | **G-4** | Kernel-leg redundant pool **create** | **DONE** (crash fix + multi-leg create + live-verified) |
 | **G-5** | Kernel-leg **ZPL data plane** (fs format / write / read / …) | **DONE** (2026-12-30: `get_data` infinite-loop + 1 MiB cap fixed; 8 KiB→4 MiB round-trip green; `lc_single_ox` data-plane chain — mount/write/read/rename/remove/chmod/utime/snapshot/clone — all PASS) |
-| **G-6** | Multi-leg **C→OxideFS import** (EIO on redundant tops) | **open** (single-leg imports work) |
+| **G-6** | Multi-leg **C→OxideFS import** (EIO on redundant tops) | **control plane DONE** (2026-12-30 `de34511f`: mirror/raidz1/draid1 import into the kernel leg; remaining: C pool *with a dataset* still EIOs on the kernel leg — data bar) |
 | **G-7** | Add-on vdev **surface** (spares/logs/specials/caches in status + topology) | **open** (create accepts them but drops them from the config) |
 | **G-8** | zfs-side `special=`/`log=`/`spare=` need **real block devices** | **environmental** (not an oxide defect — this box has no spare block devices) |
 | **G-9** | `make -C kernel` from cold state no-opsed the nested kbuild | **DONE** (2026-12-30: expansion-time `$(error)` guard in the `all` recipe aborted cold builds before the nested make ran; replaced with a run-time `test -f` check — cold `make -C kernel` now builds clean, rc 0, both gates green) |
@@ -332,7 +332,7 @@ These are the gaps that are genuinely present on the Linux oxide legs today.
     green; the state-parity TREE / FILES / SCRUB rows flip from SKIP to
     PASS (matching the zfs builder's fingerprint).
 
-### G-6 — Multi-leg C→OxideFS import (EIO)  *(priority: high)*
+### G-6 — Multi-leg C→OxideFS import  *(priority: high)* — **CONTROL PLANE DONE (2026-12-30, `de34511f`); remaining: a C pool *with a dataset* still EIOs on the kernel leg (data bar / interop-z2ox)**
 
 - **Symptom:** a C-built **2-leg mirror** (or any redundant top) exported
   and re-imported into oxidefs via `opool import … -d <dir>` returns
@@ -344,6 +344,47 @@ These are the gaps that are genuinely present on the Linux oxide legs today.
 - **Where:** `kernel/oxidefs-kmodule/backend.rs` `open_pool` (single-leg
   open) + `crates/oxidefs-zfs/src/spa/import.rs` (the `ub_guid_sum` over
   all tops).
+- **Control-plane fix (2026-12-30, `de34511f`):** the engine was already
+  multi-leg capable (`Spa::import_setup` groups legs by `top_guid`,
+  `spa/build.rs build_node` matches each leaf to its label by path with a
+  basename fallback) — the gap was the two legs of the wire:
+  - `backend.rs open_pool` now decodes the `legcount` + `path0..pathN-1` +
+    `size` wire (the same one create / add use), opens **every** leg
+    (create:0 — import never creates / truncates), and hands the full leaf
+    list to `Spa::import_opts`. A single `path` key / EMPTY spec is the
+    single-leg fallback.
+  - `commands/opool/src/import.rs` (kernel branch) now sends **all**
+    candidates from `-d <dir>` as `path0..pathN-1` + `legcount`, not
+    `devices[0]`.
+  - **Verified live:** C-built 2-leg mirror, 4-leg raidz1, 6-leg draid1 —
+    each exported by C, imported into the oxide kernel leg (state 0, txg
+    19), destroyed, clean `rmmod`, 0 lockups. Adapter (52) + opool (18)
+    suites green.
+- **Remaining (the data bar / interop-z2ox) — root-caused to a kernel-leg
+  user-buffer bug (2026-12-30, tracked as task #10):**
+  - **Reproduced both directions:** an oxide-built **2-leg mirror + dataset
+    + 1 MiB data** exports then fails to re-import (`ioctl(PoolImport)
+    failed: 5`), and a **C-built** mirror + dataset + data also fails the
+    same way on the kernel leg. The **single-leg** pool + dataset + data
+    re-imports **fine** (write → export → import → read, md5 MATCH) — so
+    it is the **multi-leg + dataset** surface, not the dataset surface alone
+    and not the single-leg path.
+  - **dmesg (the real signal, `log_level=7`):** a **page fault inside
+    `oxidefs_pin_user_pages`**, reached via `UserSliceReader::read_slice`
+    in the PoolImport ioctl (`do_user_addr_fault` → `handle_mm_fault` →
+    `do_anonymous_page` on the process's user pages, `RAX=-5` EIO). I.e.
+    the engine aborts *while pinning/reading the ioctl's user buffer* — a
+    kernel-leg user-copy / pinning bug, not a data-plane (vdev/label) gap.
+  - **Why the engine's error is invisible:** `p07ab!` (the abort-hook
+    diagnostics) is `#[cfg(not(feature = "no_std"))]` — a **no-op in the
+    kernel build** — so the kernel leg returns a bare errno with no message.
+    To root-cause: make the kernel leg surface the engine's `Error` string
+    (e.g. a `pr_err` in the dispatch error path, or a `no_std` variant of
+    the `p07ab` sink), then re-run the multi-leg+dataset import and read the
+    actual abort reason.
+  - **Not caused by the G-6 control-plane change:** the single-leg import
+    (which goes through the same new `open_pool`) still works, and the
+    fault is in `oxidefs_pin_user_pages` (untouched by the wire change).
 - **Why it matters:** this is one of the two blockers for the
   `interop-z2ox` bar (the other is G-5 — oxide needs a data plane to
   *read* the imported pool's files). Without G-6, a C-built redundant pool
