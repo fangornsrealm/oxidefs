@@ -19,7 +19,7 @@ the real gaps.
 | **G-4** | Kernel-leg redundant pool **create** | **DONE** (crash fix + multi-leg create + live-verified) |
 | **G-5** | Kernel-leg **ZPL data plane** (fs format / write / read / …) | **DONE** (2026-12-30: `get_data` infinite-loop + 1 MiB cap fixed; 8 KiB→4 MiB round-trip green; `lc_single_ox` data-plane chain — mount/write/read/rename/remove/chmod/utime/snapshot/clone — all PASS) |
 | **G-6** | Multi-leg **C→OxideFS import** (EIO on redundant tops) | **DONE** (2026-12-30 `de34511f` control plane + `29a69570` diag sink + data bar verified: mirror/raidz1/draid1 import, and C-built mirror+dataset+data imports & reads back md5-MATCH on the kernel leg) |
-| **G-7** | Add-on vdev **surface** (spares/logs/specials/caches in status + topology) | **⚠ OPEN + kernel-leg box-killer** (create accepts them but drops them from the config; a first kernel-leg create implementation **wedges the box** — `rmmod` D-state, reverted 2026-12-30 task #11) |
+| **G-7** | Add-on vdev **surface** (spares/logs/specials/caches in status + topology) | **DONE in code** (2026-12-30 `704534d9`: create --special/--log works on the kernel leg + status shows the sections; the real box-killer was `Spa::status()`→`feature_stats` MOS I/O = deep-kworker self-deadlock, fixed via `Spa::status_no_io`. Live end-to-end verification pending the box reboot) |
 | **G-8** | zfs-side `special=`/`log=`/`spare=` need **real block devices** | **environmental** (not an oxide defect — this box has no spare block devices) |
 | **G-9** | `make -C kernel` from cold state no-opsed the nested kbuild | **DONE** (2026-12-30: expansion-time `$(error)` guard in the `all` recipe aborted cold builds before the nested make ran; replaced with a run-time `test -f` check — cold `make -C kernel` now builds clean, rc 0, both gates green) |
 
@@ -422,7 +422,7 @@ These are the gaps that are genuinely present on the Linux oxide legs today.
     file in the import dir does not break the import. 0 lockups across all
     live runs.
 
-### G-7 — Add-on vdev surface (spares / logs / specials / caches)  *(priority: medium)* — **⚠ OPEN — kernel-leg box-killer (2026-12-30, task #11): a first implementation of the kernel-leg `create --special/--log` path wedges the box (data-plane write hangs in-kernel, `pool_in_use` stuck, `rmmod oxidefs` blocked in D state). Reverted; needs a reboot + a minimal kernel-leg repro before re-landing.**
+### G-7 — Add-on vdev surface (spares / logs / specials / caches)  *(priority: medium)* — **DONE in code (2026-12-30, `704534d9`, task #11): create --special/--log works on the kernel leg (create + data plane md5-MATCH verified) AND the status surface shows the special:/logs: sections. A real kernel-leg box-killer was found + FIXED on the way: `Spa::status()` → `dsl.feature_stats` is the one MOS read in the method (a deep-kworker self-deadlock when run on the deep worker); the kernel leg now calls `Spa::status_no_io` (identical config minus that read). REMAINING: the end-to-end live verification (status shows the sections + teardown) is pending the box reboot.**
 
 - **Symptom (oxide kernel leg):** `opool create <pool> mirror a b --spare c`
   / `--log c` / `--special c` — the pool **creates** (state 0) but:
@@ -435,7 +435,28 @@ These are the gaps that are genuinely present on the Linux oxide legs today.
      FAIL (and the `special` / `cache` section asserts PASS by **false
      positive**: the pool *name* `lc_special_ox` / `lc_cache_ox` contains
      the word).
-- **Where:** `crates/oxidefs-zfs/src/spa/create.rs` (the create path
+- **⚠ THE KERNEL-LEG BOX-KILLER (found + fixed 2026-12-30, `704534d9`):**
+  a first status-surface implementation (handle_pool_stats →
+  `Spa::status()`) **wedges the box**: dmesg `FATAL — engine dispatch
+  timed out after 30 s (kworker parked / dead); returning -EIO` on the
+  status ioctl, `pool_in_use` stuck ~3.6 MB (`refused_* = 0`, so **not**
+  OOM), and the subsequent `rmmod oxidefs` blocks in **D state** behind
+  the parked worker. Root cause (confirmed in source): `Spa::status()`
+  ends in `dsl.feature_stats`, the **only** MOS read in the method
+  (`Zap::open` → `Zio::execute` → a **deep kworker** dispatch); the
+  PoolStats handler runs *on* that deep worker, so the inner dispatch
+  self-deadlocks. `create` + the data plane do **no** such MOS read, so
+  they work (create mirror + special + data plane md5-MATCH was verified
+  on the kernel leg before the status surface landed). **Fix:**
+  `Spa::status_no_io` — everything `status()` does minus the
+  `feature_stats` read (the `FEAT_DISABLED` gate — invisible on a healthy
+  pool, so the render is unchanged); `handle_pool_stats` calls it. Also
+  scoped the first pool lock into a block so its **non-reentrant** guard
+  drops before the second lock (a latent lock-lifetime bug the new second
+  lock exposed — 4 adapter tests caught it). The earlier "create wedges"
+  report was a **misdiagnosis** (a stale module + a test-syntax error);
+  the create path is fine.
+- **(superseded) Where (original gap):** `crates/oxidefs-zfs/src/spa/create.rs` (the create path
   accepts the add-on legs but doesn't register them as separate tops in the
   config), `crates/oxidefs-kmod-adapter/src/dispatch.rs` `handle_pool_stats`
   (the minimal status surface).
