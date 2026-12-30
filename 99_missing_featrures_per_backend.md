@@ -422,7 +422,7 @@ These are the gaps that are genuinely present on the Linux oxide legs today.
     file in the import dir does not break the import. 0 lockups across all
     live runs.
 
-### G-7 — Add-on vdev surface (spares / logs / specials / caches)  *(priority: medium)* — **DONE in code (2026-12-30, `704534d9`, task #11): create --special/--log works on the kernel leg (create + data plane md5-MATCH verified) AND the status surface shows the special:/logs: sections. A real kernel-leg box-killer was found + FIXED on the way: `Spa::status()` → `dsl.feature_stats` is the one MOS read in the method (a deep-kworker self-deadlock when run on the deep worker); the kernel leg now calls `Spa::status_no_io` (identical config minus that read). REMAINING: the end-to-end live verification (status shows the sections + teardown) is pending the box reboot.**
+### G-7 — Add-on vdev surface (spares / logs / specials / caches)  *(priority: medium)* — **DONE + LIVE-VERIFIED (2026-12-30, `704534d9` + `246b42db`, task #11): kernel-leg `create --special` / `--log` works AND `opool status` renders the `special:` / `logs:` sections byte-identically to C (ONLINE states, zero errors, no spurious FEAT_DISABLED block). A real kernel-leg box-killer was found + FIXED on the way: `Spa::status()` → `dsl.feature_stats` is the one MOS read in the method (a deep-kworker self-deadlock when run on the deep worker); the kernel leg now calls `Spa::status_no_io` (identical config minus that read). Live bar 2026-12-30 (BuildID `9492459e`): create mirror+special+log → status (special: + logs: sections, ONLINE) → destroy → clean rmmod, 0 lockups.**
 
 - **Symptom (oxide kernel leg):** `opool create <pool> mirror a b --spare c`
   / `--log c` / `--special c` — the pool **creates** (state 0) but:
