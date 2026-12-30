@@ -22,6 +22,9 @@ the real gaps.
 | **G-7** | Add-on vdev **surface** (spares/logs/specials/caches in status + topology) | **DONE in code** (2026-12-30 `704534d9`: create --special/--log works on the kernel leg + status shows the sections; the real box-killer was `Spa::status()`→`feature_stats` MOS I/O = deep-kworker self-deadlock, fixed via `Spa::status_no_io`. Live end-to-end verification pending the box reboot) |
 | **G-8** | zfs-side `special=`/`log=`/`spare=` need **real block devices** | **environmental** (not an oxide defect — this box has no spare block devices) |
 | **G-9** | `make -C kernel` from cold state no-opsed the nested kbuild | **DONE** (2026-12-30: expansion-time `$(error)` guard in the `all` recipe aborted cold builds before the nested make ran; replaced with a run-time `test -f` check — cold `make -C kernel` now builds clean, rc 0, both gates green) |
+| **F-1** | `opool export` of a C-built multi-top (raidz1) pool → `operation not supported` (z2ox OX-side round-trip regression: **PASS in the 12/03 baseline, FAIL today**) | **OPEN — defect to root-cause + fix** (the OX import→export of a C-built redundant multi-top pool hits a `NotSupported` in the data-commit path; suspected `raidz_io_start`/`draid_io_start`, or a mutate-gate misfire. See F-1) |
+| **F-2** | z2ox **C re-import** after OX import→export round-trip panics C (`metaslab_load` range-tree overlap) — **today it HARD-WEDGED the box** (D-state tasks, `zfs` refcount pinned, `kill -9` can't clear — was recoverable in 12/03) | **OPEN — defect to root-cause + fix** (OX's export leaves C-incompatible free-space state. See F-2) |
+| **F-3** | lifecycle harness draid1 `add_same_layout_vdev` topology counter matched only `raidz`/`mirror`, not `draid` (status output was **correct** — 2 draid tops shown; the counter got 0) | **FIXED (2026-12-30, harness only)** — counter regex now matches `draid` too. See F-3 |
 
 The 2026-12-30 lifecycle matrix (22 cells, box 6.18.67-1-lts, fresh
 insmod→rmmod, sentinels INTACT ×117) verified:
@@ -561,6 +564,131 @@ These are the gaps that are genuinely present on the Linux oxide legs today.
 - **Note:** `make -n all` on a cold state still shows a spurious
   `modpost: No rule to make target 'modules.order'` — a dry-run artifact
   (`make -n` never writes `modules.order`), not a real failure.
+
+## New defects surfaced by the full-suite run (2026-12-30)
+
+The first full lifecycle run with **every operation executed** (the
+G-6 multi-leg import + G-7 surface now work, so the z2ox cross-backend
+flow reaches steps it previously skipped) surfaced three defects. Per
+the 2026-12-30 directive there are **no more "expected GAPs"**: every
+one of these is a defect to root-cause and fix. The run also **wedged
+the box** (F-2 escalated from a recoverable C panic to a hard wedge —
+`zfs` module `metaslab_load` range-tree panic, 5 D-state tasks,
+`zfs` refcount pinned at 4, `kill -9` cannot clear it; a reboot is
+required before any further live work). Forensics:
+`scratch/logs/lc_fuse_2026-12-30_partial.log` +
+`scratch/logs/dmesg_z2ox_wedge_*.log`.
+
+**Scope note:** G-7's changes are additive-only (the engine's
+`status_no_io`/`inject_vdev_stats_live`, the kernel-adapter dispatch,
+the kernel-leg create, tests). They do **not** touch the import /
+export / sync / mutate-gate / label paths that F-1/F-2 are in — `git
+diff 17e42ae4..HEAD` over `dsl/`, `spa/import.rs`, `spa/export.rs`,
+`spa/sync.rs`, `vdev/` is empty. F-1/F-2 are pre-existing defects
+newly **reached** (or a regression from an unrelated commit between
+the 12/03 green baseline and today), not a G-7 regression.
+
+### F-1 — `opool export` of a C-built multi-top (raidz1) pool → `operation not supported`  *(priority: high)* — **OPEN, box-wedge blocked repro**
+
+- **Symptom (oxide FUSE leg, z2ox `lc_raidz1_zfs`):** C builds a
+  raidz1 pool, corrupts a leg, C imports + scrubs, C adds a
+  same-layout raidz1 top (multi-top), C exports. OxideFS then:
+  `opool import` → **OK**; read-back fingerprint (TREE/FILES/TOPOLOGY)
+  → **identical, OK**; **`opool export` → `cannot export
+  'lc_raidz1_zfs': operation not supported`** (rc 1).
+- **Regressed vs the 12/03 baseline** (`fusefull_FINAL_20261203.log`):
+  the same OX import→read→**export** round-trip was **rc=0 (PASS)**;
+  only the C re-import was the gap. So the OX-side export of a
+  C-built redundant multi-top pool is broken now and was not.
+- **Root-cause candidates (to confirm on a clean rebuild):**
+  1. **Most likely — G-6's multi-top import leaves the added top
+     under-modeled** (a `refused`/incomplete vdev, or a top whose data
+     path routes through `raidz_io_start`/`draid_io_start`, which
+     return `Error::NotSupported` — `vdev/raidz.rs:293`,
+     `vdev/draid.rs:231`). `Spa::export`'s step 1 is `dsl.sync`
+     (commit the data layers); if the added top is not a real, fully
+     modeled vdev, the commit hits the NotSupported route.
+  2. A regression from an unrelated commit between 12/03 and today in
+     the sync / label-sync / free-space path (`Spa::export` →
+     `dsl.sync` → `vdev_config_sync` per leaf) — candidates: the
+     FreeBSD sync-worker offload (`e88de5c7`, `2e0a8bd1`), the
+     `MosBlock.asize` change (`39c58f13`), or G-5 (`5eb0c64a`).
+- **Repro (needs the box reboot — C must build the pool cleanly):**
+  ```
+  C: zpool create -f P raidz1 a b c ; zfs create P/data ; write data
+     ; corrupt a leg ; zpool import P -d D ; zpool scrub -w P ;
+       zpool add P raidz1 d e f ; zpool export P
+  OX: opool import P -d D ; (read-back OK) ; opool export P   # ← FAIL
+  ```
+- **To do:**
+  - [ ] Reproduce on a fresh C-built multi-top raidz1 pool (post-reboot).
+  - [ ] Root-cause the `NotSupported` source (add a one-line `diag::log`
+        in the `Spa::export` / `dsl.sync` / label-sync path, or bisect
+        the 12/03→today commits above) and confirm which vdev/step
+        trips it.
+  - [ ] Fix (make the G-6 imported multi-top exportable — the added
+        top must be a real modeled vdev, or the export must commit it
+        correctly) and add an engine test: import a multi-top pool →
+        export → C re-imports clean.
+  - [ ] Flip `lc_raidz1_zfs | interop-z2ox` to PASS.
+
+### F-2 — z2ox **C re-import** after OX import→export round-trip **panics C + wedges the box**  *(priority: high, box-killer)* — **OPEN, escalated from recoverable to hard-wedge**
+
+- **Symptom (oxide FUSE leg, z2ox, single/mirror/raidz1/raidz2/raidz3/
+  draid1/draid2):** after the OX import→read→export round-trip, C's
+  `zpool import` of the same images **panics** in
+  `metaslab_load → zfs_range_tree_add_impl → zfs_panic_recover`
+  (range-tree segment overlap), then **hangs**: `z_metaslab`,
+  `txg_sync`, `spa_async`, `zpool import`, `zpool list` all stuck in
+  D-state, the `zfs` module refcount pinned at 4, `kill -9` cannot
+  clear them. **A reboot is required.** (In the 12/03 baseline this
+  same C re-import was a *recoverable* gap — the box survived.)
+- **Root cause (C-side, from the dmesg):** C's re-import activates
+  the pool's metaslabs and hits an **overlapping range in the
+  free-space range-tree** (`zfs_range_tree_add_impl` PANIC,
+  `metaslab_load`/`metaslab_sync_done`). The overlap is produced by
+  the **free-space state OX's export leaves on disk** — OX's
+  `Spa::export` commits the data layers + writes `POOL_STATE_EXPORTED`
+  labels, but the space-map / metaslab free-state it writes is not
+  C-acceptable for a C-built multi-top pool. (This is the same class
+  as the known `z2ox-multi-top-c-reimport-wedge` gap, but it has now
+  **escalated from a recoverable C panic to a hard box-wedge**.)
+- **Why it matters:** this is the **decisive interop bar** — C and
+  OxideFS must each be able to import what the other left on disk,
+  back and forth. Today OX leaves C-incompatible free-space state.
+- **To do:**
+  - [ ] Reproduce the round-trip on a fresh C-built multi-top pool
+        (post-reboot), capturing the exact free-space / space-map /
+        metaslab state OX writes at export vs what C expects.
+  - [ ] Root-cause: compare OX's exported space-maps / metaslab free
+        ranges against C's on the same images (a `mos_dump.py`-style
+        forensic of the space-map objects + metaslab state).
+  - [ ] Fix OX's export to write C-acceptable free-space state for a
+        C-built multi-top pool (the ox2z bar).
+  - [ ] Add a C-reimport check to the z2ox flow that is **box-safe**
+        (the C re-import must not panic the box — either OX writes
+        clean state, or the harness detects the C-panic and poisons
+        the images *before* the D-state wedge, not after).
+  - [ ] Flip the z2ox C-reimport to PASS (C imports OX's export clean,
+        reads the same tree, reads the same bytes).
+
+### F-3 — lifecycle harness draid1 `add_same_layout_vdev` topology counter  *(priority: low, harness-only)* — **FIXED (2026-12-30)**
+
+- **Symptom:** `lc_draid1_ox | op:add_same_layout_vdev → FAIL` —
+  `topology: expected 2 top-level draid1 vdevs, got [0]`. The
+  `opool status` output was **correct** (it showed both `draid1-0`
+  and `draid1-1` ONLINE with all 8 legs); the harness's **counter**
+  was wrong.
+- **Root cause (harness bug):** the counter regex
+  (`lifecycle_ops.sh`) matched only `mirror*`/`raidz*`-prefixed top
+  vdev lines (`^[[:space:]]+${top}[0-9]*-[0-9]+…ONLINE`), but draid
+  tops render as `draid1-0`/`draid1-1` (C `print_draid_vdev` — no
+  `raidz`/`mirror` prefix). So the counter returned 0 even though the
+  status was correct. **Not an engine defect.**
+- **Fix (committed 2026-12-30):** the counter regex now matches
+  `(mirror|raidz|draid)[0-9]*-[0-9]+…ONLINE`. The draid1 oxide cell's
+  `add_same_layout_vdev` is otherwise green (create / add / status /
+  data-intact all OK).
 
 ## Docs to fix (stale / inaccurate)
 

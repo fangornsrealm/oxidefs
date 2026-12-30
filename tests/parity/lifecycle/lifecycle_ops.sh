@@ -1711,7 +1711,11 @@ lc_op_add_same_layout_vdev() {
         assert_rc 0 "$RC" "status after add"
         local top
         if [ "$LC_VDEV" = mirror ]; then top=mirror; else top=raidz; fi
-        local cnt; cnt="$(printf '%s\n' "$OUT" | grep -cE "^[[:space:]]+${top}[0-9]*-[0-9]+[[:space:]]+ONLINE")"
+        # draidN renders as `draidN-0` (no `raidz`/`mirror` prefix — C
+        # `print_draid_vdev`); match the vdev-type prefix generically
+        # (the 2026-12-30 draid1 add topology FAIL was this counter
+        # returning 0 because it only matched `raidz*`).
+        local cnt; cnt="$(printf '%s\n' "$OUT" | grep -cE "^[[:space:]]+(${top}|draid)[0-9]*-[0-9]+[[:space:]]+ONLINE")"
         [ "$cnt" = 2 ] || fail "topology: expected 2 top-level $LC_VDEV vdevs, got [$cnt]: $OUT"
         ok "topology: two top-level $LC_VDEV vdevs (all legs ONLINE)"
         for d in "${legs[@]}"; do assert_contains "added leg $d in the config tree" "$d" "$OUT"; done
