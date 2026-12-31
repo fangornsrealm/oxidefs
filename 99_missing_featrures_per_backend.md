@@ -98,6 +98,17 @@ insmod→rmmod, sentinels INTACT ×117) verified:
 >   feature values. The matrix is **wired into the benchmark** (not the
 >   per-VDEV lifecycle cell) and must be run + pass on every backend.
 >
+> **VERIFIED GREEN 2026-12-31 (box-safe, C-build → OX import-read):**
+> the full matrix ran clean — **20/20 PASS, 0 REFUSAL, 0 FAIL** (log
+> `tests/parity/lifecycle/results/features_20261231_163513.log`):
+> every checksum (fletcher2/sha256/sha512/skein/edonr/blake3/noparity),
+> every compression (lz4/zle/lzjb/gzip-1/7/8/9), and every encryption
+> (aes-128/192/256-ccm + aes-128/192/256-gcm) — C builds the pool with
+> the feature + churns it, OX imports and reads back the EXACT bytes
+> (fixture md5 match on all 4 survivors at 3 depths). Box stayed clean
+> (zfs ref 0) — this direction does not wedge. R-3 is satisfied for
+> every algorithm on the fuse backend.
+>
 > **R-4 — Everything written to storage must be in a format OpenZFS gladly
 > accepts (preferably byte-identical to what OpenZFS writes).** This is the
 > cross-backend contract behind F-1/F-2(b): the OX round-tripped state must
