@@ -822,6 +822,21 @@ the 12/03 green baseline and today), not a G-7 regression.
 > columns, the draid `nparity=2` space accounting) is where the free/alloc
 > ranges diverge.
 >
+> **ROOT CAUSE (decoded box-safe, 2026-12-31, no C import needed):** the C-vs-OX label diff on the added draid2 top (`leg_add_*`) is the smoking gun.
+>
+> | field (added draid2 top) | C (`lc_draid2_zfs`) | OX (`lc_draid2_ox`) |
+> |---|---|---|
+> | `top_guid` | merged into the base top | its own guid |
+> | `metaslab_array` | **137** (a REAL allocating top) | **0** (config-only) |
+> | `metaslab_shift` | **34** | **0** |
+> | `nonallocating` | (absent) | **1** |
+>
+> OX models an added draid/raidz/mirror top as **config-only / `noalloc`** (W1 — `crates/oxidefs-zfs/src/spa/vdev.rs:204,235,274`) and lumps the WHOLE multi-top pool into a **single space map** (the `dva_audit` run on the F-7 pool: `c_space: 1 tops`, **3071 metaslabs** spanning both draid2 groups, `free=0x2ffbfed23800 alloc=0x12dc800`, 0 dangling / 0 unmodeled — OX's model is **self-consistent**). C's import model is **per-top**: each draid top is its own allocating vdev with its own `metaslab_array` (C `spa_vdev_add` initializes the added top's metaslabs, `vdev_metaslab_init` allocates them when `noalloc==false`; the added top is a **real** allocating top, NOT config-only). So when C imports the OX draid2 pool it sees TWO separate allocating tops, loads a space map for each, and the parity-2 accounting (two parity columns, `nparity=2`) overlaps OX's consolidated alloc state: C frees a DVA it expects free but OX's single space map marks ALLOC → `metaslab_check_free_impl` → `zfs_range_tree_verify_not_present` fails → `metaslab_free_concrete` PANIC.
+>
+> **Why draid1 (parity-1) passes ox2z but draid2 (parity-2) panics:** both OX added-tops are `noalloc`/single-space-map; the difference is the parity-column count. Parity-1's space accounting does not produce the overlapping free/alloc DVA that parity-2 does. The bug is the **consolidated-space-map + noalloc-added-top model for a draid parity-≥2 pool**, which is C-incompatible (C requires a per-top allocating top with its own `metaslab_array`).
+>
+> **The fix (mirror C):** an added draid (and raidz/mirror) top must be a **real allocating top** with its **own `metaslab_array`** + `metaslab_shift` (not `noalloc`/0), and each top's space map must be written to **its own legs'** labels — exactly what C does in `spa_vdev_add` → `vdev_metaslab_init` → `metaslab_group_activate`. This is the W1 limitation that must be lifted for a faithful C-compatible multi-top pool. Evidence: `scratch/evidence/f7_20261231/root_cause_evidence.txt`.
+>
 > **Harness consequence:** the ox2z bar for a draid2/draid3 multi-top
 > cell is NOT box-safe (unlike the z2ox multi-top guard, which records a
 > GAP). Until F-7 is fixed, the draid2/draid3 ox2z bar must be guarded
