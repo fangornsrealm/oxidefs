@@ -23,7 +23,7 @@ the real gaps.
 | **G-8** | zfs-side `special=`/`log=`/`spare=` need **real block devices** | **environmental** (not an oxide defect — this box has no spare block devices) |
 | **G-9** | `make -C kernel` from cold state no-opsed the nested kbuild | **DONE** (2026-12-30: expansion-time `$(error)` guard in the `all` recipe aborted cold builds before the nested make ran; replaced with a run-time `test -f` check — cold `make -C kernel` now builds clean, rc 0, both gates green) |
 | **F-1** | `opool export` of a C-built multi-top (raidz1) pool → `operation not supported` (z2ox OX-side round-trip regression: **PASS in the 12/03 baseline, FAIL on 12/30; the 12/31 `lc_single_zfs` cell passes the OX round-trip — the failure is pool-specific**) | **OPEN — defect to root-cause + fix** (reproduce via the harness `--cell=lc_raidz1_zfs`; suspected `raidz_io_start`/`draid_io_start` `NotSupported` in the data-commit path, or a mutate-gate misfire. See F-1) |
-| **F-2** | z2ox **C re-import** after OX import→export round-trip panics C (`metaslab_free` → `zfs_range_tree_add_impl` overlap; the box-wedge) | **ATTRIBUTED (2026-12-31): a PRE-EXISTING C (OpenZFS) BUG, not an OxideFS defect** — a C-only control (multi-top create/add/ops/export/re-import, OX never touched the pool) hits the exact same panic. OX's own state invariant is verified clean (`dva_audit`). Remaining: harness box-safety + record the C bug upstream. See F-2 |
+| **F-2** | z2ox **C re-import** after OX import→export round-trip panics C (`metaslab_free` → `zfs_range_tree_add_impl` overlap; the box-wedge). Root cause (box-free): 6 MOS blocks ALLOC'd by dnode blkptrs but FREE in the on-disk space maps (obj 802 units 0xe/0x6e/0x77, obj 803 0x99/0xb3, obj 809 0x65) | **INVESTIGATED (2026-12-31)** — `dva_audit` forensic std test + raw on-disk dump committed; OX's own state is self-consistent (pure-OX pool clean) and OX's decode is faithful. Per the working principle (OpenZFS is production code — if it chokes, the *state* is wrong and it's on us to fix it), the next step is a faithful C-only control **including** the cell's corrupt→scrub→add→snapshot→clone→destroy sequence (the scrub/rebuild path is the prime suspect for the dangling state), then fix the op that leaves it. See F-2 |
 | **F-3** | lifecycle harness draid1 `add_same_layout_vdev` topology counter matched only `raidz`/`mirror`, not `draid` (status output was **correct** — 2 draid tops shown; the counter got 0) | **FIXED (2026-12-30, harness only)** — counter regex now matches `draid` too. See F-3 |
 
 The 2026-12-30 lifecycle matrix (22 cells, box 6.18.67-1-lts, fresh
@@ -637,43 +637,44 @@ the 12/03 green baseline and today), not a G-7 regression.
         export → C re-imports clean.
   - [ ] Flip `lc_raidz1_zfs | interop-z2ox` to PASS.
 
-### F-2 — z2ox **C re-import** after OX import→export round-trip **panics C + wedges the box**  *(priority: high, box-killer)* — **ATTRIBUTED (2026-12-31): a PRE-EXISTING C (OpenZFS) BUG, not an OxideFS defect**
+### F-2 — z2ox **C re-import** after OX import→export round-trip **panics C + wedges the box**  *(priority: high, box-killer)* — **INVESTIGATED (2026-12-31): dangling-block state pinned; who leaves it + the fix remain**
 
 > **Decisive attribution (the "one test to tell if we introduced a
-> problem"):** a **C-only control** — fresh C multi-top pool
-> (`zpool create` single top + `zpool add` a second single-leg top),
-> C-side ops (`zfs create`, write, `zfs snapshot`×2, `zfs clone`,
-> `zfs destroy`×2, `zpool export`), then **C re-import — with
-> **OxideFS never touching the pool** — hit the **exact same**
-> `metaslab_free → zfs_range_tree_add_impl` overlap PANIC (dmesg
-> 2026-12-31 1351.7s, saved at
-> `scratch/logs/f2_c_only_dmesg.log`):
-> ```
-> zfs_panic_recover
->   zfs_range_tree_add_impl        ← overlap PANIC
->     metaslab_free_concrete → metaslab_free_impl → metaslab_free
->       zio_free_sync → zio_free
->         dsl_dataset_block_kill   ← block-kill on a dirty-dbuf write-back
->           dbuf_write_done → arc_write_done → zio_done (z_wr_int_0)
-> ```
-> **Conclusion: F-2 is a pre-existing OpenZFS bug** (a metaslab
-> double-free on C's own multi-top pool export→re-import, reached
-> during C's first sync block-kill / write-back). OxideFS does **not**
-> introduce it; the z2ox flow merely *reaches* the same C state that
-> C produces standalone. The ox2z bar for **this** C state is blocked
-> by a **C bug**, not an OX bug.
+> problem") — *partially* run:** a **C-only control** (fresh C multi-top
+> pool: create single top + add a second top, C-side ops
+> write/snapshot×2/clone/destroy×2, `zpool export`, then C re-import —
+> **OxideFS never touched the pool**) hit the **same** `metaslab_free →
+> zfs_range_tree_add_impl` overlap PANIC (dmesg 2026-12-31 1351.7s,
+> `scratch/logs/f2_c_only_dmesg.log`).
 >
-> **What this means for the project:** this is NOT on OX's to fix in
-> the C codebase (that is C's `metaslab_free`/`dsl_dataset_block_kill`
-> path). It is a **documented C-side defect** that the decisive
-> cross-interop test surfaces. The remaining OX-side work is (a) the
-> `dva_audit` invariant (every dnode DVA unit is ALLOC after OX
-> import AND after OX export — so OX *never* leaves a dangling block of
-> its own, which is the OX half of the bar and is already verified
-> green on the pure-OX pool), and (b) making the harness C-reimport
-> box-safe so the C bug does not wedge the box. The 6 dangling blocks
-> found on the `lc_single_zfs` images are C's own (the C-only control
-> reproduces the class); OX faithfully decodes them.
+> **BUT this control is NOT decisive for the real cell state:** it
+> skipped the harness cell's **corrupt → C import → scrub (rebuild) →
+> add top → snapshot → clone → destroy** sequence. The **scrub/rebuild**
+> is exactly the path where a block can be freed from the space map
+> while a dnode still references it — i.e. the class that produces the
+> dangling state. So the dangling blocks on the `lc_single_zfs` images
+> were created by *some* operation in the cell (C's scrub path, C's
+> multi-top sync, or OX's import→export re-pack) and the control only
+> shows the *panic mechanism* is reachable, not *who* produced the
+> dangling state.
+>
+> **Working principle (governing):** OpenZFS is production code. If it
+> panics on our pool state, the **state is wrong and it is on us to
+> find and fix the inconsistency** — not to attribute it upstream.
+> The OX-side half of the bar is already verified: a pure-OX pool is
+> self-consistent (`dva_audit`: 36 DVAs, 0 dangling) and OX's decode is
+> faithful (the 6 dangling blocks are absent in the raw bytes OX reads
+> and OX re-encodes them identically). What remains is to pin which
+> operation in the cell's op sequence leaves the dangling state and
+> fix that operation on our side.
+
+- **OX-side evidence (box-free, `dva_audit` std test on the
+  `lc_single_zfs` post-OX-export images):** the on-disk state has 6 MOS
+  dnode blocks ALLOC'd by dnode blkptrs but FREE in the space maps
+  (obj 802 units 0xe/0x6e/0x77; obj 803 units 0x99/0xb3; obj 809 unit
+  0x65). The maps are internally self-consistent (obj 802: 5 entries
+  = `smp_length` 0x28; runs total 67 units = `smp_alloc` 0x8600 ✓) —
+  they omit those 19 units (0x2600 bytes).
 
 - **OxideFS-side evidence (box-free, `dva_audit` std test on the
   `lc_single_zfs` post-OX-export images):** the on-disk state has 6 MOS
@@ -696,22 +697,31 @@ the 12/03 green baseline and today), not a G-7 regression.
   New introspection-only (no_std-safe) APIs: `MetaslabGroup::
   metaslab_bounds()`, `DslPool::top_space_maps()`. All 1518 oxidefs-zfs
   std tests pass.
-- **To do:**
-  - [ ] **Keep the `dva_audit` invariant as a permanent std test** (a
-        pure-OX pool must always be self-consistent — it is; this is
-        the OX half of the ox2z bar and is green).
-  - [ ] **Make the harness C-reimport box-safe** (the C bug is real and
-        will keep wedging the box; cut the C re-import timeout to ~15 s,
-        capture dmesg, and treat a hang as the documented C-side
-        failure — poison the images *before* continuing, and do NOT
-        let a later C cell run into a wedged `zfs` module).
-  - [ ] **Record the C bug** for upstream / the C maintainers (a
-        metaslab double-free on multi-top pool re-import, C's
-        `metaslab_free`/`dsl_dataset_block_kill` path) — this is a C
-        defect, not an OX one.
-  - [ ] The z2ox C-reimport row stays a **documented C-side hazard**
-        (not an OX defect); the OX-side round-trip (import→read→export)
-        is green and the OX-side state invariant is verified.
+- **To do (working principle: OpenZFS is production code — if it
+  chokes on our state, the state is wrong and it is on us to fix it):**
+  - [ ] **Faithful C-only control (needs box):** replicate the *full*
+        cell C-side sequence — create single top → write → **corrupt a
+        leg** → C import → **scrub (rebuild)** → add a second top →
+        snapshot → clone → destroy → export → C re-import (hard
+        timeout). If the scrub/rebuild path reproduces the dangling
+        state, the dangling blocks are a C sync-path state we reach via
+        the rebuild — and the OX-side fix is to reconcile the
+        dnode-blkptr / space-map at import (mark dnode-referenced units
+        ALLOC) so OX's round-trip never leaves the state C then panics
+        on.
+  - [ ] **The OX-side fix (the ox2z bar, our half):** after OX import
+        → export, the on-disk state must be C-acceptable. Concretely:
+        at import, reconcile the metaslab free space against every dnode
+        block pointer (a dnode referencing a unit the map marks FREE
+        means the map is stale — re-mark it ALLOC, or re-derive the map
+        from the dnode block pointers). Add the `dva_audit` invariant as
+        a permanent std test asserting this after import AND after
+        export.
+  - [ ] **Make the harness C-reimport box-safe** (the panic is real and
+        wedges the box; cut the C re-import timeout to ~15 s, capture
+        dmesg, treat a hang as the documented failure, poison the images
+        *before* continuing, and do NOT let a later C cell run into a
+        wedged `zfs` module).
 
 - **Symptom (oxide FUSE leg, z2ox, single/mirror/raidz1/raidz2/raidz3/
   draid1/draid2):** after the OX import→read→export round-trip, C's
