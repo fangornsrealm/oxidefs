@@ -521,7 +521,27 @@ lc_fp_topology() {
         # verb — a documented VDEV-3/5 gap), so the base legs are the whole
         # pool (tops=1) and total = base.
         draid1) base=4;  total=4; tops=1 ;;
+        # draid2/draid3: parity-2/3 over 6 legs (4-data/2-parity,
+        # 3-data/3-parity), no add_same_layout_vdev (the oxide `opool add`
+        # has no draid verb — a documented VDEV-3 gap), so the base legs are
+        # the whole pool (tops=1) and total = base.
+        draid2) base=6;  total=6; tops=1 ;;
+        draid3) base=6;  total=6; tops=1 ;;
         spare)  base=2;  total=2; tops=1 ;;
+        # special / log / cache: a mirror of the first two legs (tops=2)
+        # plus one add-on allocation-class device (special top / log top /
+        # cache L2ARC) — the add-on is a third top in the config, so
+        # tops=3. The device count (total) is the mirror's 2 data legs +
+        # the add-on = 3.
+        special) base=2; total=3; tops=3 ;;
+        log)     base=2; total=3; tops=3 ;;
+        cache)   base=2; total=3; tops=3 ;;
+        # Default: any vdev not explicitly listed (a new type) is a single
+        # top of its base legs — tops=1, total=base. This is the safe
+        # fallback (the old `*` case that left `tops` unbound was a bug —
+        # under `set -u` it crashed the fingerprint write, which masked the
+        # real cell result; now every vdev type gets a defined topology).
+        *)      base=1;  total=1; tops=1 ;;
     esac
     # The spare cell's spare device is in the `spares:` section, not the
     # mirror — the topology carries the spare count so the fingerprint

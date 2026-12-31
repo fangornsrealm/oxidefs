@@ -588,56 +588,139 @@ diff 17e42ae4..HEAD` over `dsl/`, `spa/import.rs`, `spa/export.rs`,
 newly **reached** (or a regression from an unrelated commit between
 the 12/03 green baseline and today), not a G-7 regression.
 
-### F-1 — `opool export` of a C-built multi-top (raidz1) pool → `operation not supported`  *(priority: high)* — **OPEN, box-wedge blocked repro**
-
-- **Symptom (oxide FUSE leg, z2ox `lc_raidz1_zfs`):** C builds a
-  raidz1 pool, corrupts a leg, C imports + scrubs, C adds a
-  same-layout raidz1 top (multi-top), C exports. OxideFS then:
-  `opool import` → **OK**; read-back fingerprint (TREE/FILES/TOPOLOGY)
-  → **identical, OK**; **`opool export` → `cannot export
-  'lc_raidz1_zfs': operation not supported`** (rc 1).
-- **Regressed vs the 12/03 baseline** (`fusefull_FINAL_20261203.log`):
-  the same OX import→read→**export** round-trip was **rc=0 (PASS)**;
-  only the C re-import was the gap. So the OX-side export of a
-  C-built redundant multi-top pool is broken now and was not.
-- **Root-cause candidates (to confirm on a clean rebuild):**
-  1. **Most likely — G-6's multi-top import leaves the added top
-     under-modeled** (a `refused`/incomplete vdev, or a top whose data
-     path routes through `raidz_io_start`/`draid_io_start`, which
-     return `Error::NotSupported` — `vdev/raidz.rs:293`,
-     `vdev/draid.rs:231`). `Spa::export`'s step 1 is `dsl.sync`
-     (commit the data layers); if the added top is not a real, fully
-     modeled vdev, the commit hits the NotSupported route.
-  2. A regression from an unrelated commit between 12/03 and today in
-     the sync / label-sync / free-space path (`Spa::export` →
-     `dsl.sync` → `vdev_config_sync` per leaf) — candidates: the
-     FreeBSD sync-worker offload (`e88de5c7`, `2e0a8bd1`), the
-     `MosBlock.asize` change (`39c58f13`), or G-5 (`5eb0c64a`).
-- **Repro (needs the box reboot — C must build the pool cleanly):**
-  ```
-  C: zpool create -f P raidz1 a b c ; zfs create P/data ; write data
-     ; corrupt a leg ; zpool import P -d D ; zpool scrub -w P ;
-       zpool add P raidz1 d e f ; zpool export P
-  OX: opool import P -d D ; (read-back OK) ; opool export P   # ← FAIL
-  ```
-- **To do:**
-  - [ ] Reproduce via the harness (NOT a manual repro — the harness env
-        is what made it work in 12/03; a manual `opool import -d` from a
-        wrong CWD reproduces an unrelated `I/O error`):
-        `bash tests/parity/lifecycle/lifecycle_run.sh --driver=fuse --cell=lc_raidz1_zfs`
-        (the OX round-trip is box-safe; only the final C re-import step
-        panics — and F-2's fix will make that one work too).
-  - [ ] Root-cause the `NotSupported` source (add a one-line `diag::log`
-        in the `Spa::export` / `dsl.sync` / label-sync path, or bisect
-        the 12/03→today commits above) and confirm which vdev/step
-        trips it.
-  - [ ] Fix (make the G-6 imported multi-top exportable — the added
-        top must be a real modeled vdev, or the export must commit it
-        correctly) and add an engine test: import a multi-top pool →
-        export → C re-imports clean.
-  - [ ] Flip `lc_raidz1_zfs | interop-z2ox` to PASS.
-
 ### F-2 — z2ox **C re-import** after OX import→export round-trip **panics C + wedges the box**  *(priority: high, box-killer)* — **TWO PARTS: (a) node top_guid FIXED 2026-12-31, (b) space-map/MOS state OX writes on export still breaks C's re-import (z_metaslab/txg_sync D-state)**
+
+> **LIVE EVIDENCE 2026-12-31 (post-reboot, full lifecycle suite run,
+> `tests/parity/lifecycle/results/lifecycle_fuse_20261231_run.log`):**
+> Every cell's `lifecycle → PASS` (all 11 vdev types: single, mirror,
+> raidz1/2/3, draid1/2/3, spare, special, log, cache) and every
+> `state-parity → PASS`. **Every `zfs`-built cell's `interop-z2ox →
+> GAP`** — 6 of 6 (single, mirror, raidz1, raidz2, raidz3, draid1
+> recorded as gap; draid2 wedged the box in-run). OX side is green in
+> every case (`opool import` rc=0, fingerprint parity rc=0,
+> `opool export` rc=0). The failure is exclusively the **C re-import
+> of an OX round-tripped multi-top pool** — the F-1/F-2 class.
+> dmesg evidence (the draid2 wedge, saved at
+> `scratch/evidence/f2_20261231/dmesg_draid2_wedge_20261231.log`):
+> `z_zvol` blocked on a mutex owned by `spa_async`, stack:
+> `zvol_create_minors_cb → dmu_objset_find → spa_open_common →
+> spa_namespace_enter` — C wedged inside spa_open while creating the
+> zvol minor (a dataset-level object lookup, after the metaslab
+> layer).
+
+> **(a) FIXED (commit `53cdd1b4`, 2026-12-31): the spurious node-level
+> `top_guid`.** C's per-node `vdev_config_generate`
+> (vdev_label.c:466-700) adds `top_guid` to **no** vdev node — the key
+> appears only at the pool config's root (spa_config.c:391, the
+> `vd != rvd` label branch) and on dRAID spare nodes (vdev_draid.c:1731).
+> OX's `node_config` stamped `top_guid` on every non-top node (leaves
+> included); C's `vdev_validate` (vdev.c:2611-2614:
+> `if (vd != vd->vdev_top || vd->vdev_guid != top_guid) mismatch`)
+> rejects a leaf whose node carries a `top_guid` ≠ its own guid →
+> CANT_OPEN → "insufficient replicas". Removed; 1518 std tests pass
+> (two tests updated to assert the C-correct shape).
+>
+> **(b) STILL OPEN: OX's export leaves the space-map/MOS state C cannot
+> re-import — C hangs in D-state (z_metaslab / txg_sync / spa_async),
+> not a clean error.** Reproduced 2026-12-31 09:55 with the fixed
+> `opool` on `f2f` (C single→attach(mirror)→add -f single ×2, dataset,
+> write, C export, OX import rc=0, OX read rc=0, OX export rc=0):
+> `zpool import -d /tmp/f2fix f2f` → `zpool`(D), `[z_metaslab]`(D),
+> `[txg_sync]`(D), `[spa_async]`(D), `zfs` ref 2 — box wedged.
+> The dmesg stack for the draid2 wedge (11:40) is the same class, hit
+> at the zvol/dataset layer: `zvol_create_minors_cb → dmu_objset_find
+> → spa_open_common` blocked on a mutex owned by `spa_async`.
+> This is the same bug class as the earlier `metaslab_free →
+> zfs_range_tree_add_impl` overlap panic: C's import applies the space
+> maps OX wrote (allocations/free ranges) into its metaslabs and hits
+> an inconsistent range tree — a DVA allocated in the space map but
+> referenced as free, or vice versa (e.g. OX's export drain/condense
+> path in `dsl/pool/sync.rs` space-map section, or the log-spacemap
+> neutralization, or the aux MOS block ordering — the 15.43 class fixed
+> by `63612552`).
+>
+> **Known-good facts for the fix (box-safe A/B on `f2fa` earlier):**
+> - C re-imports its OWN export cleanly (rc=0) — C is fine.
+> - `ub_guid_sum` is identical in the C-export and OX-export images
+>   (`0xe5768c7c8b5a4945`) — the guid sum is not the discriminator.
+> - OX's txg-67 uberblock is fine (C imports C-labels + OX-uberblock
+>   cleanly, rc=0).
+> - The earlier "6 dangling blocks" finding was a FALSE POSITIVE (the
+>   audit checked the raw ALLOC-entry union; a space map is a delta log
+>   where ALLOC/Free interleave, last-wins — `dva_audit` is now fixed
+>   to decode the final state + trace + dump the raw on-disk body,
+>   commit `57db160d`).
+>
+> **Fix direction (the user's bar: "mirror the procedure ZFS uses"):**
+> diff the on-disk space-map + metaslab state of the C-export vs
+> OX-export images object by object (the `dva_audit` raw-dump +
+> `metaslab_bounds`/`top_space_maps` tools), then fix OX's export
+> (`dsl/pool/sync.rs` space-map pass, `spa/export.rs`) to emit the
+> same final state C does. Decisive local bar (box-safe, no C re-import
+> needed): after the fix, a C-export and an OX-export of the same pool
+> must be byte-identical in the space-map region [16K,128K) per leg
+> and in the MOS space-map objects.
+
+### F-5 — Harness: `lc_fp_topology` unbound on draid2/draid3/special/log/cache  *(priority: medium, harness — a real bug, fixed this session)* — **FIXED**
+
+> **The bug:** `lc_fp_topology` (lifecycle_lib.sh:508-531) had no case
+> entries for `draid2`, `draid3`, `special`, `log`, `cache`. Under the
+> suite's `set -u`, the `printf 'tops=%s ...'` line crashed with
+> `tops: unbound variable` for those cells — silently corrupting the
+> fingerprint write (the TREE/FILES/TOPOLOGY section was empty). It bit
+> at draid2 (the suite's `tops: unbound` line). **Not** the cause of the
+> draid2 box wedge (verified: draid2 is single-top, so the multi-top
+> guard correctly let C re-import run; the wedge is F-2(b)).
+>
+> **The fix (committed this session):** added explicit
+> `draid2/draid3/special/log/cache` entries + a `*)` fallback
+> (`base=1; total=1; tops=1`) so a future new vdev type cannot
+> re-trigger the unbound crash. Verified offline: all 11 vdev types
+> produce a defined topology line.
+
+### F-1 — z2ox C re-import: the single open failure class  *(priority: high, the OX-side gap)*
+
+> **Verified 2026-12-31 (offline, on the cell images + the run log):**
+> - **OX import is GREEN on all z2ox cells** (rc=0, TREE/FILES/TOPOLOGY
+>   fingerprint parity rc=0, `opool export` rc=0) — single, mirror,
+>   raidz1/2/3, draid1, draid2 all.
+> - **Every z2ox cell fails at the C re-import** (the OX round-tripped
+>   state is C-incompatible) — the F-2(b) class. 5 cells are recorded
+>   as GAP (multi-top guard skips the C re-import: single, mirror,
+>   raidz1/2/3, draid1 — all run `add_same_layout_vdev`, so ≥2 tops).
+> - **draid2 (single-top, 6-leg parity-2, the ONLY zfs cell WITHOUT
+>   `add_same_layout_vdev`)**: the guard correctly counted 1 top and
+>   let the C re-import run → **the box wedge** (dmesg:
+>   `zvol_create_minors_cb → dmu_objset_find → spa_open_common` blocked
+>   on a mutex owned by `spa_async`). The `leg_add_*.img` files in the
+>   draid2 work dir are stale artifacts from an earlier run, not this
+>   run's legs (this run's ops list has no add_same_layout).
+>
+> **Conclusion:** the one open OX-side defect is F-2(b) — OX's
+> import→export round-trip leaves space-map/MOS state C cannot
+> re-import. It hits BOTH single-top (draid2, wedge) and multi-top
+> (the 5 GAP cells, skipped by the guard) pools. Fixing F-2(b)
+> flips all 6 z2ox cells at once (the multi-top guard can then be
+> retired).
+
+### F-2(b) — the decisive repro, clean single-top case  *(the box-wedge, verified)*
+
+> **draid2 (single-top, 6-leg parity-2, NO added top)** is the cleanest
+> repro: OX import (rc=0) → read (rc=0) → export (rc=0) → **C re-import
+> WEDGES** (dmesg: `zvol_create_minors_cb → dmu_objset_find →
+> spa_open_common` blocked on `spa_async`). This is single-top, so the
+> multi-top guard correctly let it run — the failure is the F-2(b)
+> space-map/MOS state, not the multi-top shape. This rules out
+> "multi-top is the trigger" — the defect is in OX's export of a
+> draid2 pool's space-map/MOS state (the draid space map, the
+> metaslab_array, the MOS root — the OX export re-packs these and C
+> cannot re-import the result).
+>
+> **Decisive local bar (box-safe, no C re-import needed):** after the
+> F-2(b) fix, a C-export and an OX-export of the same draid2 pool must
+> be byte-identical in the space-map region [16K,128K) per leg and in
+> the MOS space-map objects (the `dva_audit` raw-dump +
+> `metaslab_bounds`/`top_space_maps` tools verify this).
 
 > **(a) FIXED (commit `53cdd1b4`, 2026-12-31): the spurious node-level
 > `top_guid`.** C's per-node `vdev_config_generate`
