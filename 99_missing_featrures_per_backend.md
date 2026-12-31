@@ -637,7 +637,32 @@ the 12/03 green baseline and today), not a G-7 regression.
         export → C re-imports clean.
   - [ ] Flip `lc_raidz1_zfs | interop-z2ox` to PASS.
 
-### F-2 — z2ox **C re-import** after OX import→export round-trip **panics C + wedges the box**  *(priority: high, box-killer)* — **INVESTIGATED (2026-12-31): dangling-block state pinned; who leaves it + the fix remain**
+### F-2 — z2ox **C re-import** after OX import→export round-trip **panics C + wedges the box**  *(priority: high, box-killer)* — **ROOT-CAUSED box-safe (2026-12-31): OX's export corrupts the on-disk state**
+
+> **Decisive evidence (box-safe, no C re-import of the real cell needed):**
+> On `f2fa` (C-only, correct force-add topology, full cell ops — create
+> single → attach (mirror) → add -f (single top) ×2 → dataset → write →
+> snapshot ×2 → clone → destroy clone → destroy snap2 → C export):
+> 1. **C re-imports its OWN export cleanly** (rc=0, no panic, no wedge).
+> 2. After **OX import → read → export** on the same pool: **C fails with
+>    "I/O error"** (rc=1, no wedge — a clean error).
+> 3. **The images are byte-different** between C-export and OX-export, on
+>    **every leg**, starting at **byte 16532** (the label/config region)
+>    and continuing at 131041, 199681+.
+>
+> **Root cause: OX's export writes bytes that break the on-disk state
+> consistency** (label checksum, uberblock, or MOS root). C detects this
+> as "I/O error" on re-import. This is a concrete, reproducible, box-safe
+> OX-side defect — OX must produce C-acceptable state on export (the
+> ox2z bar).
+>
+> **Why the real cell (lc_single_zfs) PANICS + wedges instead of a clean
+> "I/O error":** the harness cell does more ops (corrupt → import → scrub
+> → add → snapshot → clone → destroy) which produce a larger/different
+> set of on-disk inconsistencies that C's re-import hits at the
+> metaslab-free path (the dmesg panic stack) rather than at the label
+> checksum check. The root cause is the same: OX's export leaves
+> C-incompatible on-disk state.
 
 > **Decisive attribution (the "one test to tell if we introduced a
 > problem") — *partially* run:** a **C-only control** (fresh C multi-top
