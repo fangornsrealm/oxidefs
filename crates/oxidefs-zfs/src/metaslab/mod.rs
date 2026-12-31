@@ -1156,6 +1156,19 @@ impl MetaslabGroup {
             .any(|ms| ms.start <= offset && offset < ms.start + ms.size && ms.is_allocated(offset))
     }
 
+    /// The `(start, size, shift)` geometry of every metaslab in the group,
+    /// in region order. Introspection (forensics / parity probes) — a vdev
+    /// byte offset maps to metaslab `m` iff `[start_m, start_m + size_m)`
+    /// contains it, and to unit `(offset − start_m) >> shift` within it.
+    #[must_use]
+    pub fn metaslab_bounds(&self) -> Vec<(u64, u64, u64)> {
+        let g = self.inner.lock();
+        g.metaslabs
+            .iter()
+            .map(|ms| (ms.start, ms.size, ms.shift))
+            .collect()
+    }
+
     /// The group's metaslab count (the `metaslab_array` entry count — the
     /// `space_map_objs` / `metaslab_array` array length the DMU layer sizes
     /// its bookkeeping to).

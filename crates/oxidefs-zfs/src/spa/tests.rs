@@ -22,4 +22,5 @@ mod sync;
 mod vdev;
 mod wedge_probe;
 mod cbar_probe;
+mod dva_audit;
 mod dva_check;

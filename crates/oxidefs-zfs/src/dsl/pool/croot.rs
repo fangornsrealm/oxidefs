@@ -345,7 +345,7 @@ pub(super) fn c_data_objset(
 /// The P3.2 (99.08) invariant test's decode seam: the same fetch C's
 /// `space_map_open` performs, so [`verify_c_replay`] verifies exactly what
 /// a `zpool import` would replay.
-pub(super) fn fetch_space_maps(
+pub(crate) fn fetch_space_maps(
     sb: DmuSuperblock,
     arc: &ArcCache,
     exec: &DslExecutor,

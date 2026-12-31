@@ -50,6 +50,26 @@ impl DslPool {
         &self.datasets
     }
 
+    /// The per-top space surfaces (crate-internal: forensics / parity
+    /// probes read the `space_map_objs` / `metaslab_array_obj` ids to
+    /// fetch the **raw on-disk** space-map bodies independently of the
+    /// decoded in-memory groups). Returns owned plain data so the
+    /// crate-internal [`TopSpaceMaps`] type stays unnameable outside
+    /// the pool module: `[(vdev_id, [space-map object per metaslab])]`
+    /// in vdev-id order.
+    #[must_use]
+    pub(crate) fn top_space_maps(&self) -> Vec<(u64, Vec<u64>)> {
+        self.top_space_maps
+            .iter()
+            .map(|t| {
+                (
+                    t.vdev_id,
+                    t.space_map_objs.iter().map(|o| o.unwrap_or(0)).collect(),
+                )
+            })
+            .collect()
+    }
+
     /// The dataset `dsobj`, if any (C `dsl_dataset_hold_obj`'s lookup half).
     #[must_use]
     pub fn dataset(&self, dsobj: u64) -> Option<&DslDataset> {
