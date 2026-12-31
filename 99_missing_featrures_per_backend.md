@@ -670,6 +670,29 @@ the 12/03 green baseline and today), not a G-7 regression.
 > `vdev_config_generate` must include the DTL field on leaf vdevs (and
 > match C's exact key set) to produce C-acceptable labels.
 >
+> **CORRECTION (verified by scanning the raw uberblock slots, box-safe):**
+> the `ub_guid_sum` is the **SAME** in the C-export and OX-export images
+> (both `0xe5768c7c8b5a4945`, present in every uberblock slot from txg 4
+> to 67). So the guid_sum is not the discriminator. The two real
+> differences are:
+> 1. OX advanced the pool txg (C's highest uberblock = txg 66; OX wrote a
+>    txg 67 slot on all four legs) — expected and legitimate.
+> 2. OX **rewrote the config nvlist with a different key set** than C
+>    (C: leaves carry `DTL`, top carries `whole_disk: 0`; OX: leaves
+>    carry `top_guid`, top omits `whole_disk`).
+>
+> C's import validates the selected uberblock's txg against the config
+> and the label checksum (a config written at a different txg than the
+> selected uberblock, or a label whose checksum C cannot reproduce from
+> its own config generation, is rejected — "label discarded as txg is
+> too large" / EREMOTEIO / ENXIO). The concrete OX-side defect is
+> therefore: **OX's export re-writes the config with a key set /
+> checksum C does not reproduce on re-import**. The fix is to make
+> OX's `vdev_config_generate` emit the **exact C key set** (including
+> `DTL` on leaves, `whole_disk` on disk leaves, and the checksums C
+> stamps) so that C's `vdev_label_read_config` / checksum validation
+> accepts OX's labels.
+>
 > **Why the real cell (lc_single_zfs) PANICS + wedges instead of a clean
 > "I/O error":** the harness cell does more ops (corrupt → import → scrub
 > → add → snapshot → clone → destroy) which produce a larger/different
