@@ -22,7 +22,7 @@ the real gaps.
 | **G-7** | Add-on vdev **surface** (spares/logs/specials/caches in status + topology) | **DONE in code** (2026-12-30 `704534d9`: create --special/--log works on the kernel leg + status shows the sections; the real box-killer was `Spa::status()`→`feature_stats` MOS I/O = deep-kworker self-deadlock, fixed via `Spa::status_no_io`. Live end-to-end verification pending the box reboot) |
 | **G-8** | zfs-side `special=`/`log=`/`spare=` need **real block devices** | **environmental** (not an oxide defect — this box has no spare block devices) |
 | **G-9** | `make -C kernel` from cold state no-opsed the nested kbuild | **DONE** (2026-12-30: expansion-time `$(error)` guard in the `all` recipe aborted cold builds before the nested make ran; replaced with a run-time `test -f` check — cold `make -C kernel` now builds clean, rc 0, both gates green) |
-| **F-1** | `opool export` of a C-built multi-top (raidz1) pool → `operation not supported` (z2ox OX-side round-trip regression: **PASS in the 12/03 baseline, FAIL today**) | **OPEN — defect to root-cause + fix** (the OX import→export of a C-built redundant multi-top pool hits a `NotSupported` in the data-commit path; suspected `raidz_io_start`/`draid_io_start`, or a mutate-gate misfire. See F-1) |
+| **F-1** | `opool export` of a C-built multi-top (raidz1) pool → `operation not supported` (z2ox OX-side round-trip regression: **PASS in the 12/03 baseline, FAIL on 12/30; the 12/31 `lc_single_zfs` cell passes the OX round-trip — the failure is pool-specific**) | **OPEN — defect to root-cause + fix** (reproduce via the harness `--cell=lc_raidz1_zfs`; suspected `raidz_io_start`/`draid_io_start` `NotSupported` in the data-commit path, or a mutate-gate misfire. See F-1) |
 | **F-2** | z2ox **C re-import** after OX import→export round-trip panics C (`metaslab_load` range-tree overlap) — **today it HARD-WEDGED the box** (D-state tasks, `zfs` refcount pinned, `kill -9` can't clear — was recoverable in 12/03) | **OPEN — defect to root-cause + fix** (OX's export leaves C-incompatible free-space state. See F-2) |
 | **F-3** | lifecycle harness draid1 `add_same_layout_vdev` topology counter matched only `raidz`/`mirror`, not `draid` (status output was **correct** — 2 draid tops shown; the counter got 0) | **FIXED (2026-12-30, harness only)** — counter regex now matches `draid` too. See F-3 |
 
@@ -621,7 +621,12 @@ the 12/03 green baseline and today), not a G-7 regression.
   OX: opool import P -d D ; (read-back OK) ; opool export P   # ← FAIL
   ```
 - **To do:**
-  - [ ] Reproduce on a fresh C-built multi-top raidz1 pool (post-reboot).
+  - [ ] Reproduce via the harness (NOT a manual repro — the harness env
+        is what made it work in 12/03; a manual `opool import -d` from a
+        wrong CWD reproduces an unrelated `I/O error`):
+        `bash tests/parity/lifecycle/lifecycle_run.sh --driver=fuse --cell=lc_raidz1_zfs`
+        (the OX round-trip is box-safe; only the final C re-import step
+        panics — and F-2's fix will make that one work too).
   - [ ] Root-cause the `NotSupported` source (add a one-line `diag::log`
         in the `Spa::export` / `dsl.sync` / label-sync path, or bisect
         the 12/03→today commits above) and confirm which vdev/step
@@ -632,43 +637,75 @@ the 12/03 green baseline and today), not a G-7 regression.
         export → C re-imports clean.
   - [ ] Flip `lc_raidz1_zfs | interop-z2ox` to PASS.
 
-### F-2 — z2ox **C re-import** after OX import→export round-trip **panics C + wedges the box**  *(priority: high, box-killer)* — **OPEN, escalated from recoverable to hard-wedge**
+### F-2 — z2ox **C re-import** after OX import→export round-trip **panics C + wedges the box**  *(priority: high, box-killer)* — **OPEN; REPRODUCED + EXACT PANIC SITE PINNED (2026-12-31)**
 
 - **Symptom (oxide FUSE leg, z2ox, single/mirror/raidz1/raidz2/raidz3/
   draid1/draid2):** after the OX import→read→export round-trip, C's
-  `zpool import` of the same images **panics** in
-  `metaslab_load → zfs_range_tree_add_impl → zfs_panic_recover`
-  (range-tree segment overlap), then **hangs**: `z_metaslab`,
-  `txg_sync`, `spa_async`, `zpool import`, `zpool list` all stuck in
-  D-state, the `zfs` module refcount pinned at 4, `kill -9` cannot
-  clear them. **A reboot is required.** (In the 12/03 baseline this
-  same C re-import was a *recoverable* gap — the box survived.)
-- **Root cause (C-side, from the dmesg):** C's re-import activates
-  the pool's metaslabs and hits an **overlapping range in the
-  free-space range-tree** (`zfs_range_tree_add_impl` PANIC,
-  `metaslab_load`/`metaslab_sync_done`). The overlap is produced by
-  the **free-space state OX's export leaves on disk** — OX's
-  `Spa::export` commits the data layers + writes `POOL_STATE_EXPORTED`
-  labels, but the space-map / metaslab free-state it writes is not
-  C-acceptable for a C-built multi-top pool. (This is the same class
-  as the known `z2ox-multi-top-c-reimport-wedge` gap, but it has now
-  **escalated from a recoverable C panic to a hard box-wedge**.)
+  `zpool import` of the same images **panics** and **hangs**: D-state
+  tasks (`zpool import`, `[z_wr_int_0]`, `txg_sync`, `[z_metaslab]`,
+  `spa_async`, `zpool list`), `zfs` module refcount pinned at 2–6,
+  `kill -9` cannot clear them. **A reboot is required.** (In the
+  12/03 baseline this same C re-import was a *recoverable* gap — the
+  box survived.)
+- **EXACT PANIC SITE (dmesg 2026-12-31 06:34, fresh repro on the
+  `lc_single_zfs` cell — a multi-top pool: 4 legs, 3 distinct
+  `top_guid`s):**
+  ```
+  zfs_panic_recover
+    zfs_range_tree_add_impl        ← overlap PANIC
+      metaslab_free_concrete        ← C is FREE-ing (metaslab_activate, re-import)
+        metaslab_free_impl
+          metaslab_free
+  ```
+  The harness comment claimed `metaslab_load`; the **real** site is
+  **`metaslab_free` during metaslab activation** (C re-import's
+  `metaslab_activate`: it decodes each space map and calls
+  `metaslab_free` on each **FREE** run it sees; the second free range
+  that overlaps the first trips `zfs_range_tree_add_impl` → PANIC).
+  So the defect is **not** in OX's allocation bookkeeping — it is in
+  the **encoded free runs**: OX's exported space map produces free
+  ranges that C's activate path interprets as overlapping.
+- **Root cause (hypothesis, to verify post-reboot):** OX's
+  `SpaceMap::encode` (crates/oxidefs-zfs/src/dmu/spacemap.rs:870)
+  emits only the ALLOC entries as a delta over an all-FREE base; C's
+  decode pre-adds the whole `[sm_start, sm_start+sm_size)` as free and
+  removes the ALLOC runs — the free ranges are **implicit** (the
+  complement). If the encoded ALLOC runs leave a hole at a unit that
+  is not a clean run boundary in C's decode (e.g., a run split at
+  `SM_RUN_MAX` that C does not re-coalesce the same way, or a
+  two-word-entry debug-pad misalignment, or a `smp_length`/block
+  boundary that C truncates), the complement produces two FREE
+  ranges that share a byte → C's `metaslab_free` overlap PANIC. The
+  single-top `lc_single_zfs` cell is **multi-top** (3 distinct
+  `top_guid`s from the zpool add), so the multi-top free-space
+  layout is what C is re-activating.
+- **Repro (box-safe):** the `lc_single_zfs` cell's 4 images in
+  `tests/parity/lifecycle/results/work/lc_single_zfs/` are the
+  post-OX-export state; `sudo zpool import lc_single_zfs -d <dir>`
+  reproduces the panic (box then wedges). Post-reboot: copy the
+  images, decode the space maps with a small Rust harness (or
+  `mos_dump.py`), and compare the decoded free ranges against
+  `SpaceMap::encode`'s ALLOC complement — find the first byte where
+  they disagree.
 - **Why it matters:** this is the **decisive interop bar** — C and
   OxideFS must each be able to import what the other left on disk,
   back and forth. Today OX leaves C-incompatible free-space state.
 - **To do:**
-  - [ ] Reproduce the round-trip on a fresh C-built multi-top pool
-        (post-reboot), capturing the exact free-space / space-map /
-        metaslab state OX writes at export vs what C expects.
-  - [ ] Root-cause: compare OX's exported space-maps / metaslab free
-        ranges against C's on the same images (a `mos_dump.py`-style
-        forensic of the space-map objects + metaslab state).
-  - [ ] Fix OX's export to write C-acceptable free-space state for a
-        C-built multi-top pool (the ox2z bar).
-  - [ ] Add a C-reimport check to the z2ox flow that is **box-safe**
-        (the C re-import must not panic the box — either OX writes
-        clean state, or the harness detects the C-panic and poisons
-        the images *before* the D-state wedge, not after).
+  - [ ] **Post-reboot, decode OX's exported space maps** (the
+        `lc_single_zfs` images) and find the first overlapping free
+        range C sees (a small Rust tool or `mos_dump.py`).
+  - [ ] **Pin the encode bug** in `SpaceMap::encode` / the run-split
+        / the `smp_length` vs `blocksize` boundary, and fix it so the
+        ALLOC complement is a clean set of disjoint free runs.
+  - [ ] **Add a std test**: encode a multi-top pool's space maps,
+        decode with C-faithful semantics (all-free base + ALLOC
+        removals), verify no two free ranges overlap.
+  - [ ] **Make the C-reimport box-safe** in the harness (a hard
+        timeout + dmesg capture + a poison flag BEFORE the D-state
+        wedge, not after — today the harness's `lc_z2ox_multi_top`
+        guard is correct but the box still wedges because the
+        timeout in `lc_run_c` is too long / the dmesg capture is
+        after the fact).
   - [ ] Flip the z2ox C-reimport to PASS (C imports OX's export clean,
         reads the same tree, reads the same bytes).
 
