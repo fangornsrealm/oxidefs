@@ -325,7 +325,44 @@ pub(super) fn dva_audit() {
                     body.truncate(len);
                     let raw_runs = alloc_runs_of(&body);
                     let raw_free = free_runs_of(&body);
-                    let in_alloc = raw_runs.iter().any(|&(s, e)| s <= unit && unit + asize_units <= e);
+                    // TRACE: replicate SpaceMap::decode step-by-step and find the loss.
+            if std::env::var("DVA_TRACE").is_ok() {
+                use crate::dmu::spacemap as sm;
+                let mut total_alloc_raw = 0u64;
+                for rr in &raw_runs { total_alloc_raw += rr.1 - rr.0; }
+                eprintln!("    TRACE raw total ALLOC units = {total_alloc_raw} (C smp_alloc={:#x}={})", phys.smp_alloc, phys.smp_alloc);
+                // Walk decode_entries in order, applying to a free base, printing each step.
+                let (ms_start_b, ms_size_b, ms_shift_b) = bounds[ms_id];
+                let ashift_b = 9u64; // these legs are ashift 9 (512B); for a byte-level unit trace use the same shift as the map units (512B = 2^9)
+                let size_units = ms_size_b >> ashift_b;
+                let _ = (ms_start_b, ms_shift_b);
+                let mut entries = vec![sm::SpaceMapEntry { typ: sm::MapType::Free, vdev: 0, offset: 0, run: size_units }];
+                let mut step = 0u32;
+                for de in sm::decode_entries(&body) {
+                    let sm::DecodedEntry::Data(e) = de else { continue };
+                    if e.run == 0 { continue; }
+                    let end = e.offset + e.run;
+                    // replicate convert_range + coalesce by hand (minimal):
+                    let mut out: Vec<sm::SpaceMapEntry> = Vec::new();
+                    for ee in &entries {
+                        let es=ee.offset; let ee2=ee.offset+ee.run;
+                        if ee2<=e.offset || es>=end { out.push(*ee); continue; }
+                        if es<e.offset { out.push(sm::SpaceMapEntry{typ:ee.typ,vdev:ee.vdev,offset:es,run:e.offset-es}); }
+                        if ee2>end { out.push(sm::SpaceMapEntry{typ:ee.typ,vdev:ee.vdev,offset:end,run:ee2-end}); }
+                    }
+                    out.push(sm::SpaceMapEntry{typ:e.typ,vdev:0,offset:e.offset,run:end-e.offset});
+                    out.sort_unstable_by_key(|x|x.offset);
+                    step+=1;
+                    let at:u64=out.iter().filter(|x|x.typ==sm::MapType::Alloc).map(|x|x.run).sum();
+                    if step<=90 {
+                        eprintln!("    step {step}: in off={:#x} run={:#x} typ={:?} -> alloc_units={at} (runs={})", e.offset, e.run, e.typ, out.len());
+                    }
+                    entries=out;
+                }
+                let final_alloc:u64=entries.iter().filter(|x|x.typ==sm::MapType::Alloc).map(|x|x.run).sum();
+                eprintln!("    TRACE final alloc units after SpaceMap::decode = {final_alloc} (OX memory has {:#x})", smp_alloc);
+            }
+            let in_alloc = raw_runs.iter().any(|&(s, e)| s <= unit && unit + asize_units <= e);
                     let in_free = raw_free.iter().any(|&(s, e)| s <= unit && unit + asize_units <= e);
                     eprintln!(
                         "    RAW on-disk obj={objid} smp_length={:#x} smp_alloc={:#x}: ALLOC({}) | unit in ALLOC={in_alloc} in FREE={in_free}",
