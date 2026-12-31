@@ -637,7 +637,57 @@ the 12/03 green baseline and today), not a G-7 regression.
         export → C re-imports clean.
   - [ ] Flip `lc_raidz1_zfs | interop-z2ox` to PASS.
 
-### F-2 — z2ox **C re-import** after OX import→export round-trip **panics C + wedges the box**  *(priority: high, box-killer)* — **ROOT-CAUSED box-safe (2026-12-31): OX's export corrupts the on-disk state**
+### F-2 — z2ox **C re-import** after OX import→export round-trip **panics C + wedges the box**  *(priority: high, box-killer)* — **TWO PARTS: (a) node top_guid FIXED 2026-12-31, (b) space-map/MOS state OX writes on export still breaks C's re-import (z_metaslab/txg_sync D-state)**
+
+> **(a) FIXED (commit `53cdd1b4`, 2026-12-31): the spurious node-level
+> `top_guid`.** C's per-node `vdev_config_generate`
+> (vdev_label.c:466-700) adds `top_guid` to **no** vdev node — the key
+> appears only at the pool config's root (spa_config.c:391, the
+> `vd != rvd` label branch) and on dRAID spare nodes (vdev_draid.c:1731).
+> OX's `node_config` stamped `top_guid` on every non-top node (leaves
+> included); C's `vdev_validate` (vdev.c:2611-2614:
+> `if (vd != vd->vdev_top || vd->vdev_guid != top_guid) mismatch`)
+> rejects a leaf whose node carries a `top_guid` ≠ its own guid →
+> CANT_OPEN → "insufficient replicas". Removed; 1518 std tests pass
+> (two tests updated to assert the C-correct shape).
+>
+> **(b) STILL OPEN: OX's export leaves the space-map/MOS state C cannot
+> re-import — C hangs in D-state (z_metaslab / txg_sync / spa_async),
+> not a clean error.** Reproduced 2026-12-31 09:55 with the fixed
+> `opool` on `f2f` (C single→attach(mirror)→add -f single ×2, dataset,
+> write, C export, OX import rc=0, OX read rc=0, OX export rc=0):
+> `zpool import -d /tmp/f2fix f2f` → `zpool`(D), `[z_metaslab]`(D),
+> `[txg_sync]`(D), `[spa_async]`(D), `zfs` ref 2 — box wedged.
+> This is the same bug class as the earlier `metaslab_free →
+> zfs_range_tree_add_impl` overlap panic: C's import applies the space
+> maps OX wrote (allocations/free ranges) into its metaslabs and hits
+> an inconsistent range tree — a DVA allocated in the space map but
+> referenced as free, or vice versa (e.g. OX's export drain/condense
+> path in `dsl/pool/sync.rs` space-map section, or the log-spacemap
+> neutralization, or the aux MOS block ordering — the 15.43 class fixed
+> by `63612552`).
+>
+> **Known-good facts for the fix (box-safe A/B on `f2fa` earlier):**
+> - C re-imports its OWN export cleanly (rc=0) — C is fine.
+> - `ub_guid_sum` is identical in the C-export and OX-export images
+>   (`0xe5768c7c8b5a4945`) — the guid sum is not the discriminator.
+> - OX's txg-67 uberblock is fine (C imports C-labels + OX-uberblock
+>   cleanly, rc=0).
+> - The earlier "6 dangling blocks" finding was a FALSE POSITIVE (the
+>   audit checked the raw ALLOC-entry union; a space map is a delta log
+>   where ALLOC/Free interleave, last-wins — `dva_audit` is now fixed
+>   to decode the final state + trace + dump the raw on-disk body,
+>   commit `57db160d`).
+>
+> **Fix direction (the user's bar: "mirror the procedure ZFS uses"):**
+> diff the on-disk space-map + metaslab state of the C-export vs
+> OX-export images object by object (the `dva_audit` raw-dump +
+> `metaslab_bounds`/`top_space_maps` tools), then fix OX's export
+> (`dsl/pool/sync.rs` space-map pass, `spa/export.rs`) to emit the
+> same final state C does. Decisive local bar (box-safe, no C re-import
+> needed): after the fix, a C-export and an OX-export of the same pool
+> must be byte-identical in the space-map region [16K,128K) per leg
+> and in the MOS space-map objects.
 
 > **Decisive evidence (box-safe, no C re-import of the real cell needed):**
 > On `f2fa` (C-only, correct force-add topology, full cell ops — create
