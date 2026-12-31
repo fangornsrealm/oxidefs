@@ -154,7 +154,12 @@ lc_ops_for() { # <vdev> → ordered op list on stdout
         # rebuild path exercises TWO- and THREE-fault-tolerant reconstruction
         # (the engine tests `draid2_reconstructs_two_failed_data_legs` and the
         # draid3 create/shape tests pass in the oxide engine). `add_same_
-        # layout_vdev` is omitted as for draid1 (no `opool add --draid` verb).
+        # layout_vdev` runs here too (the user's bar: EVERY supported normal
+        # VDEV type adds a same-geometry VDEV): the op impl already sizes the
+        # added draid top to the cell (n=6 for draid2/3) and the engine
+        # `vdev_add_draid` + the `opool add` CLI (`draid2`/`draid3` keywords,
+        # `parse_add_vdevs`) support it — only the op list was missing the
+        # entry (the "no `opool add --draid` verb" note was stale).
         draid2|draid3)
             printf '%s\n' \
                 create_pool \
@@ -187,6 +192,7 @@ lc_ops_for() { # <vdev> → ordered op list on stdout
                 corrupt_leg \
                 import_pool \
                 scrub_rebuild \
+                add_same_layout_vdev \
                 fingerprint \
                 umount \
                 export_pool

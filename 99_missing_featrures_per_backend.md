@@ -50,6 +50,68 @@ insmod→rmmod, sentinels INTACT ×117) verified:
 - **False-positive PASS:** special, cache (oxide) — the section assert
   matches the pool **name**, not a real section (G-7).
 
+## Requirements bar (user directives, 2026-12-31) — the drop-in acceptance criteria
+
+> These are the **standing acceptance criteria** for "OxideFS is a drop-in
+> replacement for OpenZFS". Every one of them is a **test the suite must run
+> and pass on every backend** — a documented SKIP is not "supported" (the
+> meta-rule: refuse cleanly, never return a wrong byte, never crash, and
+> prefer writing bytes that OpenZFS gladly accepts).
+>
+> **R-1 — Every *normal* VDEV type runs the FULL op set, including a
+> same-geometry VDEV add.** The normal types are `single` (redundant via
+> attach) + the redundant layouts `mirror`, `raidz1/2/3`, `draid1/2/3`.
+> Each must run the full data-plane + topology registry **and** an
+> `opool add` of a **same-geometry** VDEV (mirror+mirror, raidzN+raidzN,
+> draidN+draidN; single adds a single-disk top).
+> - **Status 2026-12-31:** `mirror/raidz1/2/3/draid1` already ran
+>   `add_same_layout_vdev`; `single` ran `add_mixed_size_vdevs` (a single
+>   top, C-parity `-f`). **`draid2` and `draid3` were MISSING the op**
+>   (their list omitted `add_same_layout_vdev`, under a stale "no
+>   `opool add --draid` verb" note — the engine `vdev_add_draid` + the
+>   `opool add` CLI `draid2`/`draid3` keywords already support it, and the
+>   op impl already sizes the added top to n=6). **FIXED this session:**
+>   `draid2|draid3` lists now include `add_same_layout_vdev` (see **F-6**).
+>   Verified: all 8 normal types now emit a same-geometry add.
+>
+> **R-2 — Special vdevs are tested in addition to at least one normal type.**
+> `special` / `log` / `cache` / `spare` are **add-on devices on a normal
+> VDEV type** (not data legs). Strictly they must work on any normal type;
+> for now the suite tests them on **one** normal type (a `mirror` base:
+> `special=`/`log=`/`spare=` registered at `create`, `cache` via
+> `opool add … cache`).
+> - **Status 2026-12-31:** `special/log/cache/spare` cells exist, built on a
+>   mirror base, running the mirror data-plane flow with the add-on device
+>   registered. This **satisfies R-2** (≥1 normal type). Extending the
+>   add-on surface to every normal type is the strict superset (deferred —
+>   the user's "test one for now").
+>
+> **R-3 — Every checksum / compression / encryption algorithm is tested.**
+> Strictly a superset over every VDEV×algorithm combination; for now the
+> suite tests the matrix on **one** VDEV (single-disk) via
+> `lifecycle_features.sh`: `checksum=fletcher2/sha256/sha512/skein/edonr/
+> blake3/noparity`, `compression=lz4/zle/lzjb/gzip-1/7/8/9`,
+> `encryption=aes-{128,192,256}-{ccm,gcm}` — C builds the pool with the
+> feature, OxideFS imports + reads back the **exact bytes** (drop-in bar).
+> - **Status 2026-12-31:** the matrix + the `ox_expect` support map (PARITY
+>   vs REFUSAL) are in place; the `bench-lifecycle` target cycles the
+>   feature values. The matrix is **wired into the benchmark** (not the
+>   per-VDEV lifecycle cell) and must be run + pass on every backend.
+>
+> **R-4 — Everything written to storage must be in a format OpenZFS gladly
+> accepts (preferably byte-identical to what OpenZFS writes).** This is the
+> cross-backend contract behind F-1/F-2(b): the OX round-tripped state must
+> be re-importable by C without panic/wedge, and (the gold bar) the
+> space-map/MOS region must match C's. The lifecycle `state-parity`
+> fingerprint (TREE/FILES/TOPOLOGY) is the standing check.
+>
+> **R-5 — Every backend supports ALL of the above, or we do not claim it.**
+> The three backends: `--driver=fuse` (in-process engine),
+> `--driver=fusefull` (FUSE full driver), and `--driver=kernel` (Linux
+> kernel module). Each must run R-1…R-4 and PASS (or a clean, recorded
+> REFUSAL / documented environmental boundary) — a per-backend SKIP is not
+> "supported".
+
 ## How it was verified
 
 - Built the CLI (`target/debug/{opool,ofs,oxidefsd}`) and exercised the
@@ -677,6 +739,38 @@ the 12/03 green baseline and today), not a G-7 regression.
 > (`base=1; total=1; tops=1`) so a future new vdev type cannot
 > re-trigger the unbound crash. Verified offline: all 11 vdev types
 > produce a defined topology line.
+
+### F-6 — draid2/draid3 cells omitted the same-geometry VDEV add (R-1 gap in the harness)  *(priority: medium, harness)* — **FIXED this session**
+
+> **The requirement (user directive R-1, 2026-12-31):** every *normal*
+> VDEV type (single + the redundant layouts mirror/raidz1-3/draid1-3)
+> must run the full op set **including an `opool add` of a same-geometry
+> VDEV**.
+>
+> **The gap:** the `draid2|draid3` op list in `lifecycle_ops.sh`
+> (`lc_ops_for`) was the **only** normal type missing
+> `add_same_layout_vdev` — it was omitted under a stale comment "no
+> `opool add --draid` verb". That comment was **false**: the engine has
+> `Spa::vdev_add_draid` (`crates/oxidefs-zfs/src/spa/vdev.rs:91`, with
+> engine tests `vdev_add_draid_updates_config_identity` /
+> `vdev_add_draid_rejects_bad_geometry`), the `opool add` CLI parses the
+> `draid1|draid2|draid3` keywords (`commands/opool/src/vdev.rs`
+> `parse_add_vdevs` → `AddLayout::Draid`, kernel + in-process both
+> routed), and the op implementation **already** sized the added draid
+> top to the cell (`draid2) n=6` / `draid3) n=6`). The only missing piece
+> was the op-list entry.
+>
+> **The fix (this session):** added `add_same_layout_vdev` to the
+> `draid2|draid3` list (after `scrub_rebuild`, before `fingerprint`),
+> matching draid1 and the raidz cells. Verified offline: all 8 normal
+> types now emit a same-geometry add (`single` via
+> `add_mixed_size_vdevs` single-disk tops; mirror/raidz1-3/draid1-3 via
+> `add_same_layout_vdev`). `bash -n` clean.
+>
+> **Note:** running the draid2/3 cells live will hit the F-2(b) z2ox C
+> re-import wedge (box-killer) on the `add_same_layout_vdev` →
+> `interop-z2ox` path — the op itself is engine-green; the failure class
+> is F-2(b), not the add.
 
 ### F-1 — z2ox C re-import: the single open failure class  *(priority: high, the OX-side gap)*
 
