@@ -50,7 +50,11 @@ pub(super) fn status_shape() {
     assert_eq!(disks.len(), 2);
     assert_eq!(disks[0].get_string("path").unwrap(), "diskA");
     assert_eq!(disks[0].get_u64("whole_disk").unwrap(), 0);
-    assert_eq!(disks[0].get_u64("top_guid").unwrap(), spa.vdevs[1].guid);
+    // A C-valid label has no node-level `top_guid` (the key is stamped only
+    // at the pool config's root, C `spa_config_generate`, spa_config.c:391);
+    // a C `zpool import` rejects a leaf whose node carries a `top_guid`
+    // differing from its own guid (`vdev_validate`, vdev.c:2611-2614).
+    assert!(disks[0].get_u64("top_guid").is_none());
     // Non-top vdevs carry no metaslab surface (top vdev only).
     assert!(disks[0].get_u64("metaslab_shift").is_none());
     assert!(disks[0].get_u64("rotational").is_none());

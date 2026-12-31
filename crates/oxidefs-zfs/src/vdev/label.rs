@@ -1290,17 +1290,21 @@ fn node_config(
         }
     }
 
-    if let Some(top_id) = vd.top {
-        // `top_guid` appears only on non-top vdevs (C: `vd->vdev_top != vd`),
-        // pointing at the top vdev's guid.
-        let own_id = idx as u64 + 1;
-        if top_id.get() != own_id {
-            let top_idx = top_id.get() as usize - 1;
-            if top_idx < vdevs.len() {
-                nv.set_u64("top_guid", vdevs[top_idx].guid);
-            }
-        }
-    }
+    // C's per-node `vdev_config_generate` (vdev_label.c:466-700) does NOT
+    // add `top_guid` to the vdev nodes: the key appears only at the pool
+    // config's root (C `spa_config_generate` `vd != rvd` branch,
+    // spa_config.c:391) and on the dRAID spare nodes (vdev_draid.c:1731).
+    // A C `zpool import` validates the label against the trusted config
+    // (`vdev_validate`, vdev.c:2611-2614): a vdev node whose guid does not
+    // match the label's `top_guid` is rejected as CANT_OPEN — a leaf's
+    // guid never equals the pool's root `top_guid`, so a node-level
+    // `top_guid` is what makes C reject the label ("insufficient
+    // replicas"). The OX import's top resolution does not need it either:
+    // `build_node` (spa/build.rs) resolves the top structurally (the root's
+    // children are their own tops, deeper nodes inherit their parent's
+    // top), matching C's import path.
+    // (The root-level `top_guid` is stamped by the label config builder
+    // above, matching C's `vd != rvd` branch.)
 
     if is_top(vdevs, idx) {
         // The top vdev carries the metaslab / allocatable-space surface.
@@ -2050,7 +2054,18 @@ mod tests {
         assert_eq!(disks.len(), 2);
         assert_eq!(disks[0].get_string("path"), Some("/dev/d0"));
         assert_eq!(disks[0].get_u64("id"), Some(0)); // sibling position 0
-        assert_eq!(disks[0].get_u64("top_guid"), Some(2000)); // the mirror's guid
+        // C's per-node `vdev_config_generate` (vdev_label.c:466-700) does
+        // NOT add `top_guid` to the vdev nodes — the key appears only at the
+        // pool config's root (spa_config.c:391, the `vd != rvd` label
+        // branch) and on the dRAID spare nodes. A C `zpool import` rejects
+        // a label with a node-level `top_guid` whose guid doesn't match
+        // the leaf's own guid (`vdev_validate`, vdev.c:2611-2614) — "a
+        // leaf's guid never equals the pool's root top_guid" — so the
+        // node must not carry the key.
+        assert!(
+            disks[0].get_u64("top_guid").is_none(),
+            "a C-valid label has no node-level top_guid (the key is root-only)"
+        );
         assert_eq!(disks[1].get_string("path"), Some("/dev/d1"));
         assert_eq!(disks[1].get_u64("id"), Some(1)); // sibling position 1
                                                      // Disk leaves: `whole_disk: 0`, no metaslab surface, no rotational
