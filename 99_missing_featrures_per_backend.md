@@ -767,10 +767,67 @@ the 12/03 green baseline and today), not a G-7 regression.
 > `add_mixed_size_vdevs` single-disk tops; mirror/raidz1-3/draid1-3 via
 > `add_same_layout_vdev`). `bash -n` clean.
 >
-> **Note:** running the draid2/3 cells live will hit the F-2(b) z2ox C
-> re-import wedge (box-killer) on the `add_same_layout_vdev` →
-> `interop-z2ox` path — the op itself is engine-green; the failure class
-> is F-2(b), not the add.
+> **Note (corrected 2026-12-31):** making draid2 multi-top (adding the
+> `add_same_layout_vdev` op) does NOT wedge on the z2ox path — the
+> multi-top guard records it as the known F-2(b) GAP, box-safe. The op
+> itself is engine-green (verified live on draid2_ox: `opool add
+> (draid2 layout) rc=0`, two top-level draid2 vdevs, all 6 legs ONLINE,
+> data intact). The wedge it DID surface is in the **ox2z** direction
+> and is a NEW, cleaner class — see **F-7**.
+
+### F-7 — C import of a pure OX-built multi-top **draid2 (parity-2)** pool panics C (box-wedge)  *(priority: high, box-killer, NEW 2026-12-31)*
+
+> **The repro (decisive, isolated):** `lc_draid2_ox` cell — OX creates a
+> draid2 pool (6-leg parity-2), runs the full data-plane flow, then
+> `opool add lc_draid2_ox (draid2 layout)` (a SECOND 6-leg parity-2 top,
+> GREEN: `opool add rc=0`, two draid2 tops, all 12 legs ONLINE, data
+> intact). The **ox2z** bar then runs `zpool import lc_draid2_ox -d …`
+> (C imports a **pure OX-built** multi-top pool — NO OX import→export
+> round-trip in between). C **panics**: `dmesg`
+> `PANIC at metaslab.c:5549:metaslab_free_concrete()` →
+> `metaslab_free_impl → metaslab_free`, and the tasks wedge D-state
+> (`zpool import` / `[z_wr_int_1]` / `txg_sync`), `zfs` ref 2. Reboot
+> clears it.
+>
+> **The decisive discriminator (this run, 2026-12-31 14:06):** the ox2z
+> bar is GREEN on **every** other oxide multi-top cell — single
+> (mixed-size adds), mirror, raidz1, raidz2, raidz3, and **draid1
+> (parity-1)** all imported by C and read `d1/file_a.txt` back (K8a
+> closure bar). **Only draid2 (parity-2) wedges.** So the defect is in
+> how OX lays out the space-map / metaslab free-space state of a
+> **draid parity-2** top, NOT in multi-topness per se (draid1 multi-top
+> passes) and NOT in the OX round-trip (this is a pure OX-built pool, no
+> round-trip — unlike F-2(b)).
+>
+> **The class:** identical to F-2(b) — C's `metaslab_free_concrete`
+> hits a DVA it expects free that the on-disk space map says allocated
+> (or vice-versa), i.e. OX's draid parity-2 export writes an inconsistent
+> free/alloc range set. F-2(b) is the z2ox round-trip class; **F-7 is
+> the cleaner ox2z class** (isolates OX's draid parity-2 state layout
+> from the round-trip machinery). Fixing OX's draid parity-2 space-map/
+> metaslab state fixes BOTH.
+>
+> **Evidence (persistent):** `scratch/evidence/f7_20261231/dmesg_draid2_
+> ox2z_wedge_20261231.log` (the `metaslab_free_concrete` PANIC + D-state
+> stack) + `tests/parity/lifecycle/results/lifecycle_fuse_20261231_130106_
+> run.log` (the cell: `op: add_same_layout_vdev` GREEN → `--- interop
+> ox2z ---` → wedge) + the `lc_draid2_ox` work-dir images (all 12 legs +
+> the OX label/space-map state C choked on).
+>
+> **Fix direction (box-safe bar):** a C-built and an OX-built identical
+> draid2 multi-top pool must be byte-identical in the space-map + MOS
+> metaslab region (the `dva_audit`/`metaslab_bounds`/`top_space_maps`
+> tools). Compare OX's draid2 state against C's and against the PASSING
+> draid1 (parity-1) state — the parity-2 difference (two parity
+> columns, the draid `nparity=2` space accounting) is where the free/alloc
+> ranges diverge.
+>
+> **Harness consequence:** the ox2z bar for a draid2/draid3 multi-top
+> cell is NOT box-safe (unlike the z2ox multi-top guard, which records a
+> GAP). Until F-7 is fixed, the draid2/draid3 ox2z bar must be guarded
+> the same way the z2ox multi-top C re-import is (record the GAP, do not
+> run the box-wedging C import), else the box needs a reboot after the
+> cell.
 
 ### F-1 — z2ox C re-import: the single open failure class  *(priority: high, the OX-side gap)*
 

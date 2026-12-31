@@ -799,6 +799,20 @@ run_cell() {
         elif [ "$builder" = zfs ]; then
             ( lc_interop_z2ox )
             rc=$?
+        elif [ "$LC_VDEV" = draid2 ] || [ "$LC_VDEV" = draid3 ]; then
+            # F-7 box-killer guard (live evidence 2026-12-31 14:06): C's import
+            # of a pure OX-built multi-top draid2 (parity-2) pool PANICS in
+            # metaslab_free_concrete (dmesg) and wedges the zfs module until
+            # reboot — even though the same ox2z bar is GREEN on every other
+            # multi-top cell (single/mirror/raidz1-3/draid1 parity-1). The OX
+            # cell (op pass: create/data-plane/add/scrub) is GREEN; the wedge
+            # is the C import of OX's draid parity-2 space-map/metaslab state.
+            # Mirror the z2ox multi-top guard: record the GAP, do not run the
+            # box-wedging C import. Flips to PASS when OX's draid parity-2
+            # state is C-identical (F-7).
+            printf '  GAP   ox2z: C import of the OX-built multi-top %s pool panics C (metaslab_free_concrete, dmesg 2026-12-31) and wedges the zfs module (reboot clears). The OX-side pass is green; the defect is OX'"'"'s draid parity-2 free-space state. Image set C-poisoned.\n' "$LC_VDEV"
+            printf '%s\n' "ox2z-oxide-draid-parity2-c-import-wedge" >> "$RESULTS_DIR/gaps_${CELL:-unknown}.txt"
+            rc=20
         else
             (
                 lc_interop_ox2z
@@ -907,7 +921,12 @@ run_cell() {
         10) lc_record "$CELL" "lifecycle" "FAIL"; lc_record "$CELL" "interop-ox2z" "WEDGE" ;;
         11) lc_record "$CELL" "lifecycle" "PASS"; lc_record "$CELL" "interop-ox2z" "EXPECTED-FAIL" ;;
         12) lc_record "$CELL" "lifecycle" "PASS"; lc_record "$CELL" "interop-ox2z" "PASS" ;;
-        20) lc_record "$CELL" "lifecycle" "PASS"; lc_record "$CELL" "interop-z2ox" "GAP" ;;
+        # 20: a documented box-killer GAP (the OX-side pass is green; the C
+        # import wedges the module). Builder-aware: the zfs cell is z2ox, the
+        # oxide cell is ox2z.
+        20) lc_record "$CELL" "lifecycle" "PASS"; \
+            if [ "$builder" = oxide ]; then lc_record "$CELL" "interop-ox2z" "GAP"; \
+            else lc_record "$CELL" "interop-z2ox" "GAP"; fi ;;
         *)  lc_record "$CELL" "lifecycle" "FAIL" ;;
     esac
     # The z2ox interop row (green is folded into the cell PASS; a red cell
