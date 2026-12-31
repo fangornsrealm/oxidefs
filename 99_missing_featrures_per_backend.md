@@ -656,6 +656,20 @@ the 12/03 green baseline and today), not a G-7 regression.
 > OX-side defect — OX must produce C-acceptable state on export (the
 > ox2z bar).
 >
+> **EXACT FIELD-LEVEL DIFF (via `opool labels`, leg a, C-export vs
+> OX-export):** the mirror's **leaf vdev configs** differ:
+> - C's leaf: `type: file, id: 0, guid: ..., path: ..., **DTL: 386**, create_txg: 4`
+> - OX's leaf: `type: file, id: 0, guid: ..., path: ..., **top_guid: ...**, create_txg: 4`
+>
+> C writes `DTL` (the Device Tree Log object, `ZPOOL_CONFIG_DTL`) on
+> leaf vdevs — C's `vdev_config_generate` (vdev_label.c:98) includes it.
+> OX's leaf has `top_guid` but **no `DTL`**. C's re-import requires the
+> DTL to reconstruct the mirror's block ownership (which leg owns which
+> blocks); without it, C can't open the mirror → "insufficient replicas"
+> / "I/O error". This is the concrete OX-side defect: OX's
+> `vdev_config_generate` must include the DTL field on leaf vdevs (and
+> match C's exact key set) to produce C-acceptable labels.
+>
 > **Why the real cell (lc_single_zfs) PANICS + wedges instead of a clean
 > "I/O error":** the harness cell does more ops (corrupt → import → scrub
 > → add → snapshot → clone → destroy) which produce a larger/different
