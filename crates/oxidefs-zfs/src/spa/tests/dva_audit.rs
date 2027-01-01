@@ -172,6 +172,74 @@ pub(super) fn dva_audit() {
                 );
             }
         }
+        // BOX-SAFE SPACE-MAP DUMP (F-7 2026-12-31): print every metaslab's
+        // ALLOC runs (bytes, absolute) + the per-metaslab all-free state.
+        // Enabled by DVA_AUDIT_SM_DUMP=1 — no C import, no box risk. The
+        // dump is the OX *encoded* map (what OX would write / what a re-import
+        // reads), per metaslab: the surface a C import reconciles.
+        if std::env::var("DVA_AUDIT_SM_DUMP").is_ok() {
+            eprintln!("=== SPACE-MAP DUMP (encoded ALLOC runs per metaslab) ===");
+            for id in 0..space.count() as u64 {
+                let Some(g) = space.get(id) else { continue };
+                let bounds = g.metaslab_bounds();
+                for (m, (ms_start, ms_size, _ms_shift)) in bounds.iter().enumerate() {
+                    match g.encode_map(m, 4096) {
+                        Some((phys, body)) => {
+                            let allocs = alloc_runs_of(&body);
+                            let mut runs = String::new();
+                            for (s, e) in &allocs {
+                                if !runs.is_empty() {
+                                    runs.push_str(" ");
+                                }
+                                runs.push_str(&format!("[{:#x}..{:#x})", s, e));
+                            }
+                            if runs.is_empty() {
+                                runs = "<all-free (no object / empty)>".into();
+                            }
+                            eprintln!(
+                                "  vdev {id} ms{m} (start={ms_start:#x} size={ms_size:#x}): smp_alloc={:#x} smp_length={:#x} ALLOC runs: {runs}",
+                                phys.smp_alloc, phys.smp_length
+                            );
+                        }
+                        None => eprintln!(
+                            "  vdev {id} ms{m} (start={ms_start:#x} size={ms_size:#x}): <all-free, no object>"
+                        ),
+                    }
+                    // RAW decoded entries (the exact unit runs, raw order) —
+                    // the surface C decodes from the on-disk body.
+                    let objs = dsl.top_space_maps();
+                    let objs = objs.iter().find(|(v, _)| *v == id).map(|(_, o)| o.clone()).unwrap_or_default();
+                    if let Some(objid) = objs.get(m).copied().filter(|o| *o != 0) {
+                        let mut mos = Objset::open(
+                            sb.clone(),
+                            arc,
+                            crate::dsl::pool::MOS_OBJSET_ID,
+                            txg,
+                            exec,
+                        )
+                        .expect("MOS");
+                        let bonus = mos.bonus(objid, arc, txg, exec).expect("bonus");
+                        let phys = crate::dmu::spacemap::SpaceMapPhys::from_bytes(&bonus).expect("phys");
+                        let len = phys.smp_length as usize;
+                        let mut body = Vec::with_capacity(len);
+                        let mut blk = 0u64;
+                        while body.len() < len {
+                            body.extend_from_slice(&mos.read(objid, blk, txg, arc, exec).expect("body"));
+                            blk += 1;
+                        }
+                        body.truncate(len);
+                        let mut entries_str = String::new();
+                        for de in crate::dmu::spacemap::decode_entries(&body) {
+                            let crate::dmu::spacemap::DecodedEntry::Data(e) = de else { continue };
+                            if e.run == 0 { continue; }
+                            if !entries_str.is_empty() { entries_str.push_str(" "); }
+                            entries_str.push_str(&format!("[{}o{:#x}+{:#x})", if e.typ == crate::dmu::spacemap::MapType::Alloc {"A"} else {"F"}, e.offset, e.run));
+                        }
+                        eprintln!("    RAW ms{m} obj={objid}: smp_alloc={:#x} smp_length={:#x} entries: {}", phys.smp_alloc, phys.smp_length, entries_str);
+                    }
+                }
+            }
+        }
     } else {
         eprintln!("c_space: None (legacy pool)");
     }
