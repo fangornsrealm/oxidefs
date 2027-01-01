@@ -36,7 +36,7 @@ impl Dnode {
         // — the caller overrides it through [`Self::set_indblkshift`]).
         inner.phys.dn_indblkshift = DN_MAX_INDBLKSHIFT;
         inner.phys.dn_nlevels = 1; // `dnode_sync` raises it as interior lands (C keeps live dnodes at ≥ 1)
-        inner.phys.dn_nblkptr = Self::nblkptr_for_bonus(bonuslen as usize) as u8;
+        inner.phys.dn_nblkptr = Self::nblkptr_for_bonus(bonuslen as usize, bonustype) as u8;
         inner.phys.dn_bonustype = bonustype;
         inner.phys.set_bonuslen(bonuslen);
         inner.phys.dn_checksum = ZioChecksum::Inherit.as_u8();
@@ -96,7 +96,7 @@ impl Dnode {
         }
         inner.phys.dn_type = ot;
         inner.phys.set_dblksz(dblksz);
-        inner.phys.dn_nblkptr = Self::nblkptr_for_bonus(bonuslen as usize) as u8;
+        inner.phys.dn_nblkptr = Self::nblkptr_for_bonus(bonuslen as usize, bonustype) as u8;
         inner.phys.dn_bonustype = bonustype;
         inner.phys.set_bonuslen(bonuslen);
         inner.allocated_txg = txg;
@@ -147,15 +147,27 @@ impl Dnode {
     ///
     /// C locates the bonus at `core(64) + dn_nblkptr * sizeof(blkptr_t)`
     /// (the `DN_BONUS` macro in `include/sys/dnode.h`): the bonus sits
-    /// *after* `dn_nblkptr` top-level blkptrs. K2 anchors the bonus at a
-    /// **fixed** tail offset — after exactly one blkptr ([`DnodePhys::bonus`])
-    /// — so every bonus-holding dnode must serialize with `dn_nblkptr == 1`
-    /// for C to read the bonus bytes at the right offset (any bonus
-    /// `≤ DN_OLD_MAX_BONUSLEN` fits that one-blkptr layout). A bonus-less
-    /// dnode exposes all `DN_MAX_NBLKPTR` top-level slots. Mirrors
-    /// [`Self::tail_nblkptr`].
-    const fn nblkptr_for_bonus(bonuslen: usize) -> usize {
-        if bonuslen > 0 {
+    /// *after* `dn_nblkptr` top-level blkptrs, so `dn_nblkptr` and the bonus
+    /// **share the tail** — more bonus room means fewer top-level blkptrs.
+    ///
+    /// C `dnode_allocate` (`module/zfs/dnode.c`) sets it per bonus *type*:
+    /// ```c
+    /// if (bonustype == DMU_OT_SA)          /* Maximize bonus space for SA */
+    ///     dn->dn_nblkptr = 1;
+    /// else
+    ///     dn->dn_nblkptr = MIN(DN_MAX_NBLKPTR,
+    ///         1 + ((DN_SLOTS_TO_BONUSLEN(dn_slots) - bonuslen) >> SPA_BLKPTRSHIFT));
+    /// ```
+    /// i.e. a **SA** dnode always carries `dn_nblkptr == 1` (the SA bonus can
+    /// be resized up to the full 320 B, so it needs the one-blkptr layout
+    /// from the moment it is allocated — even while its bonus is still 0), and
+    /// any other bonus-holding dnode likewise uses the one-blkptr layout
+    /// (any bonus `≤ DN_OLD_MAX_BONUSLEN` fits after a single blkptr). A
+    /// bonus-less dnode exposes all `DN_MAX_NBLKPTR` top-level slots.
+    ///
+    /// Mirrors [`Self::tail_nblkptr`].
+    const fn nblkptr_for_bonus(bonuslen: usize, bonustype: u8) -> usize {
+        if bonuslen > 0 || bonustype == ot::SA {
             1
         } else {
             DN_MAX_NBLKPTR

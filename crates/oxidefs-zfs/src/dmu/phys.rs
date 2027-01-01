@@ -181,17 +181,53 @@ impl DnodePhys {
 
     // -- bonus (the union's bonus view) ----------------------------------
 
-    /// The bonus buffer (320 bytes at tail offset `sizeof(blkptr_t)`).
+    /// The bonus offset within the tail, in bytes.
+    ///
+    /// C `DN_BONUS` (`include/sys/dnode.h`):
+    /// ```c
+    /// #define DN_BONUS(dnp) \
+    ///     ((void*)((dnp)->dn_bonus_flexible + ((dnp)->dn_nblkptr - 1) * \
+    ///              sizeof (blkptr_t)))
+    /// ```
+    /// The bonus union member `dn_bonus_flexible` starts just after the
+    /// *first* block pointer (offset `sizeof(blkptr_t)` within the tail), and
+    /// is then advanced by `(dn_nblkptr - 1) * sizeof(blkptr_t)` — so the bonus
+    /// sits **after all `dn_nblkptr` top-level block pointers**: offset
+    /// `dn_nblkptr * sizeof(blkptr_t)` within the tail. For a dnode allocated
+    /// to maximize bonus space (`dn_nblkptr == 1`, the case OX uses for every
+    /// bonus-holding dnode and the C `DMU_OT_SA` special case) that is the
+    /// legacy fixed `sizeof(blkptr_t)` offset. A C-written dnode whose
+    /// `dn_nblkptr` was left high (e.g. the pool `spares` / `l2cache`
+    /// `PACKED_NVLIST`, stored with `dn_nblkptr == 3`, bonus at tail `384`)
+    /// puts the bonus later in the tail, past the (holed) extra block pointers.
+    fn bonus_offset(&self) -> usize {
+        // A dnode's `dn_nblkptr` is 1..=DN_MAX_NBLKPTR when live; an
+        // uninitialized / free record reads `dn_nblkptr == 0`, for which the
+        // bonus region is the whole tail (no block pointers) — clamp to a
+        // single block pointer so the offset never underflows to 0 and the
+        // caller still bounds the slice against `tail.len()`.
+        let nblk = (self.dn_nblkptr as usize).max(1).min(DN_MAX_NBLKPTR);
+        nblk * mem::size_of::<BlkPtrRaw>()
+    }
+
+    /// The bonus buffer.
+    ///
+    /// Its length is bounded by the tail remaining after the `dn_nblkptr`
+    /// block pointers (a dnode with more block pointers has less bonus room —
+    /// C `DN_MAX_BONUS_LEN`), so the `dn_nblkptr == 3` case yields a 64-byte
+    /// window instead of the full 320, never an out-of-bounds read.
     #[must_use]
     pub fn bonus(&self) -> &[u8] {
-        let off = mem::size_of::<BlkPtrRaw>();
-        &self.tail[off..off + DN_OLD_MAX_BONUSLEN]
+        let off = self.bonus_offset();
+        let len = self.tail.len().saturating_sub(off);
+        &self.tail[off..off + len]
     }
 
     /// Mutable access to the bonus buffer.
     pub fn bonus_mut(&mut self) -> &mut [u8] {
-        let off = mem::size_of::<BlkPtrRaw>();
-        &mut self.tail[off..off + DN_OLD_MAX_BONUSLEN]
+        let off = self.bonus_offset();
+        let len = self.tail.len().saturating_sub(off);
+        &mut self.tail[off..off + len]
     }
 
     // -- spill (the union's spill view) ----------------------------------
