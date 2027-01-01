@@ -23,7 +23,7 @@ the real gaps.
 | **G-8** | zfs-side `special=`/`log=`/`spare=` need **real block devices** | **environmental** (not an oxide defect — this box has no spare block devices) |
 | **G-9** | `make -C kernel` from cold state no-opsed the nested kbuild | **DONE** (2026-12-30: expansion-time `$(error)` guard in the `all` recipe aborted cold builds before the nested make ran; replaced with a run-time `test -f` check — cold `make -C kernel` now builds clean, rc 0, both gates green) |
 | **F-1** | `opool export` of a C-built multi-top (raidz1) pool → `operation not supported` (z2ox OX-side round-trip regression: **PASS in the 12/03 baseline, FAIL on 12/30; the 12/31 `lc_single_zfs` cell passes the OX round-trip — the failure is pool-specific**) | **OPEN — defect to root-cause + fix** (reproduce via the harness `--cell=lc_raidz1_zfs`; suspected `raidz_io_start`/`draid_io_start` `NotSupported` in the data-commit path, or a mutate-gate misfire. See F-1) |
-| **F-2** | z2ox **C re-import** after OX import→export round-trip panics C (`metaslab_free` → `zfs_range_tree_add_impl` overlap; the box-wedge). Root cause (box-free): 6 MOS blocks ALLOC'd by dnode blkptrs but FREE in the on-disk space maps (obj 802 units 0xe/0x6e/0x77, obj 803 0x99/0xb3, obj 809 0x65) | **INVESTIGATED (2026-12-31)** — `dva_audit` forensic std test + raw on-disk dump committed; OX's own state is self-consistent (pure-OX pool clean) and OX's decode is faithful. Per the working principle (OpenZFS is production code — if it chokes, the *state* is wrong and it's on us to fix it), the next step is a faithful C-only control **including** the cell's corrupt→scrub→add→snapshot→clone→destroy sequence (the scrub/rebuild path is the prime suspect for the dangling state), then fix the op that leaves it. See F-2 |
+| **F-2** | z2ox **C re-import** after OX import→export round-trip panics C (`metaslab_free` → `zfs_range_tree_add_impl` overlap; the box-wedge) | **FIXED by the F-7 fix (2026-12-31, `5e4c01c8`)** — same root cause (OX's uniform metaslab tiling diverging from C's draid boundary rounding). The z2ox d2 round-trip (C build → OX import→read→export → C re-import) now imports as `ONLINE draid2:4d:6c:0s`, box clean. See F-2(b) |
 | **F-3** | lifecycle harness draid1 `add_same_layout_vdev` topology counter matched only `raidz`/`mirror`, not `draid` (status output was **correct** — 2 draid tops shown; the counter got 0) | **FIXED (2026-12-30, harness only)** — counter regex now matches `draid` too. See F-3 |
 | **F-7** | C import of a pure OX-built **draid2 (parity-2)** pool PANICs C (`zfs_range_tree_add_impl` segment overlap, box-wedge) | **FIXED + DECISIVELY PROVEN (2026-12-31, `5e4c01c8`)** — OX never applied C's `vdev_draid_metaslab_init` metaslab-boundary rounding (`groupwidth << ashift`); d1's row divides the metaslab (no-op) so it was clean, d2's row does not so the boundaries diverged and C's relative space-map decode overlapped. Fix: `Geometry::draid_row` rounding, threaded through create/import/decode. Fresh OX d2 now imports into C as `ONLINE` (`draid2:4d:6c:0s`) in **both** directions, box clean. See F-7 |
 
@@ -996,7 +996,23 @@ the 12/03 green baseline and today), not a G-7 regression.
 > flips all 6 z2ox cells at once (the multi-top guard can then be
 > retired).
 
-### F-2(b) — the decisive repro, clean single-top case  *(the box-wedge, verified)*
+### F-2(b) — the z2ox d2 round-trip C re-import wedge  *(the box-wedge)* — **FIXED by the F-7 fix (2026-12-31)**
+
+> **FIXED (2026-12-31):** F-2(b) is the **same root cause as F-7** (OX's
+> uniform metaslab tiling diverging from C's `vdev_draid_metaslab_init`
+> boundary rounding for a parity-2 draid group-width). The F-7 fix
+> (`5e4c01c8`) applies C-aligned boundaries on **both** OX's create and
+> import/export paths, so the z2ox round-trip now produces C-consistent
+> state. **Decisive box-risky proof:** C builds `c_s2` (d2) → OX import (rc
+> 0) → OX read (rc 0) → OX export (rc 0) → **C re-import now PASSES**
+> (`ONLINE draid2:4d:6c:0s`, no known data errors), exports clean, box
+> returns to `refcnt 0` + no D-state. Before the fix this wedged the box.
+> The z2ox multi-top guard and the d2/d3 ox2z box-wedging guard can now be
+> lifted (task #23). Evidence: `scratch/evidence/f7_20261231/F2b_FIXED_20261231.txt`
+> + `verify_rt_c2/` (the round-tripped pool).
+>
+> **SUPERSEDED detail below (the original repro + investigation — kept for the
+> audit trail).**
 
 > **draid2 (single-top, 6-leg parity-2, NO added top)** is the cleanest
 > repro: OX import (rc=0) → read (rc=0) → export (rc=0) → **C re-import
