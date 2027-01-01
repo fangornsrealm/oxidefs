@@ -107,6 +107,19 @@ impl DslPool {
         if let Some(algo) = self.dataset_compression_policy(dsobj) {
             self.arc.set_dataset_compress(dsobj, algo);
         }
+        // G-10 (checksum side): register the dataset's **explicit**
+        // `checksum` policy on the shared ARC so the write path
+        // (`arc_write_replicas`) stamps its data blocks with it (C
+        // `dmu_write_policy` / `os->os_checksum`, set from `ds_checksum` at
+        // objset open, `dmu_objset.c:191`). Only an explicit algorithm
+        // (`fletcher4`, `sha256`, `sha512`, `edonr`, `skein`, `blake3`,
+        // `fletcher2`, `off`) is registered; `on` / `inherit` are left
+        // unregistered (→ the write path's pool-default fletcher4 fallback =
+        // the pre-G-10 behavior), so an unconfigured dataset is
+        // byte-for-byte unchanged.
+        if let Some(algo) = self.dataset_checksum_policy(dsobj) {
+            self.arc.set_dataset_checksum(dsobj, algo);
+        }
         Zfs::mount_c(
             self.arc.clone(),
             self.exec.clone(),
@@ -142,6 +155,34 @@ impl DslPool {
             "off" => Z::Off,
             _ => return None,
         })
+    }
+
+    /// The dataset's **explicit** checksum policy (G-10, checksum side):
+    /// resolve its `checksum` property to a concrete [`ZioChecksum`] the
+    /// write path must stamp its data blocks with. Returns `None` for `on` /
+    /// `inherit` (the pool default — kept unregistered so the write path's
+    /// pool-default fletcher4 fallback applies, byte-for-byte the pre-G-10
+    /// behavior) or an unrecognized value. The data-plane user-selectable
+    /// algorithms (`fletcher2`, `fletcher4`, `sha256`, `sha512`, `skein`,
+    /// `edonr`, `blake3`, `off`) resolve to their [`ZioChecksum`] (C
+    /// `zio_checksum_select`; the read/verify pipeline in `arc/cksum.rs`
+    /// implements all of them).
+    #[must_use]
+    fn dataset_checksum_policy(&self, dsobj: u64) -> Option<crate::chksum::ZioChecksum> {
+        let ds = self.datasets.get(&dsobj)?;
+        let value = match ds.props.get("checksum") {
+            Ok(crate::dsl::prop::DslPropValue::Str(s)) => s,
+            _ => return None,
+        };
+        let algo = crate::chksum::ZioChecksum::from_name(&value)?;
+        // `on` / `inherit` are resolution markers, not concrete algorithms:
+        // leave them unregistered so the write path applies the pool default
+        // (fletcher4), byte-for-byte the pre-G-10 behavior for an
+        // unconfigured dataset.
+        if matches!(algo, crate::chksum::ZioChecksum::On | crate::chksum::ZioChecksum::Inherit) {
+            return None;
+        }
+        Some(algo)
     }
 
     /// Adopt the superblock a [`Zfs`] engine closed over this dataset's data

@@ -183,7 +183,16 @@ pub(crate) fn arc_write_replicas(
         };
         bp.lsize = lsize;
         bp.psize = psize;
-        bp.checksum = ZioChecksum::Fletcher4.as_u8();
+        // G-10 (checksum side): stamp the dataset's resolved `checksum`
+        // property (registered on the shared ARC keyed by data-objset — C
+        // `dmu_write_policy` / `os->os_checksum`, set from `ds_checksum` at
+        // objset open). `None` = no explicit policy → the pool default
+        // (C `dmu_objset.c:648`, `ZIO_CHECKSUM_FLETCHER_4`), so an
+        // unregistered dataset is byte-for-byte the pre-G-10 fletcher4.
+        let checksum = arc
+            .dataset_checksum(zb.objset)
+            .unwrap_or(ZioChecksum::Fletcher4);
+        bp.checksum = checksum.as_u8();
         bp.compress = effective.as_u8();
         bp.type_ = type_;
         bp.level = level;

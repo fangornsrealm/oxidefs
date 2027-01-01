@@ -138,6 +138,86 @@ fn no_compression_policy_keeps_the_block_uncompressed() {
 }
 
 #[test]
+fn dataset_checksum_policy_stamps_the_block() {
+    // G-10 (checksum side): a dataset's explicit `checksum=sha256` policy
+    // (registered on the shared ARC, keyed by its data-objset) makes the
+    // write path stamp a non-MOS data block's blkptr with `sha256` (C
+    // `dmu_write_policy` / `os->os_checksum`, set from `ds_checksum` at
+    // objset open). The blkptr carries the algorithm and the matching 256-bit
+    // digest; a fresh ARC reads the exact bytes back under that checksum.
+    use crate::chksum::{sha256_compute, ZioChecksum};
+    const CK_OS: u64 = 203; // non-MOS
+    let dn = Dnode::new(CK_OS, OBJ, DBLKSZ);
+    dn.allocate(TXG, ot::PLAIN_FILE_CONTENTS, DBLKSZ, ot::NONE, 0).unwrap();
+    let (mut sb, arc, rec) = pool();
+    arc.set_dataset_checksum(CK_OS, ZioChecksum::Sha256);
+    let data: Vec<u8> = (0..DBLKSZ as usize).map(|i| (i % 251) as u8).collect();
+    dn.alloc_block(0, 0).unwrap();
+    let bp = dn
+        .sync_block(0, 0, &data, &mut sb, &arc, TXG, &rec)
+        .unwrap();
+    assert_eq!(
+        bp.checksum,
+        ZioChecksum::Sha256.as_u8(),
+        "the blkptr is stamped with the dataset's checksum (sha256), not the fletcher4 default"
+    );
+    // The digest is the sha256 of the stored (uncompressed) data.
+    assert_eq!(
+        bp.cksum.as_words(),
+        sha256_compute(&data).as_words(),
+        "the blkptr digest is the sha256 of the block data"
+    );
+
+    // Persists through the dnode serialization.
+    let mut dirty = AvlTree::new(oxidefs_arena::u64_pair_compare);
+    let _ = dirty.insert((0, 0), ());
+    dn.dnode_sync(&dirty, &mut sb, &arc, TXG, &rec).unwrap();
+    let tail = dn.phys().blkptr(0);
+    assert_eq!(
+        tail.checksum,
+        ZioChecksum::Sha256.as_u8(),
+        "the persisted blkptr keeps the sha256 checksum"
+    );
+
+    // A fresh ARC (cache miss → device I/O) reads the exact bytes back,
+    // verifying the sha256 digest (the checksum transform covers the block).
+    let arc2 = ArcCache::new(1 << 20);
+    assert_eq!(
+        arc2.read(dn.bookmark(0, 0), &tail, TXG, &rec).unwrap(),
+        data,
+        "the sha256-checked block reads back as the exact original bytes"
+    );
+}
+
+#[test]
+fn no_checksum_policy_keeps_the_fletcher4_default() {
+    // G-10 (checksum side) negative: a non-MOS block with NO registered
+    // checksum policy keeps the pool default — fletcher4 — so an
+    // unconfigured dataset is byte-for-byte the pre-G-10 behavior.
+    use crate::chksum::{fletcher4_compute, ZioChecksum};
+    const PLAIN_OS: u64 = 204; // non-MOS
+    let dn = Dnode::new(PLAIN_OS, OBJ, DBLKSZ);
+    dn.allocate(TXG, ot::PLAIN_FILE_CONTENTS, DBLKSZ, ot::NONE, 0)
+        .unwrap();
+    let (mut sb, arc, rec) = pool();
+    let data: Vec<u8> = vec![0xEEu8; DBLKSZ as usize];
+    dn.alloc_block(0, 0).unwrap();
+    let bp = dn
+        .sync_block(0, 0, &data, &mut sb, &arc, TXG, &rec)
+        .unwrap();
+    assert_eq!(
+        bp.checksum,
+        ZioChecksum::Fletcher4.as_u8(),
+        "no policy → the pool default fletcher4"
+    );
+    assert_eq!(
+        bp.cksum.as_words(),
+        fletcher4_compute(&data).as_words(),
+        "the blkptr digest is the fletcher4 of the block data"
+    );
+}
+
+#[test]
 fn sync_one_level_serializes_top_blkptrs() {
     let dn = Dnode::new(OS, OBJ, 4096);
     dn.allocate(TXG, ot::PLAIN_FILE_CONTENTS, DBLKSZ, ot::NONE, 0)

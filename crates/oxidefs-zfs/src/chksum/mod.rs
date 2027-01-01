@@ -478,6 +478,38 @@ impl ZioChecksum {
         )
     }
 
+    /// Resolve an OpenZFS `checksum` property value (the user-facing name —
+    /// the `zfs set checksum=<name>` / `zpool create -O checksum=<name>`
+    /// value) to a concrete [`ZioChecksum`]. Mirrors
+    /// [`crate::compress::ZioCompress::from_name`].
+    ///
+    /// Only the **data-plane** user-selectable algorithms resolve (the ones
+    /// `arc_cksum_compute`/`verify` implement and C `zio_checksum_select`
+    /// accepts for a dataset). `inherit` / `on` (resolution markers), the
+    /// internal ZIL / label / gang-header / noparity checksums (C `zfs set`
+    /// rejects these as dataset options — the allowed set is
+    /// `on|off|fletcher2|fletcher4|sha256|sha512|skein|edonr|blake3`), and
+    /// `off` resolve to their own value (explicit `off` = no checksum).
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        let c = name
+            .trim()
+            .to_ascii_lowercase();
+        match c.as_str() {
+            "inherit" => Some(Self::Inherit),
+            "on" => Some(Self::On),
+            "off" => Some(Self::Off),
+            "fletcher2" => Some(Self::Fletcher2),
+            "fletcher4" => Some(Self::Fletcher4),
+            "sha256" => Some(Self::Sha256),
+            "sha512" => Some(Self::Sha512),
+            "skein" => Some(Self::Skein),
+            "edonr" => Some(Self::Edonr),
+            "blake3" => Some(Self::Blake3),
+            _ => None,
+        }
+    }
+
     /// The OpenZFS name for this checksum (the `zio_checksum_strings` table).
     #[must_use]
     pub const fn name(self) -> &'static str {

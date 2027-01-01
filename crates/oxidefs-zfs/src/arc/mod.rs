@@ -332,6 +332,19 @@ struct ArcInner {
     /// behavior (non-MOS stays uncompressed) — so registering only an
     /// explicit algorithm is opt-in and the default is unchanged.
     dataset_compress: BTreeMap<u64, ZioCompress>,
+    /// The registered per-dataset **checksum** policy, keyed by the dataset's
+    /// data-objset id (`zb_objset`): `dsobj → resolved [`ZioChecksum`].
+    ///
+    /// G-10 (checksum side): the write path (`dnode::sync_block` →
+    /// `arc_write_replicas`) stamps a dataset's data blocks with the
+    /// dataset's resolved `checksum` property (C `dmu_write_policy` /
+    /// `os->os_checksum`, set from the dataset's `ds_checksum` at objset
+    /// open, `dmu_objset.c:191`). A `None` lookup means "no explicit
+    /// policy" — the write path falls back to the pool default
+    /// ([`ZioChecksum::Fletcher4`], C `dmu_objset.c:648`), so registering
+    /// only an explicit algorithm is opt-in and an unregistered dataset is
+    /// byte-for-byte unchanged (the pre-G-10 hardcoded fletcher4).
+    dataset_checksum: BTreeMap<u64, ZioChecksum>,
 }
 
 impl ArcInner {
@@ -406,6 +419,7 @@ impl ArcCache {
                 cksum_salt: [0u8; 32],
                 crypt_keys: BTreeMap::new(),
                 dataset_compress: BTreeMap::new(),
+                dataset_checksum: BTreeMap::new(),
             })),
         }
     }
@@ -482,6 +496,24 @@ impl ArcCache {
     #[must_use]
     pub fn dataset_compress(&self, dsobj: u64) -> Option<ZioCompress> {
         self.inner.lock().dataset_compress.get(&dsobj).copied()
+    }
+
+    /// Register the dataset `dsobj`'s (data-objset) **checksum** policy
+    /// (G-10, checksum side): the resolved algorithm the write path must
+    /// stamp this dataset's non-MOS data blocks with (C `dmu_write_policy` /
+    /// `os->os_checksum`, set from the dataset's `ds_checksum` at objset
+    /// open). Mirrors [`Self::set_dataset_compress`].
+    pub fn set_dataset_checksum(&self, dsobj: u64, checksum: ZioChecksum) {
+        self.inner.lock().dataset_checksum.insert(dsobj, checksum);
+    }
+
+    /// The dataset `dsobj`'s registered checksum policy, if any (G-10,
+    /// checksum side). `None` means "no explicit policy" — the write path
+    /// falls back to the pool default ([`ZioChecksum::Fletcher4`]), so an
+    /// unregistered dataset is byte-for-byte unchanged.
+    #[must_use]
+    pub fn dataset_checksum(&self, dsobj: u64) -> Option<ZioChecksum> {
+        self.inner.lock().dataset_checksum.get(&dsobj).copied()
     }
 
     /// The current cache size in bytes (C `arc_size`).
