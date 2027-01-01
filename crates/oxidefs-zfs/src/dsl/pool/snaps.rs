@@ -147,6 +147,22 @@ impl DslPool {
         let dsobj = self.mos_next_object();
         let guid = self.next_guid();
         let mut snap = DslDataset::new(dsobj, snap_name.to_string(), 0, txg, guid);
+        // C `dsl_dataset.c:1758,1775` (the SNAPSHOT path): the snapshot's
+        // `ds_creation_txg = crtxg` where `crtxg = (snapname=="$ORIGIN") ? 1
+        // : tx->tx_txg` — the slot stored **RAW**, NOT through the
+        // `TXG_INITIAL -> 1` remap (that remap is the *initial-create* path
+        // only, `dsl_dataset.c:1209`). The shared `DslDataset::new` ctor
+        // applies `ondisk_txg` to every dataset; a snapshot whose slot lands
+        // on `TXG_INITIAL` (4) would be remapped to 1 and ordered BELOW an
+        // earlier snapshot (slot 2), inverting the chain and breaking
+        // `dsl_dataset_is_before` (F-8). Store the slot raw here, exactly as
+        // the sibling `snapshot_new` (`crtxg`) and C do. The zfsfs COW birth
+        // gate reads its own `snap_txg` counter (independent of this record
+        // field), so this only affects the snapshot-creation ordering.
+        {
+            let tag = snap_name.rsplit_once('@').map(|(_, t)| t).unwrap_or(snap_name);
+            snap.ds.ds_creation_txg = if tag == "$ORIGIN" { 1 } else { txg.to_u64() };
+        }
         snap.dd.dd_parent_obj = head_dsobj;
         snap.ds.ds_prev_snap_obj = prev_snap_obj;
         snap.ds.ds_prev_snap_txg = prev_snap_txg;
