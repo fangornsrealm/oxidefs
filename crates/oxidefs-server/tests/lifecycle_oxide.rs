@@ -287,6 +287,80 @@ fn oxide_draid3_lifecycle() {
     run_vdev_lifecycle("draid3", "lc_draid3");
 }
 
+/// ── The encryption dataset lifecycle (the `encryption=` cell) ────────────
+///
+/// A single-vdev pool + an **encrypted** dataset (`create_dataset_crypt`,
+/// `encryption=aes-256-gcm`) → data plane round-trip **with the root key**
+/// → snapshot → export → import → the data survives, still key-gated. The
+/// requirements bar: "the same is true for every ... encryption algorithm"
+/// (one algorithm here for now; `aes-128`/`aes-256`/`aes-512` + the other
+/// ciphers follow the same path).
+#[test]
+fn oxide_encrypted_dataset_lifecycle() {
+    use oxidefs_server::engine::ZioCrypt;
+
+    let root = make_root("crypt", 1);
+    let name = "lc_crypt";
+    let ds = format!("{name}/secret");
+    let root_key: [u8; 32] = [0x5a; 32];
+
+    // 1. single pool.
+    let _pool = oxidefs_server::spa_engine::SpaPool::create(&root.dir, name, &root.legs[..1])
+        .expect("create single pool");
+    drop(_pool);
+
+    // 2. encrypted dataset (the `zfs create -o encryption=aes-256-gcm` path).
+    let mut pool = oxidefs_server::spa_engine::SpaPool::open(&root.dir, name).expect("open");
+    pool.spa
+        .create_dataset_crypt("secret", ZioCrypt::Aes256Gcm, &root_key, &RealTime)
+        .expect("create_dataset_crypt secret");
+    pool.sync().expect("sync after create_dataset_crypt");
+    drop(pool);
+
+    // 3. key gating: no key / wrong key are refused (the C `source key must
+    //    be loaded` bar).
+    let nokey = oxidefs_server::engine::zpl_mount_in_pool_keyed(&root.dir, &ds, TXG, None::<&[u8]>);
+    assert!(nokey.is_err(), "no root key → refused");
+    let wrongkey = oxidefs_server::engine::zpl_mount_in_pool_keyed(&root.dir, &ds, TXG, Some(&[0xab; 32]));
+    assert!(wrongkey.is_err(), "a wrong root key → refused");
+
+    // 4. data plane WITH the key: write + read back byte-identical (the data
+    //    is encrypted at rest; the key delivers it).
+    let mut root_z = oxidefs_server::engine::zpl_mount_in_pool_keyed(&root.dir, &ds, TXG, Some(&root_key)).expect("mount with the key");
+    let r_zoid = root_z.root();
+    let zoid = root_z.create(r_zoid, b"file", TXG, NOW, 0, 0, 0o644).expect("create file");
+    let payload = file_a();
+    root_z.write(zoid, 0, &payload, TXG, NOW).expect("write file");
+    let read = root_z.read(zoid, 0, payload.len() as u64, TXG).expect("read file");
+    assert_eq!(read, payload, "encrypted dataset: data round-trips byte-identical");
+    let commit = root_z.commit();
+    if let Err(e) = commit {
+        panic!("commit after encrypted write: {e:?}");
+    }
+
+    // 5. snapshot (the encrypted dataset's snapshot inherits the key).
+    let mut pool = oxidefs_server::spa_engine::SpaPool::open(&root.dir, name).expect("open");
+    pool.spa.snapshot("secret", "snap1", &RealTime).expect("snapshot secret@snap1");
+    pool.sync().expect("sync after snapshot");
+    drop(pool);
+
+    // 6. export + import (the round-trip).
+    let mut pool = oxidefs_server::spa_engine::SpaPool::open(&root.dir, name).expect("open");
+    pool.export(false).expect("export");
+    drop(pool);
+    let _ = oxidefs_server::spa_engine::SpaPool::open(&root.dir, name).expect("import");
+
+    // 7. the data SURVIVES the export/import round-trip, still key-gated.
+    let nokey2 = oxidefs_server::engine::zpl_mount_in_pool_keyed(&root.dir, &ds, TXG, None::<&[u8]>);
+    assert!(nokey2.is_err(), "still key-gated after the round-trip");
+    let z2 = oxidefs_server::engine::zpl_mount_in_pool_keyed(&root.dir, &ds, TXG, Some(&root_key)).expect("remount with the key");
+    let zoid2 = z2
+        .lookup(z2.root(), b"file", TXG)
+        .expect("lookup the file after the round-trip");
+    let read2 = z2.read(zoid2, 0, payload.len() as u64, TXG).expect("read after round-trip");
+    assert_eq!(read2, payload, "encrypted dataset: data intact after export→import");
+}
+
 /// ── F-1 sharpening (2026-12-31, in-process, no box) ─────────────────────
 ///
 /// The F-1 "operation not supported" on `opool export` is **not**
