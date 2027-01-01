@@ -319,18 +319,14 @@ lc_op_create_pool() {
     #           `DMU_POOL_SPARES`), `status` renders the `spares:` section
     #           (AVAIL), and `opool replace <pool> <old> <spare>` activates
     #           it (the "spare in", C `spa_spare_activate`) — verified.
-    #   zfs   — C's `spare=` create path requires a REAL block device
-    #           (`/dev/...`): `vdev_path_to_dev` refuses a regular file for
-    #           the spare leg (a data leg, by contrast, has a file fallback
-    #           and works). This host's spare would be a loop device and
-    #           `losetup` needs a free loop node + privileges it does not
-    #           have here, so the C cell cannot build the pool — a real
-    #           host limitation, not an engine gap. Recorded as a gap on
-    #           the first op; the cell's remaining ops SKIP.
-    if [ "$LC_VDEV" = spare ] && [ "$BACKEND" = zfs ]; then
-        lc_gap_set "zfs-hot-spare-needs-real-block-device"
-        return 0
-    fi
+    #   zfs   — C builds the mirror+spare pool from the file legs via the
+    #           POSITIONAL `spare <dev>` form (below): `zpool create …
+    #           mirror a b spare c` → spare leg `AVAIL`, verified box-safe
+    #           (refcnt 0). The historical G-8 "needs a real block device"
+    #           note was a misreading of the `spare=<dev>` KEYWORD form,
+    #           which does refuse a regular file; the positional form does
+    #           not, so both backends build the identical topology. The old
+    #           `zfs-hot-spare-needs-real-block-device` skip is removed.
     local spec=()
     case "$LC_VDEV" in
         single) spec=("${DEVS[0]}") ;;
@@ -351,18 +347,28 @@ lc_op_create_pool() {
         draid2) spec=(draid2 "${DEVS[0]}" "${DEVS[1]}" "${DEVS[2]}" "${DEVS[3]}" "${DEVS[4]}" "${DEVS[5]}") ;;
         draid3) spec=(draid3 "${DEVS[0]}" "${DEVS[1]}" "${DEVS[2]}" "${DEVS[3]}" "${DEVS[4]}" "${DEVS[5]}") ;;
         # Hot-spare cell: a mirror of the first two legs + a third spare
-        # device (C `zpool create tank mirror a b spare=c`).
-        spare) spec=(mirror "${DEVS[0]}" "${DEVS[1]}" spare="${DEVS[2]}") ;;
+        # device (C `zpool create tank mirror a b spare c`).
+        #
+        # The **positional** `spare <dev>` form, not the `spare=<dev>`
+        # keyword form: C's keyword path (`vdev_path_to_dev`, zpool.c) only
+        # resolves a block device (`/dev/...` or a shorthand), so it refuses
+        # a regular file for the add-on leg — the historical G-8 "needs a
+        # real block device" note was a misreading of *that* form. The
+        # positional form takes the file vdev (verified: `zpool create …
+        # mirror a b spare c` → spare leg `AVAIL`, box refcnt 0). OX and C
+        # then build the identical mirror+spare topology from file legs.
+        spare) spec=(mirror "${DEVS[0]}" "${DEVS[1]}" spare "${DEVS[2]}") ;;
         # A mirror of the first two legs + a special vdev (C `zpool create
-        # tank mirror a b special=<dev>` — the special top is a
+        # tank mirror a b special <dev>` — the special top is a
         # metadata allocation-class device, C `make_leaf_vdev` with
-        # `is_special`, `alloc_bias = special`).
-        special) spec=(mirror "${DEVS[0]}" "${DEVS[1]}" special="${DEVS[2]}") ;;
+        # `is_special`, `alloc_bias = special`). Positional form for the
+        # same file-leg reason as `spare` above.
+        special) spec=(mirror "${DEVS[0]}" "${DEVS[1]}" special "${DEVS[2]}") ;;
         # A mirror of the first two legs + a log (SLOG) vdev (C `zpool
-        # create tank mirror a b log=<dev>` — the log top is a ZIL
+        # create tank mirror a b log <dev>` — the log top is a ZIL
         # allocation-class device, C `make_leaf_vdev` with `is_log`,
-        # `alloc_bias = log`).
-        log) spec=(mirror "${DEVS[0]}" "${DEVS[1]}" log="${DEVS[2]}") ;;
+        # `alloc_bias = log`). Positional form (same as `spare`).
+        log) spec=(mirror "${DEVS[0]}" "${DEVS[1]}" log "${DEVS[2]}") ;;
         # A cache (L2ARC) vdev is NOT a create option in C (C `zpool create`
         # has no `cache=` form) — the mirror is created first, then the
         # cache device is added with `zpool add <pool> cache <dev>` (C
