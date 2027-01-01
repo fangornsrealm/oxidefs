@@ -81,3 +81,44 @@ fn oxide_imports_c_built_fixtures() {
         panic!("{msg}");
     }
 }
+
+/// F-1 repro (box-safe, in-process, no C-kernel re-import): OX imports a
+/// C-built **multi-top** pool (≥2 tops) and then `export`s it (the F-1
+/// failing step — the data-commit / `assemble_data_root` single-chain
+/// capacity + per-top metaslab sync). Driven by `CFIX_EXPORT=<dir>:<name>`;
+/// reports the exact error so the fix can be verified against it.
+#[test]
+fn oxide_exports_c_built_multi_top() {
+    let Some(spec) = std::env::var("CFIX_EXPORT").ok() else {
+        eprintln!("SKIP: CFIX_EXPORT not set");
+        return;
+    };
+    let Some((dir, name)) = spec.split_once(':') else {
+        eprintln!("SKIP: malformed CFIX_EXPORT '{spec}'");
+        return;
+    };
+    let dir = Path::new(dir);
+    let legs: Vec<PathBuf> = std::fs::read_dir(dir)
+        .expect("read the fixture dir")
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|ext| ext == "img"))
+        .collect();
+    let root = std::env::temp_dir().join(format!("cfixx-root-{}-{}", std::process::id(), name));
+    std::fs::create_dir_all(&root).expect("create the registry root");
+
+    let mut pool = match oxidefs_server::spa_engine::SpaPool::import(&root, Some(name), &legs, false, None) {
+        Ok(p) => {
+            eprintln!("OK:  OX imported the C-built multi-top fixture '{name}' ({} legs) ONLINE", legs.len());
+            p
+        }
+        Err(e) => {
+            eprintln!("FAIL: OX failed to IMPORT the multi-top fixture '{name}': {e:?}");
+            return;
+        }
+    };
+    match pool.export(false) {
+        Ok(()) => eprintln!("OK:  OX exported the C-built multi-top fixture '{name}' (F-1 GREEN)"),
+        Err(e) => eprintln!("FAIL: OX failed to EXPORT the multi-top fixture '{name}' (F-1): {e:?}"),
+    }
+}
