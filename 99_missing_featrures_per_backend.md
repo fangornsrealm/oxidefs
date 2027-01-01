@@ -1124,14 +1124,28 @@ the 12/03 green baseline and today), not a G-7 regression.
 >
 > i.e. `@s1` (created **first**) carries slot **2**, `@s2` (created
 > **second**) slot **1**. So C would refuse it too — the *check* is
-> correct (C-parity); the **ordering** is the defect. The snapshot slot
-> comes from the head's zfsfs `next_txg` counter
-> (`crates/oxidefs-zfs/src/zfsfs/fs.rs:371` `next_txg_slot`, fed by
-> `crates/oxidefs-server/src/engine/datasets.rs:915`
-> `snapshot_slot` → `zfs.snapshot_txg()`), which does not order the two
-> same-head snapshots monotonically (the first snapshot's persisted counter
-> state does not survive to the second — a `zpl_mount`/`close` per snapshot,
-> and the exact persist/re-read inversion is not yet traced end-to-end).
+> correct (C-parity); the **ordering** is the defect.
+>
+> **CORRECTED (2026-12-31, deeper probe):** the slot **counter is
+> monotonic and fine** — `snapshot_slot` returns s1→**slot 2**, s2→**slot
+> 4** (probed at `crates/oxidefs-server/src/engine/datasets.rs:915`
+> `snapshot_slot`; the counter at `crates/oxidefs-zfs/src/zfsfs/fs.rs:371`
+> `next_txg_slot` advances correctly: 1→2→3→4). The defect is **not** the
+> counter: it is that the **allocated slot is not what ends up in the
+> snapshot's stored / readback `ds_creation_txg`** — s2's allocated slot is
+> 4, but its readback at the send is 1. Two suspects (not yet resolved):
+> (a) `DslPool::snapshot`'s OLD vs NEW layout path — `snapshot_old`
+> (`crates/oxidefs-zfs/src/dsl/pool/snaps.rs:138`) does NOT set
+> `snap.ds.ds_creation_txg` (only `DslDataset::new(...txg...)`'s
+> `creation_txg` default + the chain fields), while `snapshot_new`
+> (`snaps.rs:193`) sets it to `crtxg` — if the OLD path is taken, the
+> record's `ds_creation_txg` is left at `DslDataset::new`'s default (which
+> may be the fallback `txg`, not the allocated slot); (b) the `dataset_by_name`
+> readback at send (`datasets.rs:382-401`) reading a stale/disk copy rather
+> than the in-memory record. **Fix direction:** ensure the snapshot's stored
+> `ds_creation_txg` is the allocated (monotonic) slot on BOTH layout paths,
+> and that the send's anchor check reads the in-memory value. Verify:
+> `snapshot_source_anchor_gates` (the s1→s2 delta send) passes.
 >
 > **Why this is a real C-parity gap, not a test bug:** in C each `zfs
 > snapshot` runs in its own (later) txg, so `s1.ds_creation_txg <
