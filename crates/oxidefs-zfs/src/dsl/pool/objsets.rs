@@ -96,6 +96,17 @@ impl DslPool {
         // `Objset` is discarded — `Zfs::mount_c` opens its own over the
         // same sb, and the registry is what the write path keys off).
         self.open_dataset_objset(dsobj, txg)?;
+        // G-10: register the dataset's **explicit** `compression` policy on
+        // the shared ARC so the write path (`dnode::sync_block`) compresses
+        // its data blocks with it (C `dmu_write_policy` / `os->os_compress`,
+        // set from the dataset's `ds_compress` at objset open). Only an
+        // explicit algorithm (`lz4`, `gzip*`, `off`) is registered; the
+        // Klara `on`/`inherit` default is left unregistered (→ the write
+        // path's `Off` fallback = the pre-G-10 behavior), so an unconfigured
+        // dataset is byte-for-byte unchanged.
+        if let Some(algo) = self.dataset_compression_policy(dsobj) {
+            self.arc.set_dataset_compress(dsobj, algo);
+        }
         Zfs::mount_c(
             self.arc.clone(),
             self.exec.clone(),
@@ -103,6 +114,34 @@ impl DslPool {
             dsobj,
             txg,
         )
+    }
+
+    /// The dataset's **explicit** compression policy (G-10): resolve its
+    /// `compression` property to a concrete [`ZioCompress`] the write path
+    /// must use. Returns `None` for the `on` / `inherit` (the Klara default)
+    /// or an unrecognized value — those keep the pre-G-10 behavior (a
+    /// non-MOS block stays uncompressed). An explicit `off` is `Some(Off)`
+    /// (equivalent to the fallback, but explicit).
+    #[must_use]
+    fn dataset_compression_policy(&self, dsobj: u64) -> Option<crate::compress::ZioCompress> {
+        let ds = self.datasets.get(&dsobj)?;
+        let value = match ds.props.get("compression") {
+            Ok(crate::dsl::prop::DslPropValue::Str(s)) => s,
+            _ => return None,
+        };
+        use crate::compress::ZioCompress as Z;
+        // Only **lz4** has a real write transform in this build (`arc_write
+        // _replicas` compresses `ZioCompress::Lz4` and stores as-is for every
+        // other value), so an explicit `lz4` is the one that changes the
+        // on-disk bytes; `off` is explicit (equivalent to the fallback).
+        // `on` / `inherit` (the Klara default) and the not-yet-transformed
+        // algorithms (gzip / zle) are left unregistered → the write path's
+        // `Off` fallback (byte-for-byte the pre-G-10 behavior).
+        Some(match value.as_str() {
+            "lz4" => Z::Lz4,
+            "off" => Z::Off,
+            _ => return None,
+        })
     }
 
     /// Adopt the superblock a [`Zfs`] engine closed over this dataset's data

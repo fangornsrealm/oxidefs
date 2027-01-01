@@ -72,6 +72,72 @@ fn encrypted_block_reads_back_under_the_persisted_blkptr() {
 }
 
 #[test]
+fn dataset_compression_policy_compresses_the_block() {
+    // G-10: a dataset's explicit `compression=lz4` policy (registered on the
+    // shared ARC, keyed by its data-objset) makes the write path compress a
+    // non-MOS data block (C `dmu_write_policy` / `os->os_compress`). A block
+    // that actually compresses stores `psize < lsize` and the blkptr is
+    // marked `Lz4`; a fresh ARC reads the exact bytes back (the ZIO read
+    // pipeline decompresses from the blkptr's `compress` field).
+    use crate::compress::ZioCompress;
+    const COMP_OS: u64 = 201; // non-MOS
+    let dn = Dnode::new(COMP_OS, OBJ, DBLKSZ);
+    dn.allocate(TXG, ot::PLAIN_FILE_CONTENTS, DBLKSZ, ot::NONE, 0)
+        .unwrap();
+    let (mut sb, arc, rec) = pool();
+    arc.set_dataset_compress(COMP_OS, ZioCompress::Lz4);
+    // A 4 KiB block of one repeated byte — maximally LZ4-compressible.
+    let data: Vec<u8> = vec![0xABu8; DBLKSZ as usize];
+    dn.alloc_block(0, 0).unwrap();
+    let bp = dn
+        .sync_block(0, 0, &data, &mut sb, &arc, TXG, &rec)
+        .unwrap();
+    assert_eq!(bp.compress, ZioCompress::Lz4.as_u8(), "the blkptr is marked lz4");
+    assert_eq!(bp.lsize, DBLKSZ, "the logical size is the block size");
+    assert!(
+        bp.psize < DBLKSZ,
+        "the stored (compressed) size is smaller than the logical: psize={}",
+        bp.psize
+    );
+
+    let mut dirty = AvlTree::new(oxidefs_arena::u64_pair_compare);
+    let _ = dirty.insert((0, 0), ());
+    dn.dnode_sync(&dirty, &mut sb, &arc, TXG, &rec).unwrap();
+    let tail = dn.phys().blkptr(0);
+    assert_eq!(tail.compress, ZioCompress::Lz4.as_u8(), "persisted blkptr stays lz4");
+    assert!(tail.psize < DBLKSZ, "the persisted psize is the compressed size");
+
+    // A fresh ARC (cache miss → device I/O) reads the exact plaintext back.
+    let arc2 = ArcCache::new(1 << 20);
+    assert_eq!(
+        arc2.read(dn.bookmark(0, 0), &tail, TXG, &rec).unwrap(),
+        data,
+        "the compressed block decompresses to the exact original bytes"
+    );
+}
+
+#[test]
+fn no_compression_policy_keeps_the_block_uncompressed() {
+    // G-10 negative: a non-MOS block with NO registered compression policy
+    // keeps the pre-G-10 behavior — stored uncompressed at `lsize` (the
+    // `Off` fallback in `sync_block`), so an unconfigured dataset is
+    // byte-for-byte unchanged.
+    use crate::compress::ZioCompress;
+    const PLAIN_OS: u64 = 202; // non-MOS
+    let dn = Dnode::new(PLAIN_OS, OBJ, DBLKSZ);
+    dn.allocate(TXG, ot::PLAIN_FILE_CONTENTS, DBLKSZ, ot::NONE, 0)
+        .unwrap();
+    let (mut sb, arc, rec) = pool();
+    let data: Vec<u8> = vec![0xCDu8; DBLKSZ as usize];
+    dn.alloc_block(0, 0).unwrap();
+    let bp = dn
+        .sync_block(0, 0, &data, &mut sb, &arc, TXG, &rec)
+        .unwrap();
+    assert_eq!(bp.compress, ZioCompress::Off.as_u8(), "no policy → stored off");
+    assert_eq!(bp.psize, DBLKSZ, "stored uncompressed at the logical size");
+}
+
+#[test]
 fn sync_one_level_serializes_top_blkptrs() {
     let dn = Dnode::new(OS, OBJ, 4096);
     dn.allocate(TXG, ot::PLAIN_FILE_CONTENTS, DBLKSZ, ot::NONE, 0)

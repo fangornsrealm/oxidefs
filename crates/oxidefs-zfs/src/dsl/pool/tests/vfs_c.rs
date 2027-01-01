@@ -29,6 +29,51 @@ fn mount_c_dataset(mem: Arc<Mutex<Vec<u8>>>) -> (DslPool, u64, Zfs) {
     (pool, dsobj, zfs)
 }
 
+/// G-10: `zpl_mount_c` reads the dataset's **explicit** `compression`
+/// property and registers the resolved policy on the shared ARC (C
+/// `dmu_write_policy` / `os->os_compress`), so the data-plane write path
+/// compresses the dataset's blocks. An explicit `lz4` registers
+/// `ZioCompress::Lz4`; the Klara default (`on`) and an unset value register
+/// nothing (the write path's `Off` fallback — byte-for-byte unchanged).
+#[test]
+pub(super) fn zpl_mount_c_registers_the_datasets_compression_policy() {
+    use crate::compress::ZioCompress;
+    use crate::dsl::prop::DslPropValue;
+
+    // lz4 → Lz4 registered.
+    let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
+    let (mut pool, dsobj, _zfs) = mount_c_dataset(mem.clone());
+    pool.datasets
+        .get_mut(&dsobj)
+        .unwrap()
+        .props
+        .set("compression", DslPropValue::Str("lz4".into()))
+        .expect("set compression=lz4");
+    let _zfs = pool.zpl_mount_c(dsobj, TXG).expect("remount with lz4");
+    assert_eq!(
+        pool.arc().dataset_compress(dsobj),
+        Some(ZioCompress::Lz4),
+        "an explicit compression=lz4 registers Lz4 on the shared ARC"
+    );
+
+    // on (the Klara default) → nothing registered (the write path's Off
+    // fallback — the pre-G-10 behavior).
+    let mem = Arc::new(Mutex::new(vec![0u8; VDEV as usize]));
+    let (mut pool, dsobj, _zfs) = mount_c_dataset(mem.clone());
+    pool.datasets
+        .get_mut(&dsobj)
+        .unwrap()
+        .props
+        .set("compression", DslPropValue::Str("on".into()))
+        .expect("set compression=on");
+    let _zfs = pool.zpl_mount_c(dsobj, TXG).expect("remount with on");
+    assert_eq!(
+        pool.arc().dataset_compress(dsobj),
+        None,
+        "the Klara default (on) registers no policy — Off fallback"
+    );
+}
+
 /// The nine mutations round-trip on the real surface: create / write / read /
 /// mkdir / rename / link / truncate / setattr (legacy **and** SA-root
 /// branches) / unlink / rmdir, with the C error bars.

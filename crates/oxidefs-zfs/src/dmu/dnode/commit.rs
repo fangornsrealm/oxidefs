@@ -59,7 +59,19 @@ impl Dnode {
         // `mos_copies > 1` (the ditto flag), so a legacy single-copy pool —
         // including the test pools that host a *dataset* at objset 1 —
         // stays uncompressed.
-        let compress = self.write_compression(sb);
+        //
+        // G-10: a dataset's **explicit** `compression` policy (registered on
+        // the shared ARC at mount, keyed by its data-objset — C
+        // `dmu_write_policy` / `os->os_compress` set from the dataset's
+        // `ds_compress` at objset open) overrides the pool default for its
+        // non-MOS data blocks. A `None` lookup (no explicit policy) keeps the
+        // pre-G-10 behavior (non-MOS stays uncompressed), so an
+        // unregistered dataset is byte-for-byte unchanged.
+        let compress = if self.objset == crate::dmu::space::DMU_MOS_OBJSET_ID {
+            self.write_compression(sb)
+        } else {
+            arc.dataset_compress(self.objset).unwrap_or(ZioCompress::Off)
+        };
         // The dataset encryption flag (C `dmu_write_policy` + the dataset's
         // `zio_crypt` keyring): a **non-MOS level-0 (leaf) data block** is
         // encrypted iff its objset has a registered dataset key in the ARC

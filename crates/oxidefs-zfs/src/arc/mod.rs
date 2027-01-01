@@ -320,6 +320,18 @@ struct ArcInner {
     /// shares one keyring/ARC, so the registry lives here and is keyed by
     /// objset).
     crypt_keys: BTreeMap<u64, (ZioCrypt, Vec<u8>, [u8; crate::crypt::ZIO_DATA_SALT_LEN])>,
+    /// The registered per-dataset **compression** policy, keyed by the
+    /// dataset's data-objset id (`zb_objset`): `dsobj → resolved
+    /// [`ZioCompress`].
+    ///
+    /// G-10: the write path (`dnode::sync_block` → `write_compression`)
+    /// resolves a dataset's explicit `compression` property to a concrete
+    /// algorithm and consults this registry (C: `dmu_write_policy` /
+    /// `os->os_compress`, set from the dataset's `ds_compress` at objset
+    /// open). A `None` lookup means "no explicit policy" — the pre-G-10
+    /// behavior (non-MOS stays uncompressed) — so registering only an
+    /// explicit algorithm is opt-in and the default is unchanged.
+    dataset_compress: BTreeMap<u64, ZioCompress>,
 }
 
 impl ArcInner {
@@ -393,6 +405,7 @@ impl ArcCache {
                 evictions: 0,
                 cksum_salt: [0u8; 32],
                 crypt_keys: BTreeMap::new(),
+                dataset_compress: BTreeMap::new(),
             })),
         }
     }
@@ -452,6 +465,23 @@ impl ArcCache {
             .crypt_keys
             .get(&dsobj)
             .map(|(c, k, s)| (*c, k.clone(), *s))
+    }
+
+    /// Register the dataset `dsobj`'s (data-objset) **compression** policy
+    /// (G-10): the resolved algorithm the write path must use for this
+    /// dataset's non-MOS data blocks. The write path (`dnode::sync_block` →
+    /// `write_compression`) looks this up per objset, mirroring
+    /// [`Self::set_dataset_key`].
+    pub fn set_dataset_compress(&self, dsobj: u64, compress: ZioCompress) {
+        self.inner.lock().dataset_compress.insert(dsobj, compress);
+    }
+
+    /// The dataset `dsobj`'s registered compression policy, if any (G-10).
+    /// `None` means "no explicit policy" — the write path falls back to the
+    /// pre-G-10 behavior (a non-MOS block stays uncompressed).
+    #[must_use]
+    pub fn dataset_compress(&self, dsobj: u64) -> Option<ZioCompress> {
+        self.inner.lock().dataset_compress.get(&dsobj).copied()
     }
 
     /// The current cache size in bytes (C `arc_size`).
