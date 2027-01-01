@@ -26,6 +26,7 @@ the real gaps.
 | **F-2** | z2ox **C re-import** after OX import→export round-trip panics C (`metaslab_free` → `zfs_range_tree_add_impl` overlap; the box-wedge) | **FIXED by the F-7 fix (2026-12-31, `5e4c01c8`)** — same root cause (OX's uniform metaslab tiling diverging from C's draid boundary rounding). The z2ox d2 round-trip (C build → OX import→read→export → C re-import) now imports as `ONLINE draid2:4d:6c:0s`, box clean. See F-2(b) |
 | **F-3** | lifecycle harness draid1 `add_same_layout_vdev` topology counter matched only `raidz`/`mirror`, not `draid` (status output was **correct** — 2 draid tops shown; the counter got 0) | **FIXED (2026-12-30, harness only)** — counter regex now matches `draid` too. See F-3 |
 | **F-7** | C import of a pure OX-built **draid2 (parity-2)** pool PANICs C (`zfs_range_tree_add_impl` segment overlap, box-wedge) | **FIXED + DECISIVELY PROVEN (2026-12-31, `5e4c01c8`)** — OX never applied C's `vdev_draid_metaslab_init` metaslab-boundary rounding (`groupwidth << ashift`); d1's row divides the metaslab (no-op) so it was clean, d2's row does not so the boundaries diverged and C's relative space-map decode overlapped. Fix: `Geometry::draid_row` rounding, threaded through create/import/decode. Fresh OX d2 now imports into C as `ONLINE` (`draid2:4d:6c:0s`) in **both** directions, box clean. See F-7 |
+| **F-8** | **NEW 2026-12-31** — `zfs send <head>@s2 -i <head>@s1` (an incremental from one snapshot to a LATER one of the same head) refused: `not an earlier snapshot from the same fs`. Isolated in-process (userspace, ~0.06s) by the failing `engine::tests::sendrecv::snapshot_source_anchor_gates`. **ROOT-CAUSED (observed):** the two snapshots' `ds_creation_txg` are **inverted** — the FIRST-created `@s1` gets the HIGHER slot (2), the SECOND-created `@s2` the lower (1), so C's `dsl_dataset_is_before(s2, s1)` (`zfs-2.4.5/module/zfs/dsl_dataset.c:4932`: `earlier_txg >= later->ds_creation_txg → B_FALSE`) correctly refuses. OX's refusal **matches C** — the defect is the **ordering** (the head's zfsfs `next_txg` slot counter does not order the two same-head snapshots monotonically; the exact persist/re-read inversion is not yet traced). Pre-existing (fails identically on the pre-F-7 commit `a2de591f`). **NOT a test bug** — a genuine C-parity deviation (snapshot slots must strictly increase by creation order on a head). See F-8 | **OPEN (diagnosed, not yet fixed).** Fix direction: make the snapshot slot assignment monotonic across the head's snapshot chain (a later `zfs snapshot` on the same head must land at a strictly higher slot than the previous one). |
 
 The 2026-12-30 lifecycle matrix (22 cells, box 6.18.67-1-lts, fresh
 insmod→rmmod, sentinels INTACT ×117) verified:
@@ -1077,6 +1078,80 @@ the 12/03 green baseline and today), not a G-7 regression.
 > (the 5 GAP cells, skipped by the guard) pools. Fixing F-2(b)
 > flips all 6 z2ox cells at once (the multi-top guard can then be
 > retired).
+>
+> **SHARPENED 2026-12-31 (userspace in-process, `oxidefs-server` — no box, ~3s):
+> F-1 is NOT multi-topness per se — it is the *imported-C-layout* path.**
+> Two in-process tests pin this:
+> - `oxide_multitop_native_export_succeeds`: OX **create** a d2 top +
+>   `add_draid` a second same-geometry top (the OX-native multi-top pool) →
+>   `SpaPool::export` **SUCCEEDS** (no `NotSupported`). So the multi-level
+>   `assemble_data_root` / multi-top export machinery is *not* the blocker
+>   for a pool OX itself built.
+> - `oxide_multitop_imported_c_export_is_the_f1_gap`: OX **import** a
+>   C-built multi-top pool → `export` → the `NotSupported` ("operation not
+>   supported") — the F-1 symptom, reproduced in-process in ~3s (vs the
+>   box-wedging CLI path). Skips when the input image set is corrupt (a box
+>   artifact — the box was wedged when those sets were written, so the C
+>   `zpool export` labels never flushed).
+>
+> Root-cause narrowing: **OX-native multi-top export works; the defect is
+> specific to a C-built (imported) multi-top pool's export.** The
+> `assemble_data_root` `nlevels`/`DN_MAX_NBLKPTR` bail is a candidate, but
+> the *imported-C* state is what trips it (the OX-native path does not hit
+> that branch). Next step: build a *clean* C multi-top image set on a
+> healthy box and diff the imported pool's `data_offs` / metaslab state
+> against the OX-native one in-process.
+
+### F-8 — `zfs send <head>@s2 -i <head>@s1` refused: snapshot `creation_txg` inverts  *(priority: high, C-parity, NEW 2026-12-31)* — **OPEN (diagnosed in-process, not yet fixed)**
+
+> **Isolated in-process (userspace, ~0.06s — no box):** the pre-existing
+> failing test `engine::tests::sendrecv::snapshot_source_anchor_gates`
+> (`crates/oxidefs-server/src/engine/tests/sendrecv.rs:1745`) does exactly
+> this: create head `tank/data`, snapshot `@s1`, write a delta, snapshot
+> `@s2`, then `zfs send tank/data@s2 -i tank/data@s1`. The positive case
+> fails with `Other("not an earlier snapshot from the same fs")`.
+>
+> **Root cause (observed by probe, in-process):** the send's anchor check
+> (`crates/oxidefs-server/src/engine/datasets.rs:393-400`) is C-parity with
+> `dsl_dataset_is_before` (`zfs-2.4.5/module/zfs/dsl_dataset.c:4932`) — it
+> refuses when `from_snap.ds_creation_txg >= ds.ds_creation_txg`. For the
+> s1→s2 delta the stored values are **inverted**:
+>
+> ```
+> DBG anchor: from_snap(=@s1).ds_creation_txg = 2
+>             ds(=@s2).ds_creation_txg        = 1     -> 2 >= 1 → REFUSE
+> ```
+>
+> i.e. `@s1` (created **first**) carries slot **2**, `@s2` (created
+> **second**) slot **1**. So C would refuse it too — the *check* is
+> correct (C-parity); the **ordering** is the defect. The snapshot slot
+> comes from the head's zfsfs `next_txg` counter
+> (`crates/oxidefs-zfs/src/zfsfs/fs.rs:371` `next_txg_slot`, fed by
+> `crates/oxidefs-server/src/engine/datasets.rs:915`
+> `snapshot_slot` → `zfs.snapshot_txg()`), which does not order the two
+> same-head snapshots monotonically (the first snapshot's persisted counter
+> state does not survive to the second — a `zpl_mount`/`close` per snapshot,
+> and the exact persist/re-read inversion is not yet traced end-to-end).
+>
+> **Why this is a real C-parity gap, not a test bug:** in C each `zfs
+> snapshot` runs in its own (later) txg, so `s1.ds_creation_txg <
+> s2.ds_creation_txg` always holds and `dsl_dataset_is_before(s2, s1)` is
+> `B_TRUE`. OX's in-memory `next_txg` counter *does* advance in-memory
+> (probed: 1→2→3→4), so the bug is in how the slot is **persisted and
+> re-read** across the two snapshot calls, leaving the on-disk
+> `ds_creation_txg` in the wrong order.
+>
+> **Pre-existing:** fails identically on the pre-F-7 commit `a2de591f`
+> (worktree probe) — not a regression from the F-7 metaslab fix.
+>
+> **Fix direction:** make the snapshot slot strictly increasing by creation
+> order on a head — the K5 I0-A slot counter must persist so that snapshot
+> #N+1 on a head always lands at a strictly higher slot than #N. Verify:
+> `snapshot_source_anchor_gates` (the s1→s2 delta send) passes, and the
+> negative cases (later-snapshot anchor, cross-head anchor) still refuse.
+>
+> **Repro (userspace, no box):**
+> `cargo test -p oxidefs-server --lib -- engine::tests::sendrecv::snapshot_source_anchor_gates -- --nocapture`
 
 ### F-2(b) — the z2ox d2 round-trip C re-import wedge  *(the box-wedge)* — **FIXED by the F-7 fix (2026-12-31)**
 
