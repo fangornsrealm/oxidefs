@@ -25,6 +25,7 @@ the real gaps.
 | **F-1** | `opool export` of a C-built multi-top (raidz1) pool → `operation not supported` (z2ox OX-side round-trip regression: **PASS in the 12/03 baseline, FAIL on 12/30; the 12/31 `lc_single_zfs` cell passes the OX round-trip — the failure is pool-specific**) | **OPEN — defect to root-cause + fix** (reproduce via the harness `--cell=lc_raidz1_zfs`; suspected `raidz_io_start`/`draid_io_start` `NotSupported` in the data-commit path, or a mutate-gate misfire. See F-1) |
 | **F-2** | z2ox **C re-import** after OX import→export round-trip panics C (`metaslab_free` → `zfs_range_tree_add_impl` overlap; the box-wedge). Root cause (box-free): 6 MOS blocks ALLOC'd by dnode blkptrs but FREE in the on-disk space maps (obj 802 units 0xe/0x6e/0x77, obj 803 0x99/0xb3, obj 809 0x65) | **INVESTIGATED (2026-12-31)** — `dva_audit` forensic std test + raw on-disk dump committed; OX's own state is self-consistent (pure-OX pool clean) and OX's decode is faithful. Per the working principle (OpenZFS is production code — if it chokes, the *state* is wrong and it's on us to fix it), the next step is a faithful C-only control **including** the cell's corrupt→scrub→add→snapshot→clone→destroy sequence (the scrub/rebuild path is the prime suspect for the dangling state), then fix the op that leaves it. See F-2 |
 | **F-3** | lifecycle harness draid1 `add_same_layout_vdev` topology counter matched only `raidz`/`mirror`, not `draid` (status output was **correct** — 2 draid tops shown; the counter got 0) | **FIXED (2026-12-30, harness only)** — counter regex now matches `draid` too. See F-3 |
+| **F-7** | C import of a pure OX-built **draid2 (parity-2)** pool PANICs C (`zfs_range_tree_add_impl` segment overlap, box-wedge) | **FIXED + DECISIVELY PROVEN (2026-12-31, `5e4c01c8`)** — OX never applied C's `vdev_draid_metaslab_init` metaslab-boundary rounding (`groupwidth << ashift`); d1's row divides the metaslab (no-op) so it was clean, d2's row does not so the boundaries diverged and C's relative space-map decode overlapped. Fix: `Geometry::draid_row` rounding, threaded through create/import/decode. Fresh OX d2 now imports into C as `ONLINE` (`draid2:4d:6c:0s`) in **both** directions, box clean. See F-7 |
 
 The 2026-12-30 lifecycle matrix (22 cells, box 6.18.67-1-lts, fresh
 insmod→rmmod, sentinels INTACT ×117) verified:
@@ -786,7 +787,58 @@ the 12/03 green baseline and today), not a G-7 regression.
 > data intact). The wedge it DID surface is in the **ox2z** direction
 > and is a NEW, cleaner class — see **F-7**.
 
-### F-7 — C import of a pure OX-built multi-top **draid2 (parity-2)** pool panics C (box-wedge)  *(priority: high, box-killer, NEW 2026-12-31)*
+### F-7 — C import of a pure OX-built **draid2 (parity-2)** pool panics C (box-wedge)  *(priority: high, box-killer, NEW 2026-12-31)* — **FIXED + DECISIVELY PROVEN (2026-12-31, `5e4c01c8`)**
+
+> **FIXED (2026-12-31, commit `5e4c01c8`):** the real defect was neither the
+> space-map *encode* nor the multi-top/noalloc model — it was that OX's
+> metaslab tiling was **uniform** (`m << ms_shift`) and never applied C's
+> `vdev_draid_metaslab_init` (`vdev_draid.c:1648`), which rounds each
+> metaslab's start **up** to the group-width row (`groupwidth << ashift`) and
+> floors its size to a whole multiple of it (`vdev_draid_get_astart`).
+>
+> - d1 (row `4<<9 = 0x800` divides a 2 GiB metaslab) → rounding is a **no-op**
+>   → OX already matched C → **CLEAN import**.
+> - d2 (row `6<<9 = 0xC00` does **not** divide 2 GiB) → `roundup(0x80000000,
+>   0xC00) = 0x80000400` → the boundaries **shift** → OX's uniform layout
+>   diverges from C's.
+>
+> C reads a space-map entry offset off disk as **relative** to `sm_start`,
+> then `entry_offset = raw << shift + sm_start` (`space_map.c:357`), with
+> `sm_start = ms_start` computed from C's **own** geometry. OX wrote its
+> entries relative to *its* (divergent, uniform) `sm_start`. Same on-disk
+> bytes → different absolute addresses in C → `zfs_range_tree_add_impl`
+> overlap PANIC (`adding segment 8002dc00 overlapping 8002d400`, `ms_id=1`).
+> d1 is clean because its boundaries happen to coincide.
+>
+> **The checkpoint's "CAVEAT" that `roundup(0x80000000, 0xC00)` is a no-op was
+> an ARITHMETIC ERROR** — `0x80000000 % 0xC00 == 0x800 ≠ 0`. Recomputing C's
+> formula exactly reproduces `zdb`'s d2 offsets
+> (`0, 0x80000400, 0x100000800, 0x180000000, 0x200000400, ...`).
+>
+> **Fix:** `Geometry` gains `draid_row`; `Geometry::metaslab()` applies the C
+> rounding when `draid_row != 0`. New `from_geometry_row` /
+> `decode_from_array_row`; the old `from_geometry` / `decode_from_array`
+> delegate with `draid_row = 0` (all existing callers/tests unchanged).
+> `create.rs` passes `ncols<<ashift` when the top is draid; `spa/import.rs`
+> computes `draid_row` per-top from the draid config node
+> (`draid_ndata + nparity`) `<< ashift`; `croot.rs` decode path uses
+> `top.draid_row`. Plus 3 boundary regression tests pinning the exact C
+> offsets (draid2 / draid1 / non-draid).
+>
+> **DECISIVE PROOF (box-risky, run last):** a fresh OX d2 pool built with the
+> fix imports into C as `ONLINE` (`draid2:4d:6c:0s-0`, `errors: No known data
+> errors`), exports clean, box returns to `refcnt 0` + no D-state. The reverse
+> direction (C's d2 → OX import) also decodes at the exact C-aligned
+> boundaries (`0, 0x80000400, 0x100000800, 0x180000000, 0x200000400`). Both
+> directions green. Evidence: `scratch/evidence/f7_20261231/F7_FIXED_20261231.txt`
+> + `F7_DECISIVE_PROOF_20261231.txt`.
+>
+> **Harness consequence RESOLVED:** the draid2/draid3 ox2z bar no longer
+> panics C; the box-wedging guard can be lifted (task #23).
+>
+> ---
+> **SUPERSEDED hypotheses below (audit trail — the root cause is the metaslab
+> boundary divergence above, NOT any of these).**
  **DECISIVE CORRECTION (2026-12-31, single-top repro): the bug is **NOT** the multi-top/noalloc-added-top model. The decisive disambiguation:
 >
 > | pool (OX-built) | C import result |
