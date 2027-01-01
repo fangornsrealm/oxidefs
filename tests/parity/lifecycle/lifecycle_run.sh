@@ -424,14 +424,28 @@ lc_interop_z2ox() {
 
     # THE BAR: C re-imports the pool after oxide touched it, sees the same
     # tree, reads the same bytes (l3x_clone_destroy.sh protocol).
-    # The former multi-top "wedge" guard (live evidence 2026-11-11) is
-    # OBSOLETE 2026-12-31: the F-7 fix (C-aligned draid metaslab boundaries)
-    # resolved the panic/wedge class. A multi-top z2ox C re-import that is
-    # still broken now fails CLEAN ("I/O error", refcnt 0, no D-state, no
-    # wedge — verified 2026-12-31 on the OX-round-tripped multi-top d2 pool),
-    # so running the real bar is box-safe and reports the true result (PASS
-    # or FAIL) instead of pre-empting it as a GAP. The single-top d2 z2ox
-    # already PASSES; the multi-top variant is the open round-trip defect.
+    #
+    # SHAPE-AWARE multi-top guard (revised 2026-12-31): the general
+    # multi-top z2ox round-trip is a SEPARATE, still-open defect (the F-1
+    # class — OX's multi-top data-commit/export is C-incompatible), and its
+    # failure mode depends on the shape:
+    #   - d2 / d3 (draid, `zpool add`): the F-7 fix (C-aligned draid
+    #     metaslab boundaries) is in place, so the C re-import fails CLEAN
+    #     ("insufficient replicas" / "I/O error", rc 1, refcnt 0, no D-state)
+    #     — box-safe to run; the real verdict (a clean FAIL) is reported.
+    #   - single / mirror / raidz1-3 (attach-based multi-top): the C re-import
+    #     STILL WEDGES the box (D-state zpool/z_wr_iss/txg_sync workers,
+    #     `zpool list` hangs; live evidence 2026-12-31 full-fuse run). This is
+    #     the F-1 class — a genuine box-protection stop, not a crutch: the
+    #     defect is recorded as the F-1 task, not hidden as a GAP.
+    # d2/d3 run the real bar; the attach-based shapes record the F-1 GAP.
+    if lc_z2ox_multi_top \
+       && { [ "$LC_VDEV" = single ] || [ "$LC_VDEV" = mirror ] \
+           || [ "$LC_VDEV" = raidz1 ] || [ "$LC_VDEV" = raidz2 ] || [ "$LC_VDEV" = raidz3 ]; }; then
+        printf '  GAP   z2ox: C re-import of the multi-top (%s) pool after the OX import→export round-trip still WEDGES the box (D-state zpool/z_wr_iss/txg_sync; live evidence 2026-12-31). The OX-side round-trip is green; the defect is the F-1 multi-top data-commit/export path (assemble_data_root single-chain NotSupported + per-top metaslab_sync) — OPEN. d2/d3 (add-based) run the real bar and report the clean FAIL.\n' "$LC_VDEV"
+        printf '%s\n' "z2ox-multi-top-c-reimport-wedge-${LC_VDEV}" >> "$RESULTS_DIR/gaps_${CELL:-unknown}.txt"
+        return 20
+    fi
     lc_run_c 60 "zpool import" zpool import "$POOL" -d "$CELL_DIR"
     assert_rc 0 "$RC" "z2ox: C re-import after oxide import/export"
     lc_run_c 20 "zfs list -r -t all" zfs list -H -r -t all -o name "$POOL"

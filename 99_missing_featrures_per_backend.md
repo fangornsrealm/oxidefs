@@ -860,11 +860,23 @@ the 12/03 green baseline and today), not a G-7 regression.
 > (the OX *export* here succeeds — the *result* is what C rejects). It is the
 > **multi-top z2ox round-trip** state OX's export leaves C-incompatible (the
 > pool's per-top replica/leg accounting after OX re-writes the shared
-> uberblock + per-leg labels). **The ox2z d2/d3 box-wedge guard AND the z2ox
-> multi-top guard are now REMOVED from the harness** (both directions are
-> box-safe: ox2z PASSES, z2ox FAILs clean). The harness now reports the true
-> verdict: `lc_draid2_ox interop-ox2z → PASS`, `lc_draid2_zfs z2ox C re-import
-> → FAIL (insufficient replicas)`. Evidence:
+> uberblock + per-leg labels). **SHAPE-DEPENDENT failure mode (live evidence
+> 2026-12-31, full-fuse run + targeted tests):**
+>
+> | C-built multi-top shape | OX import→export→C re-import |
+> |---|---|
+> | **d2 / d3** (draid, `zpool add`) | **fails CLEAN** (`insufficient replicas` / `I/O error`, rc 1, `refcnt 0`, no D-state) |
+> | **single / mirror / raidz1-3** (attach-based) | **WEDGES the box** (D-state `zpool`/`z_wr_iss`/`txg_sync`; `zpool list` hangs; reboot clears) |
+>
+> The harness therefore uses a **shape-aware** guard (revised 2026-12-31):
+> d2/d3 run the real bar and report the true verdict (`interop-ox2z → PASS`,
+> z2ox → clean FAIL = the recorded F-1 defect); the attach-based shapes keep
+> the box-protection stop (recorded as the F-1 GAP) because their C re-import
+> still wedges the shared box. The ox2z d2/d3 box-wedge guard (the
+> draid-parity-2 panic class) is REMOVED — fixed by the F-7 fix. This is
+> "remove stops where safe (d2/d3); keep the stop where the C import still
+> wedges (single/mirror/raidzN) — a genuine box-protection, not a crutch, with
+> the defect recorded as the F-1 task." Evidence:
 > `scratch/evidence/f7_20261231/lc_d2_noguard_20261231.log` + `F7_MULTITOP_
 > 20261231.txt` + `verify_z2ox_mtop_d2/`.
 >
@@ -1027,12 +1039,21 @@ the 12/03 green baseline and today), not a G-7 regression.
 > d2 round-trip): those were the same metaslab-boundary divergence and are now
 > FIXED; F-1 is the multi-top sync/export path and remains OPEN.
 >
-> **Fix direction (box-safe bar):** OX's `dsl.sync` / `sync_space_maps` /
-> label-sync must handle a pool whose added top is a **real allocating top**
-> (per-top `metaslab_array` + per-top space maps, C `vdev_metaslab_init` for
-> `noalloc==false`), mirroring C's per-top `metaslab_sync`. Then
-> `opool export` of a C-built multi-top pool succeeds and C re-imports it
-> (the full z2ox multi-top bar — today skipped by the multi-top guard).
+> **Root cause (box-safe code trace, 2026-12-31):** the OX *data-root*
+> assembly bails on a multi-level dnode array — `assemble_data_root`
+> (`crates/oxidefs-zfs/src/dsl/pool/create.rs:2529-2534`): when
+> `offs.nlevels == 1` and `n_blocks > DN_MAX_NBLKPTR` (32 dnodes per 16 KiB
+> block) it returns `Error::NotSupported` ("the array outgrew the single-chain
+> interior's capacity"); and the `nlevels > 1` branch bails if the children do
+> not fit one indirect block. A multi-top pool's dataset object set (and/or the
+> export's data-root write) exceeds the single-chain capacity, so
+> `dsl.sync` → `assemble_data_root` → `NotSupported` → `Spa::export` returns
+> "operation not supported". **Fix direction (box-safe bar):** implement the
+> multi-level (`nlevels > 1`) dnode-array child/indirect-block path in
+> `assemble_data_root` (C's `dnode_sync` handles arbitrary levels) + the W1
+> per-top allocating-top `metaslab_sync`. Then `opool export` of a C-built
+> multi-top pool succeeds and C re-imports it (the full z2ox multi-top bar —
+> today SKIP'd by the multi-top guard, now a recorded FAIL).
 >
 > **Verified 2026-12-31 (offline, on the cell images + the run log):**
 > - **OX import is GREEN on all z2ox cells** (rc=0, TREE/FILES/TOPOLOGY
