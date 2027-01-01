@@ -787,6 +787,25 @@ the 12/03 green baseline and today), not a G-7 regression.
 > and is a NEW, cleaner class — see **F-7**.
 
 ### F-7 — C import of a pure OX-built multi-top **draid2 (parity-2)** pool panics C (box-wedge)  *(priority: high, box-killer, NEW 2026-12-31)*
+ **DECISIVE CORRECTION (2026-12-31, single-top repro): the bug is **NOT** the multi-top/noalloc-added-top model. The decisive disambiguation:
+>
+> | pool (OX-built) | C import result |
+> |---|---|
+> | **single-top draid2** (6 legs, parity-2, NO added top) | **PANIC** (box-wedge) |
+> | single-top draid1 (4 legs, parity-1) | **CLEAN** (ONLINE, `draid1:3d:4c:0s`) |
+> | multi-top draid1 / raidz1-3 / mirror / single | **CLEAN** |
+>
+> The single-top draid2 repro (no multi-top, no noalloc-added-top in play) wedges C, while the single-top draid1 control imports clean. **The bug is OX's draid parity-2 space-map encoding**: OX writes a space map (metaslab 1, ~`0x8002d400`) with a free range that C's `metaslab_sync_done` cannot reconcile — a segment overlaps an existing one. draid1 (parity-1) space maps are C-importable; draid2 (parity-2) are not.
+>
+> **The exact panic (box-safe dmesg, single-top):**
+> `PANIC: zfs: rt={spa=s2 vdev_guid=... ms_id=1 ms_allocatable}: adding segment (offset=8002dc00 size=1a00) overlapping with existing one (offset=8002d400 size=c00)` →
+> `zfs_range_tree_add_impl → zfs_range_tree_vacate →
+> metaslab_sync_done`. C is applying OX's space-map free range into its metaslab-1 free tree and a segment overlaps an existing one — OX's draid parity-2 space-map encode writes a free/alloc range set C cannot reconcile (a unit marked free that is allocated, or a malformed delta run).
+>
+> **The fix (re-directed, 2026-12-31):** the add-path/per-top theory is moot — the real defect is in OX's **draid parity-2 space-map encode** (the `MetaslabGroup` / space-map sync for a `draid nparity=2` top: the parity-column free-space accounting / the delta-run encoding of a draid space map). draid1 (parity-1) space maps are C-clean; draid2 (parity-2) are not. **Box-safe fix bar:** a C-built and an OX-built single-top draid2 pool must be byte-identical in the space-map bodies (metaslab 0..N) per leg — no C import needed to verify. Evidence: `scratch/evidence/f7_20261231/DECISIVE_20261231.txt` + `dmesg_SINGLEtop_draid2_wedge_20261231.log` + the repro pools `single/d2` (the PANIC pool) and `single/d1` (the CLEAN control) + `single/c_d2` / `single/c_d1` (C references).
+>
+> *(The earlier multi-top / noalloc-added-top paragraphs below are the SUPERSEDED theory — kept for the audit trail. The C-vs-OX added-top label diff is real but not the wedge trigger; the single-top draid2 repro isolates the actual defect.)*
+
 
 > **The repro (decisive, isolated):** `lc_draid2_ox` cell — OX creates a
 > draid2 pool (6-leg parity-2), runs the full data-plane flow, then
@@ -843,6 +862,51 @@ the 12/03 green baseline and today), not a G-7 regression.
 > | `nonallocating` | (absent) | **1** |
 >
 > OX models an added draid/raidz/mirror top as **config-only / `noalloc`** (W1 — `crates/oxidefs-zfs/src/spa/vdev.rs:204,235,274`) and lumps the WHOLE multi-top pool into a **single space map** (the `dva_audit` run on the F-7 pool: `c_space: 1 tops`, **3071 metaslabs** spanning both draid2 groups, `free=0x2ffbfed23800 alloc=0x12dc800`, 0 dangling / 0 unmodeled — OX's model is **self-consistent**). C's import model is **per-top**: each draid top is its own allocating vdev with its own `metaslab_array` (C `spa_vdev_add` initializes the added top's metaslabs, `vdev_metaslab_init` allocates them when `noalloc==false`; the added top is a **real** allocating top, NOT config-only). So when C imports the OX draid2 pool it sees TWO separate allocating tops, loads a space map for each, and the parity-2 accounting (two parity columns, `nparity=2`) overlaps OX's consolidated alloc state: C frees a DVA it expects free but OX's single space map marks ALLOC → `metaslab_check_free_impl` → `zfs_range_tree_verify_not_present` fails → `metaslab_free_concrete` PANIC.
+>
+ > **CORRECTED root cause (2026-12-31, clean C reference):** my earlier
+> "noalloc added top" framing was **wrong** — draid1's added top is ALSO
+> noalloc (metaslab_array 0) yet draid1 PASSES ox2z, and raidz2 (parity-2)
+> PASSES ox2z too. The discriminator is **draid-specific with parity ≥ 2**,
+> NOT parity-2-in-general and NOT the noalloc flag per se.
+>
+> **Clean C reference (built this session, box-safe):** C fully supports
+> `zpool add draid2` (two real `draid2:4d:6c:0s` tops, ONLINE) and makes the
+> ADDED top a **REAL allocating vdev with its OWN metaslab array** — base
+> top `metaslab_array: 256`, added top `metaslab_array: 514`, both
+> `metaslab_shift: 31`, **no** `nonallocating` flag. OX instead marks the
+> added top `noalloc` (metaslab_array 0, `nonallocating: 1`) and lumps the
+> whole pool into ONE space map. **The fix is exactly to mirror C: an added
+> draid/raidz/mirror top must be a real allocating top with its own
+> `metaslab_array` and its own space map written to its own legs' MOS** —
+> what C's `spa_vdev_add` → `vdev_metaslab_init` →
+> `metaslab_group_activate` does. C-vs-OX added-top label (the contract):
+>
+> | field | C added draid2 top (leg6) | OX added draid2 top (leg6) |
+> |---|---|---|
+> | `metaslab_array` | **514** (own, ≠ base 256) | **0** |
+> | `metaslab_shift` | **31** | **0** |
+> | `nonallocating` | (absent — real allocating top) | **1** |
+>
+ > **REFINED (clean C references for draid1/raidz2/draid2, box-safe):** the
+> C contract is uniform — **every** added top (draid1 393, raidz2 258,
+> draid2 514) is a real allocating top with its **own** `metaslab_array`
+> (distinct from the base top's), `metaslab_shift: 31`, no
+> `nonallocating`. Single-top OX draid1 AND draid2 space maps are both
+> self-consistent (`dva_audit` 0 dangling) — so OX's draid parity-2
+> accounting *itself* is not the bug. The bug is **multi-top consolidation**:
+> OX writes ONE pool-wide space map (the base top's legs) for a two-top
+> pool and marks the added top `noalloc`; C's per-top model means C loads a
+> space map per top and the consolidated-vs-per-top mismatch is what
+> trips `metaslab_free_concrete` on draid parity-≥2 (draid1 parity-1 and
+> raidz2 pass because their per-top layout doesn't overlap). The fix is
+> exactly to give the added top its own `metaslab_array` + all-free space
+> maps (mirror the C create-path special/log-top pattern,
+> `dsl/pool/create.rs:969-1011`), which OX's engine already does for class
+> tops — the add path just needs to do it for data tops (K7-4 MVP lift).
+>
+> Evidence (persistent): `scratch/evidence/f7_20261231/c_draid2/` (the C
+> reference pool, 12 legs) + `scratch/evidence/f7_20261231/fresh/` (OX
+> draid1/draid2 fresh builds).
 >
 > **Why draid1 (parity-1) passes ox2z but draid2 (parity-2) panics:** both OX added-tops are `noalloc`/single-space-map; the difference is the parity-column count. Parity-1's space accounting does not produce the overlapping free/alloc DVA that parity-2 does. The bug is the **consolidated-space-map + noalloc-added-top model for a draid parity-≥2 pool**, which is C-incompatible (C requires a per-top allocating top with its own `metaslab_array`).
 >
