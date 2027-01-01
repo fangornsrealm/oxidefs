@@ -22,7 +22,9 @@ use crate::engine::FIXED_NOW;
 use std::io::{Seek, SeekFrom, Write};
 
 /// Find the first offset of `needle` in `haystack` (a simple linear
-/// search — the legs are ≤8 MiB, so this is fast).
+/// search — the legs are 128 MiB (the `SpaPool::create_draid` minimum: a
+/// smaller leg returns `NoSpaceLeft` — the draid group-width metaslab needs
+/// ≥128 MiB of headroom), so this is still fast).
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || haystack.len() < needle.len() {
         return None;
@@ -44,7 +46,7 @@ fn make_draid_pool(root: &std::path::Path, name: &str) -> Vec<u8> {
                 .truncate(true)
                 .open(&p)
                 .expect("open leg")
-                .set_len(8 << 20)
+                .set_len(128 << 20)
                 .expect("size leg");
             p
         })
