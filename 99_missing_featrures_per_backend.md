@@ -22,7 +22,7 @@ the real gaps.
 | **G-7** | Add-on vdev **surface** (spares/logs/specials/caches in status + topology) | **DONE in code** (2026-12-30 `704534d9`: create --special/--log works on the kernel leg + status shows the sections; the real box-killer was `Spa::status()`→`feature_stats` MOS I/O = deep-kworker self-deadlock, fixed via `Spa::status_no_io`. Live end-to-end verification pending the box reboot) |
 | **G-8** | zfs-side `special=`/`log=`/`spare=` need **real block devices** | **environmental** (not an oxide defect — this box has no spare block devices) |
 | **G-9** | `make -C kernel` from cold state no-opsed the nested kbuild | **DONE** (2026-12-30: expansion-time `$(error)` guard in the `all` recipe aborted cold builds before the nested make ran; replaced with a run-time `test -f` check — cold `make -C kernel` now builds clean, rc 0, both gates green) |
-| **F-1** | `opool export` of a C-built multi-top (raidz1) pool → `operation not supported` (z2ox OX-side round-trip regression: **PASS in the 12/03 baseline, FAIL on 12/30; the 12/31 `lc_single_zfs` cell passes the OX round-trip — the failure is pool-specific**) | **OPEN — defect to root-cause + fix** (reproduce via the harness `--cell=lc_raidz1_zfs`; suspected `raidz_io_start`/`draid_io_start` `NotSupported` in the data-commit path, or a mutate-gate misfire. See F-1) |
+| **F-1** | `opool export` of a **multi-top** pool (C-built mirror + added mirror) → `operation not supported`. OX **imports** it fine (ONLINE, both tops) but the `export` data-commit path (`dsl.sync` → `Error::NotSupported`) bails. Re-confirmed box-safe 2026-12-31 on a non-draid multi-top pool (the F-7 fix is a no-op here — distinct class) | **OPEN — the multi-top data-commit/export path (W1).** OX models a non-primary top as config-only `noalloc` and lacks a multi-top `metaslab_sync`/label-sync on export (C `spa_sync` iterates every top's metaslabs). Distinct from F-7/F-2(b) (both FIXED). See F-1 |
 | **F-2** | z2ox **C re-import** after OX import→export round-trip panics C (`metaslab_free` → `zfs_range_tree_add_impl` overlap; the box-wedge) | **FIXED by the F-7 fix (2026-12-31, `5e4c01c8`)** — same root cause (OX's uniform metaslab tiling diverging from C's draid boundary rounding). The z2ox d2 round-trip (C build → OX import→read→export → C re-import) now imports as `ONLINE draid2:4d:6c:0s`, box clean. See F-2(b) |
 | **F-3** | lifecycle harness draid1 `add_same_layout_vdev` topology counter matched only `raidz`/`mirror`, not `draid` (status output was **correct** — 2 draid tops shown; the counter got 0) | **FIXED (2026-12-30, harness only)** — counter regex now matches `draid` too. See F-3 |
 | **F-7** | C import of a pure OX-built **draid2 (parity-2)** pool PANICs C (`zfs_range_tree_add_impl` segment overlap, box-wedge) | **FIXED + DECISIVELY PROVEN (2026-12-31, `5e4c01c8`)** — OX never applied C's `vdev_draid_metaslab_init` metaslab-boundary rounding (`groupwidth << ashift`); d1's row divides the metaslab (no-op) so it was clean, d2's row does not so the boundaries diverged and C's relative space-map decode overlapped. Fix: `Geometry::draid_row` rounding, threaded through create/import/decode. Fresh OX d2 now imports into C as `ONLINE` (`draid2:4d:6c:0s`) in **both** directions, box clean. See F-7 |
@@ -836,6 +836,38 @@ the 12/03 green baseline and today), not a G-7 regression.
 > **Harness consequence RESOLVED:** the draid2/draid3 ox2z bar no longer
 > panics C; the box-wedging guard can be lifted (task #23).
 >
+> **Full d2/d3 matrix (decisive box-risky C-imports, box clean before+after
+> each, 2026-12-31):**
+>
+> | shape (OX-built) | ox2z: C imports OX | z2ox: C re-imports OX round-trip |
+> |---|---|---|
+> | d2 single-top | **ONLINE `draid2:4d:6c`** ✓ | **ONLINE `draid2:4d:6c`** ✓ |
+> | d3 single-top | **ONLINE `draid3:3d:6c`** ✓ | boundaries C-aligned ✓ (import path) |
+> | d2 multi-top (2 tops) | **ONLINE `draid2:4d:6c-0/-1`** ✓ (both tops) | **clean `I/O error`** (NOT a wedge — refcnt 0, no D-state) |
+>
+> The F-7 fix generalizes to multi-top (both d2/d3 parities, both ox2z
+> directions). The multi-top z2ox C re-import is a **distinct, new defect**
+> (see below) — it now fails *clean* (no wedge, no reboot), so the
+> box-wedging guard is obsolete.
+>
+> **NEW DEFECT — MULTI-TOP z2ox round-trip (2026-12-31, box-safe + box-risky,
+> the one remaining d2/d3 interop gap):** OX imports (rc 0) and exports (rc 0)
+> a C-built **multi-top d2** pool, but C's re-import of the OX-round-tripped
+> pool fails **clean** — the harness reports `cannot import
+> 'lc_draid2_zfs': insufficient replicas` (rc 1; `refcnt 0`, no D-state, no
+> wedge, no reboot). This is **not** the F-7 boundary bug (single-top z2ox
+> PASSES + multi-top ox2z PASSES) and **not** F-1's `operation not supported`
+> (the OX *export* here succeeds — the *result* is what C rejects). It is the
+> **multi-top z2ox round-trip** state OX's export leaves C-incompatible (the
+> pool's per-top replica/leg accounting after OX re-writes the shared
+> uberblock + per-leg labels). **The ox2z d2/d3 box-wedge guard AND the z2ox
+> multi-top guard are now REMOVED from the harness** (both directions are
+> box-safe: ox2z PASSES, z2ox FAILs clean). The harness now reports the true
+> verdict: `lc_draid2_ox interop-ox2z → PASS`, `lc_draid2_zfs z2ox C re-import
+> → FAIL (insufficient replicas)`. Evidence:
+> `scratch/evidence/f7_20261231/lc_d2_noguard_20261231.log` + `F7_MULTITOP_
+> 20261231.txt` + `verify_z2ox_mtop_d2/`.
+>
 > ---
 > **SUPERSEDED hypotheses below (audit trail — the root cause is the metaslab
 > boundary divergence above, NOT any of these).**
@@ -971,8 +1003,37 @@ the 12/03 green baseline and today), not a G-7 regression.
 > run the box-wedging C import), else the box needs a reboot after the
 > cell.
 
-### F-1 — z2ox C re-import: the single open failure class  *(priority: high, the OX-side gap)*
+### F-1 — OX `export` of a **multi-top** pool → `operation not supported`  *(priority: high, the OX-side gap, DISTINCT from F-7/F-2(b))* — **OPEN, re-confirmed box-safe 2026-12-31**
 
+> **Re-confirmed box-safe 2026-12-31 (the F-7 fix does NOT touch this — the
+> repro is a non-draid multi-top mirror pool, where `draid_row` is 0 and the
+> F-7 fix is a no-op):**
+>
+> 1. C builds a multi-top pool: `zpool create r1z mirror leg0 leg1` +
+>    `zpool add r1z mirror leg2 leg3` → ONLINE, **two** `mirror` tops
+>    (`verify_f1_r1/`).
+> 2. OX `import r1z -d verify_f1_r1` → **rc 0, ONLINE, both tops visible**
+>    (the import path is fine — it reads the C-built multi-top pool).
+> 3. OX `export r1z` → **`cannot export 'r1z': operation not supported`**.
+>
+> The failure is in the **data-commit path** (`Spa::export` → `dsl.sync`),
+> which returns `Error::NotSupported` for a pool with ≥2 allocating tops
+> before the label/uberblock are published (the `spa/export.rs:49-58` guard
+> aborts on the `dsl.sync` error). This is the **W1 limitation** (OX models
+> an added / non-primary top as config-only `noalloc` and has no multi-top
+> data-commit + per-top space-map sync path on the *export* side — C's
+> `spa_sync` → `metaslab_sync` iterates **every** top's metaslabs). It is a
+> **separate, distinct defect** from F-7 (ox2z d2 boundary) and F-2(b) (z2ox
+> d2 round-trip): those were the same metaslab-boundary divergence and are now
+> FIXED; F-1 is the multi-top sync/export path and remains OPEN.
+>
+> **Fix direction (box-safe bar):** OX's `dsl.sync` / `sync_space_maps` /
+> label-sync must handle a pool whose added top is a **real allocating top**
+> (per-top `metaslab_array` + per-top space maps, C `vdev_metaslab_init` for
+> `noalloc==false`), mirroring C's per-top `metaslab_sync`. Then
+> `opool export` of a C-built multi-top pool succeeds and C re-imports it
+> (the full z2ox multi-top bar — today skipped by the multi-top guard).
+>
 > **Verified 2026-12-31 (offline, on the cell images + the run log):**
 > - **OX import is GREEN on all z2ox cells** (rc=0, TREE/FILES/TOPOLOGY
 >   fingerprint parity rc=0, `opool export` rc=0) — single, mirror,

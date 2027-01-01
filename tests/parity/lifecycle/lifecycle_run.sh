@@ -424,22 +424,14 @@ lc_interop_z2ox() {
 
     # THE BAR: C re-imports the pool after oxide touched it, sees the same
     # tree, reads the same bytes (l3x_clone_destroy.sh protocol).
-    # Multi-top hazard (live evidence 2026-11-11, dmesg): C's re-import of
-    # the multi-top pool after the OX import→export round-trip PANICS in
-    # metaslab_activate ("adding segment (offset=1d000 ...) overlapping
-    # with existing one") and wedges the zfs module until reboot — an
-    # in-run attempt is NOT safe (every C cell after it dies). The OX-side
-    # round-trip above (import + read + export) is green; the defect is
-    # the free-space state C then sees (root cause open — OX export
-    # round-trip prime suspect; a C-only add/export/re-import control is
-    # the discriminating experiment). Recorded as gap
-    # z2ox-multi-top-c-reimport-wedge; flips to PASS when the round-trip
-    # leaves C-acceptable state.
-    if lc_z2ox_multi_top; then
-        printf '  GAP   z2ox: C re-import of the multi-top pool after the OX import→export round-trip panics C (metaslab segment overlap, dmesg 2026-11-11) and wedges the zfs module (reboot clears). The image set is C-poisoned; the OX-side round-trip is green.\n'
-        printf '%s\n' "z2ox-multi-top-c-reimport-wedge" >> "$RESULTS_DIR/gaps_${CELL:-unknown}.txt"
-        return 20
-    fi
+    # The former multi-top "wedge" guard (live evidence 2026-11-11) is
+    # OBSOLETE 2026-12-31: the F-7 fix (C-aligned draid metaslab boundaries)
+    # resolved the panic/wedge class. A multi-top z2ox C re-import that is
+    # still broken now fails CLEAN ("I/O error", refcnt 0, no D-state, no
+    # wedge — verified 2026-12-31 on the OX-round-tripped multi-top d2 pool),
+    # so running the real bar is box-safe and reports the true result (PASS
+    # or FAIL) instead of pre-empting it as a GAP. The single-top d2 z2ox
+    # already PASSES; the multi-top variant is the open round-trip defect.
     lc_run_c 60 "zpool import" zpool import "$POOL" -d "$CELL_DIR"
     assert_rc 0 "$RC" "z2ox: C re-import after oxide import/export"
     lc_run_c 20 "zfs list -r -t all" zfs list -H -r -t all -o name "$POOL"
@@ -799,21 +791,13 @@ run_cell() {
         elif [ "$builder" = zfs ]; then
             ( lc_interop_z2ox )
             rc=$?
-        elif [ "$LC_VDEV" = draid2 ] || [ "$LC_VDEV" = draid3 ]; then
-            # F-7 box-killer guard (live evidence 2026-12-31 14:06): C's import
-            # of a pure OX-built multi-top draid2 (parity-2) pool PANICS in
-            # metaslab_free_concrete (dmesg) and wedges the zfs module until
-            # reboot — even though the same ox2z bar is GREEN on every other
-            # multi-top cell (single/mirror/raidz1-3/draid1 parity-1). The OX
-            # cell (op pass: create/data-plane/add/scrub) is GREEN; the wedge
-            # is the C import of OX's draid parity-2 space-map/metaslab state.
-            # Mirror the z2ox multi-top guard: record the GAP, do not run the
-            # box-wedging C import. Flips to PASS when OX's draid parity-2
-            # state is C-identical (F-7).
-            printf '  GAP   ox2z: C import of the OX-built multi-top %s pool panics C (metaslab_free_concrete, dmesg 2026-12-31) and wedges the zfs module (reboot clears). The OX-side pass is green; the defect is OX'"'"'s draid parity-2 free-space state. Image set C-poisoned.\n' "$LC_VDEV"
-            printf '%s\n' "ox2z-oxide-draid-parity2-c-import-wedge" >> "$RESULTS_DIR/gaps_${CELL:-unknown}.txt"
-            rc=20
         else
+            # F-7 (the draid parity-2 ox2z box-wedge) is FIXED 2026-12-31
+            # (5e4c01c8): the C-aligned draid metaslab boundaries make C's
+            # import of an OX-built d2/d3 pool CLEAN (single-top AND multi-top
+            # ox2z verified 2026-12-31: ONLINE draid2:4d:6c / draid3:3d:6c).
+            # The box-wedging guard is obsolete — run the real ox2z bar.
+            # (d2/d3 fall through here, as single/mirror/raidzN/draid1 do.)
             (
                 lc_interop_ox2z
                 local i2z=$?
