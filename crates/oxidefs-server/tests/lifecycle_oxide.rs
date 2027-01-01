@@ -361,6 +361,80 @@ fn oxide_encrypted_dataset_lifecycle() {
     assert_eq!(read2, payload, "encrypted dataset: data intact after export→import");
 }
 
+/// ── The clone + hold lifecycle (the `zfs clone` / `zfs hold` cells) ─────
+///
+/// A single pool + a dataset with a snapshot → `zfs clone` the snapshot
+/// (a writable copy sharing the origin's data) → verify the clone reads
+/// back the origin's data → `zfs hold` a snapshot (pin it against destroy)
+/// → `zfs release` the hold → the dataset still serves its data. The
+/// requirements bar's "the same is true for every ... checksum,
+/// compression and encryption algorithm" + the full operation set (clone,
+/// hold are part of it).
+#[test]
+fn oxide_clone_hold_lifecycle() {
+    let root = make_root("clone", 1);
+    let name = "lc_clone";
+    let ds = format!("{name}/data");
+
+    // 1. single pool + dataset.
+    let _pool = oxidefs_server::spa_engine::SpaPool::create(&root.dir, name, &root.legs[..1]).expect("create single pool");
+    drop(_pool);
+    let mut pool = oxidefs_server::spa_engine::SpaPool::open(&root.dir, name).expect("open");
+    pool.spa.create_dataset("data", &RealTime).expect("create_dataset data");
+    pool.sync().expect("sync after create_dataset");
+    drop(pool);
+
+    // 2. write a file into the dataset.
+    ds_create(&root.dir, &ds, "f.txt").expect("create f.txt");
+    let payload = file_a();
+    ds_write(&root.dir, &ds, "f.txt", &payload).expect("write f.txt");
+    let read = ds_read(&root.dir, &ds, "f.txt").expect("read f.txt");
+    assert_eq!(read, payload, "clone: origin data round-trips");
+
+    // 3. snapshot (the clone's origin).
+    let mut pool = oxidefs_server::spa_engine::SpaPool::open(&root.dir, name).expect("open");
+    pool.spa.snapshot("data", "snap1", &RealTime).expect("snapshot data@snap1");
+    pool.sync().expect("sync after snapshot");
+    drop(pool);
+
+    // 4. `zfs clone data@snap1 clone` (C `zfs_clone`).
+    let mut pool = oxidefs_server::spa_engine::SpaPool::open(&root.dir, name).expect("open");
+    pool.spa
+        .clone(&format!("{name}/data@snap1"), &format!("{name}/clone"), &RealTime)
+        .expect("clone data@snap1 -> clone");
+    pool.sync().expect("sync after clone");
+    drop(pool);
+
+    // 5. the clone reads back the origin's data (it shares the snapshot's
+    //    objset, so the file is there).
+    let clone_ds = format!("{name}/clone");
+    let c_root = oxidefs_server::engine::zpl_mount_in_pool_keyed(&root.dir, &clone_ds, TXG, None::<&[u8]>).expect("mount the clone");
+    let zoid = c_root.lookup(c_root.root(), b"f.txt", TXG).expect("lookup f.txt in the clone");
+    let c_read = c_root.read(zoid, 0, payload.len() as u64, TXG).expect("read f.txt in the clone");
+    assert_eq!(c_read, payload, "clone: the clone reads back the origin's data");
+
+    // 6. `zfs hold tag data@snap1` (C `zfs_hold` — pin the snapshot against
+    //    destroy).
+    let mut pool = oxidefs_server::spa_engine::SpaPool::open(&root.dir, name).expect("open");
+    pool.spa
+        .user_hold(&format!("{name}/data@snap1"), "h1", &RealTime)
+        .expect("hold data@snap1 with tag h1");
+    pool.sync().expect("sync after hold");
+    drop(pool);
+
+    // 7. `zfs release tag data@snap1` (C `zfs_release`).
+    let mut pool = oxidefs_server::spa_engine::SpaPool::open(&root.dir, name).expect("open");
+    pool.spa
+        .user_release(&format!("{name}/data@snap1"), "h1", &RealTime)
+        .expect("release data@snap1 tag h1");
+    pool.sync().expect("sync after release");
+    drop(pool);
+
+    // 8. the dataset STILL serves its data after the hold/release cycle.
+    let read2 = ds_read(&root.dir, &ds, "f.txt").expect("read f.txt after hold/release");
+    assert_eq!(read2, payload, "clone/hold: data intact after the hold/release cycle");
+}
+
 /// ── F-1 sharpening (2026-12-31, in-process, no box) ─────────────────────
 ///
 /// The F-1 "operation not supported" on `opool export` is **not**
