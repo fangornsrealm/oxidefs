@@ -262,6 +262,7 @@ pub(super) fn c_root_superblock_reconstructs_the_object_registry() {
             ms_shift_hint: None,
             metaslab_array: None,
             noalloc: false,
+            draid_row: 0, // non-dRAID test pools
         }],
         None,
     )
@@ -388,6 +389,7 @@ pub(super) fn import_seeds_next_id_from_holes() {
             ms_shift_hint: None,
             metaslab_array: None,
             noalloc: false,
+            draid_row: 0, // non-dRAID test pools
         }],
         None,
     )
@@ -679,6 +681,7 @@ pub(super) fn c_import_accepts_a_log_spacemap_unflushed_object() {
             ms_shift_hint: None,
             metaslab_array: None,
             noalloc: false,
+            draid_row: 0, // non-dRAID test pools
         }],
         None,
     )
@@ -1411,6 +1414,7 @@ pub(super) fn c_root_superblock_rejects_a_hole_root() {
             ms_shift_hint: None,
             metaslab_array: None,
             noalloc: false,
+            draid_row: 0, // non-dRAID test pools
         }],
         None,
     )
@@ -1451,6 +1455,7 @@ pub(super) fn c_root_superblock_rejects_a_non_meta_root() {
             ms_shift_hint: None,
             metaslab_array: None,
             noalloc: false,
+            draid_row: 0, // non-dRAID test pools
         }],
         None,
     )
@@ -1623,6 +1628,7 @@ pub(super) fn c_root_superblock_multi_interior_blocks() {
             ms_shift_hint: None,
             metaslab_array: None,
             noalloc: false,
+            draid_row: 0, // non-dRAID test pools
         }],
         None,
     )

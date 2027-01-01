@@ -289,12 +289,26 @@ impl DslPool {
         // checks never fire and every ditto copy stays PRIMARY — the sticky
         // primary absorbs all replicas into one metaslab instead of spreading
         // PRIMARY / SECONDARY / CLAIM across distinct ones (C parity).
-        let group = MetaslabGroup::from_geometry(
+        // The dRAID metaslab row width (C `vdev_draid_metaslab_init`,
+        // `vdev_draid_get_astart`): `groupwidth << ashift`, where `groupwidth
+        // = ndata + nparity` is `RaidzScale::ncols` for a dRAID top (`Some`
+        // in `RaidzScale::draid` selects the DRAID form). A non-dRAID top
+        // (`raidz` `None`) or a dRAID-1 whose row divides the metaslab size is
+        // a no-op; only a parity-≥2 dRAID whose row does not divide it shifts
+        // the boundaries (F-7 — the draid2 import panic). C applies this to
+        // *every* dRAID top regardless of parity, so we pass it whenever the
+        // top is a dRAID.
+        let draid_row = raidz
+            .as_ref()
+            .and_then(|s| s.draid.map(|_| s.ncols << s.ashift))
+            .unwrap_or(0);
+        let group = MetaslabGroup::from_geometry_row(
             Some(0), // vd: the top's vdev id (single-top pools are root child 0)
             ashift,
             metaslab_shift_for(vdev_size),
             0,         // data_start: the C asize space (C allocates from 0 up)
             vdev_size, // asize
+            draid_row,
         )?;
         // The allocator hands out space from **asize 0 up**, exactly as C does
         // (C allocates from asize 0 — its first block lands at offset 0). The

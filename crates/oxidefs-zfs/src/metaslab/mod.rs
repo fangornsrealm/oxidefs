@@ -895,6 +895,37 @@ impl MetaslabGroup {
         data_start: u64,
         asize: u64,
     ) -> OxideResult<Self> {
+        Self::build_group(vd, ashift, ms_shift, data_start, asize, 0)
+    }
+
+    /// Build an all-free metaslab group with **dRAID row-width alignment**
+    /// (C `vdev_draid_metaslab_init`): each metaslab's start is rounded up to
+    /// `groupwidth << ashift` and its size is floored to a whole multiple of
+    /// that row. `row_bytes` must be `(ndata + nparity) << ashift` for a
+    /// dRAID top; `0` is equivalent to [`Self::from_geometry`] (non-dRAID).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] if `asize` is zero or `ms_shift < ashift`.
+    pub fn from_geometry_row(
+        vd: Option<u64>,
+        ashift: u64,
+        ms_shift: u64,
+        data_start: u64,
+        asize: u64,
+        row_bytes: u64,
+    ) -> OxideResult<Self> {
+        Self::build_group(vd, ashift, ms_shift, data_start, asize, row_bytes)
+    }
+
+    fn build_group(
+        vd: Option<u64>,
+        ashift: u64,
+        ms_shift: u64,
+        data_start: u64,
+        asize: u64,
+        draid_row: u64,
+    ) -> OxideResult<Self> {
         if asize == 0 || ms_shift < ashift {
             return Err(Error::InvalidArgument);
         }
@@ -902,6 +933,7 @@ impl MetaslabGroup {
             ms_shift,
             data_start,
             asize,
+            draid_row,
         };
         let g = MetaslabGroup::new(vd);
         for m in 0..geom.ms_count() {
@@ -938,6 +970,34 @@ impl MetaslabGroup {
         array: &[u64],
         mut fetch_map: impl FnMut(u64) -> OxideResult<(SpaceMapPhys, Vec<u8>)>,
     ) -> OxideResult<Self> {
+        Self::decode_from_array_row(vd, ashift, ms_shift, data_start, asize, array, 0, fetch_map)
+    }
+
+    /// The dRAID variant of [`Self::decode_from_array`]: each metaslab's
+    /// boundaries are rounded to the dRAID group-width row (C
+    /// `vdev_draid_metaslab_init`) before its space map is decoded. The
+    /// space-map entries on disk are **relative** to the metaslab's `sm_start`
+    /// (C adds `sm_start` when loading, `space_map.c:357`), so the boundaries
+    /// must match C's exactly or C decodes them to the wrong absolute offsets
+    /// (F-7 — the draid2 overlap panic). `row_bytes` is
+    /// `(ndata + nparity) << ashift`; `0` is the non-dRAID uniform layout.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] if the geometry is invalid;
+    /// [`Error::Corrupt`] if `array.len()` does not match the geometry's
+    /// metaslab count; any error from [`SpaceMap::decode_phys`] or
+    /// `fetch_map`.
+    pub fn decode_from_array_row(
+        vd: Option<u64>,
+        ashift: u64,
+        ms_shift: u64,
+        data_start: u64,
+        asize: u64,
+        array: &[u64],
+        draid_row: u64,
+        mut fetch_map: impl FnMut(u64) -> OxideResult<(SpaceMapPhys, Vec<u8>)>,
+    ) -> OxideResult<Self> {
         if asize == 0 || ms_shift < ashift {
             return Err(Error::InvalidArgument);
         }
@@ -945,6 +1005,7 @@ impl MetaslabGroup {
             ms_shift,
             data_start,
             asize,
+            draid_row,
         };
         if (array.len() as u64) != geom.ms_count() {
             return Err(Error::Corrupt);
@@ -1679,9 +1740,24 @@ struct Geometry {
     ms_shift: u64,
     data_start: u64,
     asize: u64,
+    /// dRAID group-width row in **bytes** (`groupwidth << ashift`), `0` for a
+    /// non-dRAID top. When non-zero, each metaslab's boundaries are rounded to
+    /// this row — the C `vdev_draid_metaslab_init` contract (see
+    /// [`Self::metaslab`]).
+    draid_row: u64,
 }
 
 impl Geometry {
+    /// The C `vdev_draid_get_astart`: the next row-aligned (to `draid_row`)
+    /// offset usable as a metaslab start; a no-op for a non-dRAID top
+    /// (`draid_row == 0`).
+    fn astart(&self, raw: u64) -> u64 {
+        let row = self.draid_row;
+        if row == 0 {
+            return raw;
+        }
+        raw.div_ceil(row) * row
+    }
     /// `ms_size = 1 << ms_shift` (C `metaslab_init`).
     fn ms_size(&self) -> u64 {
         1u64 << self.ms_shift
@@ -1706,14 +1782,40 @@ impl Geometry {
         (self.asize >> self.ms_shift).max(1)
     }
 
-    /// `(start, size)` in bytes for metaslab `m` (C: `ms_start = id << ms_shift`,
-    /// clamped to the data span).
+    /// `(start, size)` in bytes for metaslab `m`.
+    ///
+    /// Non-dRAID tops (C `metaslab_init`): `ms_start = id << ms_shift`,
+    /// `ms_size = 1 << ms_shift`, clamped to the data span.
+    ///
+    /// dRAID tops additionally apply the C `vdev_draid_metaslab_init`
+    /// contract (vdev_draid.c:1648): round the metaslab's start **up** to the
+    /// group-width row (`groupwidth << ashift`) and shrink its size to a whole
+    /// multiple of that row. C's `vdev_draid_get_astart` +
+    /// `asize = ((ms_size - (astart - raw_start)) / row) * row`. The rounding
+    /// is a **no-op** for a parity-1 dRAID whose row divides the metaslab size
+    /// (e.g. a 2 GiB metaslab with row `4<<9 = 0x800`) but **shifts** the
+    /// boundaries for parity-2 (row `6<<9 = 0xC00` does not divide 2 GiB) —
+    /// exactly why OX's earlier uniform tiling imported cleanly for draid1
+    /// but made C panic on draid2 (the space-map relative offsets decoded to
+    /// overlapping absolute segments). See F-7.
     fn metaslab(&self, m: u64) -> (u64, u64) {
         let ms_size = self.ms_size();
-        let data_end = self.data_start + self.asize;
-        let start = self.data_start + m * ms_size;
-        let size = core::cmp::min(ms_size, data_end.saturating_sub(start));
-        (start, size)
+        let raw_start = self.data_start + m * ms_size;
+        if self.draid_row == 0 {
+            // Non-dRAID (C `metaslab_init`): uniform, clamped to the data span.
+            let data_end = self.data_start + self.asize;
+            let size = core::cmp::min(ms_size, data_end.saturating_sub(raw_start));
+            return (raw_start, size);
+        }
+        // dRAID (C `vdev_draid_metaslab_init`): round start up to the row and
+        // floor size to a whole multiple of the row. C does **not** clamp the
+        // dRAID metaslab size to `asize` (it uses the full `1 << ms_shift`),
+        // so we neither — the vdev `asize` is itself a whole number of rows
+        // (C `vdev_draid_open` rounds it down), so every metaslab fits.
+        let row = self.draid_row;
+        let astart = self.astart(raw_start);
+        let asize = (ms_size.saturating_sub(astart - raw_start) / row) * row;
+        (astart, asize)
     }
 }
 
@@ -1955,6 +2057,85 @@ mod tests {
             MetaslabGroup::from_geometry(None, 20, 12, DATA_START, 1 << 20),
             Err(Error::InvalidArgument)
         ));
+    }
+
+    // ── F-7: dRAID group-width metaslab alignment (C `vdev_draid_metaslab_init`) ──
+    //
+    // The dRAID metaslab boundaries must match C exactly (box-safe evidence,
+    // 2026-12-31): a C-built draid2 pool (`zdb -mm`) shows non-uniform offsets
+    // `0, 0x80000400, 0x100000800, 0x180000000, ...` while a C-built draid1 pool
+    // is uniform `0, 0x80000000, 0x100000000, ...`. The difference is the
+    // group-width row rounding: draid2 row `6<<9 = 0xC00` does not divide a 2 GiB
+    // metaslab so the start shifts up (roundup to 0x400/0x800 pattern), while
+    // draid1 row `4<<9 = 0x800` does, making it a no-op. OX previously wrote
+    // uniform boundaries for both, so C's `zpool import` of an OX draid2 pool
+    // panicked in `zfs_range_tree_add_impl` (the space-map relative offsets
+    // decoded to overlapping absolute segments).
+
+    #[test]
+    fn draid2_metaslab_boundaries_match_c() {
+        // C draid2: 4 data + 2 parity, ashift 9, ms_shift 31, asize 0x5fee000000
+        // (the real pool `s2` / `c_s2` geometry).
+        const DRAID_A_SHIFT: u64 = 9;
+        const DRAID_MS_SHIFT: u64 = 31;
+        const DRAID_ASIZE: u64 = 412014870528; // 0x5fee000000 — the real d2 pool asize
+        let row = (4u64 + 2) << DRAID_A_SHIFT; // groupwidth 6 * 512 = 0xC00
+        let mg = MetaslabGroup::from_geometry_row(None, DRAID_A_SHIFT, DRAID_MS_SHIFT, 0, DRAID_ASIZE, row).unwrap();
+        let bounds = mg.metaslab_bounds();
+        // Exactly the C zdb -mm offsets (box-safe, 2026-12-31):
+        let expected_starts: Vec<u64> = vec![
+            0x0,         // ms0
+            0x80000400,  // ms1  (roundup 0x80000000 to 0xC00 boundary = +0x400)
+            0x100000800, // ms2  (roundup 0x100000000 to 0xC00 = +0x800)
+            0x180000000, // ms3  (0x180000000 % 0xC00 == 0 → unchanged)
+            0x200000400, // ms4  (roundup 0x200000000 to 0xC00 = +0x400)
+            0x280000800, // ms5  (roundup 0x280000000 to 0xC00 = +0x800)
+            0x300000000, // ms6  (0x300000000 % 0xC00 == 0 → unchanged)
+        ];
+        for (i, exp) in expected_starts.iter().enumerate() {
+            assert_eq!(bounds[i].0, *exp, "metaslab {i} start mismatch: got {:x}, expected {:x}", bounds[i].0, exp);
+        }
+        // Sizes: C's `vdev_draid_metaslab_init` does `asize = ((1<<ms_shift - offset_in) / row) * row`.
+        // For ms1: (0x80000000 - 0x400) / 0xC00 * 0xC00 = 0x7ffff800
+        assert_eq!(bounds[1].1, 0x7ffff800, "metaslab 1 size mismatch");
+        // The row is a whole multiple of `asize` (C `vdev_draid_open` rounds
+        // asize to a whole number of rows), so every metaslab's end is within
+        // the data span.
+        for (start, size, _) in &bounds {
+            assert_eq!(size % row, 0, "metaslab size {size:#x} not a multiple of row {row:#x}");
+        }
+    }
+
+    #[test]
+    fn draid1_metaslab_boundaries_uniform() {
+        // C draid1: 3 data + 1 parity, ashift 9, ms_shift 31.
+        // Row = (3+1)<<9 = 0x800, which divides 2GiB, so the boundaries are
+        // uniform — matching C's draid1 pool (which imports cleanly).
+        const DRAID_A_SHIFT: u64 = 9;
+        const DRAID_MS_SHIFT: u64 = 31;
+        const DRAID_ASIZE: u64 = 412014870528;
+        let row = (3u64 + 1) << DRAID_A_SHIFT; // 0x800
+        let mg = MetaslabGroup::from_geometry_row(None, DRAID_A_SHIFT, DRAID_MS_SHIFT, 0, DRAID_ASIZE, row).unwrap();
+        let bounds = mg.metaslab_bounds();
+        for i in 0..bounds.len() {
+            let expected = (i as u64) << DRAID_MS_SHIFT;
+            assert_eq!(bounds[i].0, expected, "metaslab {i} start mismatch (draid1 should be uniform)");
+        }
+    }
+
+    #[test]
+    fn non_draid_metaslab_boundaries_uniform() {
+        // Non-dRAID: row_bytes = 0 → `Geometry::astart` is a no-op → uniform
+        // `m << ms_shift` boundaries (the pre-F-7 behavior, unchanged).
+        const DRAID_A_SHIFT: u64 = 9;
+        const DRAID_MS_SHIFT: u64 = 31;
+        const DRAID_ASIZE: u64 = 412014870528;
+        let mg = MetaslabGroup::from_geometry(None, DRAID_A_SHIFT, DRAID_MS_SHIFT, 0, DRAID_ASIZE).unwrap();
+        let bounds = mg.metaslab_bounds();
+        for i in 0..bounds.len() {
+            let expected = (i as u64) << DRAID_MS_SHIFT;
+            assert_eq!(bounds[i].0, expected, "metaslab {i} start mismatch (non-draid should be uniform)");
+        }
     }
 
     #[test]

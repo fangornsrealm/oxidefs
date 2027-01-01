@@ -707,13 +707,21 @@ pub(super) fn c_root_superblock(
                 );
                 #[cfg(not(feature = "no_std"))]
                 dbg_dump_c_replay(&entries, &fetched, ashift, ms_shift);
-                let group = MetaslabGroup::decode_from_array(
+                // The dRAID group-width row (C `vdev_draid_metaslab_init`):
+                // each metaslab's start is rounded up to this row and its size
+                // floored to a multiple of it. The space-map entries are
+                // relative to the metaslab's `sm_start`, so the boundaries must
+                // match C's exactly or C decodes them to the wrong absolute
+                // offsets (F-7 — the draid2 import panic). 0 for a non-dRAID
+                // top (`top.draid_row`), which is a no-op.
+                let group = MetaslabGroup::decode_from_array_row(
                     Some(top.vdev_id), // vd: matches the id this group is registered under
                     ashift,
                     ms_shift,
                     0,
                     vdev_size,
                     &entries,
+                    top.draid_row,
                     |map_obj| fetched.get(&map_obj).cloned().ok_or(Error::Corrupt),
                 )
                 .map_err(|e| {
@@ -729,12 +737,13 @@ pub(super) fn c_root_superblock(
                     .ashift_hint
                     .filter(|h| (*h).ge(&ASHIFT_MIN) && (*h).le(&ASHIFT_MAX))
                     .unwrap_or(ASHIFT_MIN);
-                let group = MetaslabGroup::from_geometry(
+                let group = MetaslabGroup::from_geometry_row(
                     Some(top.vdev_id),
                     ashift,
                     ms_shift,
                     0,
                     vdev_size,
+                    top.draid_row, // dRAID row-width alignment (F-7); 0 = no-op
                 )?;
                 let count = group.metaslab_count() as usize;
                 (group, alloc::vec![None; count])

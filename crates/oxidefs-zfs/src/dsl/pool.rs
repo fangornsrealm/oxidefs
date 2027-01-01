@@ -249,6 +249,12 @@ pub struct TopSpaceImport {
     /// top (OX Option B) is the case: it is present in the config and
     /// identity, but allocatable space belongs to the data top only.
     pub noalloc: bool,
+    /// The dRAID group-width row in bytes (`(ndata + nparity) << ashift`,
+    /// C `vdev_draid_get_astart` / `vdev_draid_metaslab_init`): 0 for a
+    /// non-dRAID top. Drives the metaslab-boundary rounding the import
+    /// must apply so the space-map relative offsets decode to the same
+    /// absolute addresses C computes from its own geometry (F-7).
+    pub draid_row: u64,
 }
 
 /// One top's import-time space state (K9 item 4, B→A write-back; the

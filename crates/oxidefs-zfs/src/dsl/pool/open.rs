@@ -128,6 +128,10 @@ impl DslPool {
                 ms_shift_hint,
                 metaslab_array,
                 noalloc: false,
+                // This one-top convenience path is used by non-dRAID tests; a
+                // dRAID top goes through `open_from_c_root_tops` (the C-import
+                // path, which carries `top.draid_row`). 0 = non-dRAID.
+                draid_row: 0,
             }],
             top_zap,
             entropy,

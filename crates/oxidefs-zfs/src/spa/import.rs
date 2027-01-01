@@ -667,6 +667,24 @@ impl Spa {
                         // double-allocation class this flag exists to
                         // prevent).
                         noalloc: t.get_u64("nonallocating").unwrap_or(0) != 0,
+                        // dRAID group-width row (C `vdev_draid_metaslab_init`):
+                        // `groupwidth << ashift` where `groupwidth = ndata +
+                        // nparity` (`draid_ndata` + the draid node's `nparity`).
+                        // 0 for a non-dRAID top. Read per-top (the pool-level
+                        // `raidz_scale` only describes the data top). Needed
+                        // so the import applies the same metaslab-boundary
+                        // rounding C applies — the space-map entries are
+                        // relative to `sm_start`, so the boundaries must match
+                        // C's exactly (F-7).
+                        draid_row: {
+                            let ashift = t.get_u64("ashift").unwrap_or(0);
+                            let ndata = t.get_u64("draid_ndata").unwrap_or(0);
+                            if ndata == 0 {
+                                0
+                            } else {
+                                (ndata + t.get_u64("nparity").unwrap_or(0)) << ashift
+                            }
+                        },
                     })
                     .collect();
                 c_tops.sort_by_key(|t| t.vdev_id);
