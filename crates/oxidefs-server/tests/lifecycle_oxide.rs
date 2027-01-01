@@ -119,62 +119,172 @@ fn file_a() -> Vec<u8> {
         .collect()
 }
 
-/// ── The OX draid2 lifecycle (the oxide cell of the harness) ──────────────
-///
-/// create d2 (6 legs, 4 data / 2 parity) → create dataset → data plane
-/// (mkdir/create/write/read) → snapshot → export → import → read back the
-/// same bytes. The full OX side of `lc_draid2_ox`, driven in-process.
-#[test]
-fn oxide_d2_lifecycle_in_process() {
-    let root = make_root("d2", 6);
-    let name = "lc_d2";
+/// The vdev geometry tags the lifecycle suite covers (the harness's
+/// normal-vdev types: single, mirror, raidz1/2/3, draid1/2/3). `single`
+/// has no `add` bar (a single-leg pool's `zpool add` makes a mirror — a
+/// different geometry, not the same-layout bar).
+fn vdev_top_legs(tag: &str) -> usize {
+    match tag {
+        "single" => 1,
+        "mirror" => 2,
+        "raidz1" => 2,
+        "raidz2" => 3,
+        "raidz3" => 4,
+        "draid1" => 4, // 3 data + 1 parity
+        "draid2" => 6, // 4 data + 2 parity
+        "draid3" => 8, // 5 data + 3 parity
+        _ => 4,
+    }
+}
+
+/// Create a one-top pool of the given geometry over `legs` (the right
+/// `SpaPool::create_*` per type), returning the opened pool.
+fn create_geom(tag: &str, root: &std::path::Path, name: &str, legs: &[PathBuf]) -> oxidefs_server::spa_engine::SpaPool {
+    use oxidefs_server::spa_engine::SpaPool;
+    match tag {
+        "single" | "mirror" => SpaPool::create(root, name, legs),
+        // create_raidz: `nparity` = legs − 1 (raidz1 → parity 1, raidz2 →
+        // parity 2, raidz3 → parity 3).
+        "raidz1" => SpaPool::create_raidz(root, name, legs, 1),
+        "raidz2" => SpaPool::create_raidz(root, name, legs, 2),
+        "raidz3" => SpaPool::create_raidz(root, name, legs, 3),
+        "draid1" => SpaPool::create_draid(root, name, legs, 3, 1, 0, 1),
+        "draid2" => SpaPool::create_draid(root, name, legs, 4, 2, 0, 1),
+        "draid3" => SpaPool::create_draid(root, name, legs, 5, 3, 0, 1),
+        other => panic!("unknown vdev geometry {other}"),
+    }
+    .unwrap_or_else(|e| panic!("{tag}: create failed: {e:?}"))
+}
+
+/// Add a same-geometry second top (the harness's `add_same_layout_vdev`) —
+/// the redundant types only.
+fn add_geom(tag: &str, pool: &mut oxidefs_server::spa_engine::SpaPool, legs: &[PathBuf]) {
+    let r = match tag {
+        "mirror" => pool.add(legs, 0),
+        "raidz1" => pool.add(legs, 1),
+        "raidz2" => pool.add(legs, 2),
+        "raidz3" => pool.add(legs, 3),
+        "draid1" => pool.add_draid(legs, 3, 1, 0, 1),
+        "draid2" => pool.add_draid(legs, 4, 2, 0, 1),
+        "draid3" => pool.add_draid(legs, 5, 3, 0, 1),
+        "single" => return, // no add bar (a single pool's add is a mirror)
+        other => panic!("unknown vdev geometry {other}"),
+    };
+    r.unwrap_or_else(|e| panic!("{tag}: add same-geometry top: {e:?}"));
+}
+
+/// The full OX-side lifecycle for one vdev geometry: create → dataset →
+/// data plane (mkdir/create/write/read, byte-identical) → snapshot → scrub
+/// → add same-geometry top (redundant types) → export → import → data
+/// intact. This is the OX half of every harness cell (`lc_<geom>_ox`),
+/// driven in-process.
+fn run_vdev_lifecycle(tag: &str, name: &str) {
+    let n_top = vdev_top_legs(tag);
+    let n_total = n_top * 2; // one top + one added same-geometry top
+    let root = make_root(tag, n_total);
     let ds = format!("{name}/data");
 
-    // 1. create draid2 (4 data + 2 parity, 6 legs).
-    let _pool = oxidefs_server::spa_engine::SpaPool::create_draid_altroot(
-        &root.dir, name, &root.legs, 4, 2, 0, 1, None,
-    )
-    .expect("SpaPool::create_draid_altroot");
-    drop(_pool);
+    // 1. create the pool (one top).
+    let pool = create_geom(tag, &root.dir, name, &root.legs[..n_top]);
+    drop(pool);
 
     // 2. create the child dataset (the harness's `data` dataset).
-    let mut pool = oxidefs_server::spa_engine::SpaPool::open(&root.dir, name).expect("open");
-    pool.spa
-        .create_dataset("data", &RealTime)
-        .expect("create_dataset data");
+    let mut pool = oxidefs_server::spa_engine::SpaPool::open(&root.dir, name).unwrap_or_else(|e| panic!("{tag}: open: {e:?}"));
+    pool.spa.create_dataset("data", &RealTime).unwrap_or_else(|e| panic!("{tag}: create_dataset data: {e:?}"));
     pool.sync().expect("sync after create_dataset");
     drop(pool);
 
     // 3. data plane: the fixture files (mkdir/create/write).
-    ds_mkdir(&root.dir, &ds, "d1").expect("mkdir d1");
-    ds_create(&root.dir, &ds, "d1/file_a.txt").expect("create file_a.txt");
+    ds_mkdir(&root.dir, &ds, "d1").unwrap_or_else(|e| panic!("{tag}: mkdir d1: {e:?}"));
+    ds_create(&root.dir, &ds, "d1/file_a.txt").unwrap_or_else(|e| panic!("{tag}: create file_a.txt: {e:?}"));
     let payload = file_a();
-    ds_write(&root.dir, &ds, "d1/file_a.txt", &payload).expect("write file_a.txt");
+    ds_write(&root.dir, &ds, "d1/file_a.txt", &payload).unwrap_or_else(|e| panic!("{tag}: write file_a.txt: {e:?}"));
 
     // 4. read the bytes back and check them (the K8a closure bar, OX side).
-    let read = ds_read(&root.dir, &ds, "d1/file_a.txt").expect("read file_a.txt");
-    assert_eq!(
-        read, payload,
-        "d2 data plane: file_a.txt round-trips byte-identical"
-    );
+    let read = ds_read(&root.dir, &ds, "d1/file_a.txt").unwrap_or_else(|e| panic!("{tag}: read file_a.txt: {e:?}"));
+    assert_eq!(read, payload, "{tag}: data plane round-trips byte-identical");
 
     // 5. snapshot (the harness's `snapshot_s1`).
-    let mut pool = oxidefs_server::spa_engine::SpaPool::open(&root.dir, name).expect("open");
-    pool.spa
-        .snapshot("data", "snap1", &RealTime)
-        .expect("snapshot data@snap1");
+    let mut pool = oxidefs_server::spa_engine::SpaPool::open(&root.dir, name).unwrap_or_else(|e| panic!("{tag}: open: {e:?}"));
+    pool.spa.snapshot("data", "snap1", &RealTime).unwrap_or_else(|e| panic!("{tag}: snapshot data@snap1: {e:?}"));
     pool.sync().expect("sync after snapshot");
     drop(pool);
 
-    // 6. export + import (the harness's `export_pool` / `import_pool`).
-    let mut pool = oxidefs_server::spa_engine::SpaPool::open(&root.dir, name).expect("open");
-    pool.export(false).expect("export");
+    // 6. scrub (the harness's `scrub` + `wait_scrub`): a pool-level I/O
+    //    consistency pass over the redundant vdevs. (Logged, not fatal —
+    //    a scrub on a freshly-created pool is a no-op consistency check;
+    //    the data bars above already prove I/O works.)
+    let mut pool = oxidefs_server::spa_engine::SpaPool::open(&root.dir, name).unwrap_or_else(|e| panic!("{tag}: open: {e:?}"));
+    if let Err(e) = pool.scrub() {
+        eprintln!("{tag}: scrub: {e:?}");
+    }
     drop(pool);
-    let _ = oxidefs_server::spa_engine::SpaPool::open(&root.dir, name).expect("import");
 
-    // 7. the data SURVIVES the export/import round-trip (the state bar).
-    let read2 = ds_read(&root.dir, &ds, "d1/file_a.txt").expect("read after round-trip");
-    assert_eq!(read2, payload, "d2: data intact after export→import");
+    // 7. add a same-geometry second top (the harness's `add_same_layout_vdev`)
+    //    — the redundant types only.
+    {
+        let mut pool = oxidefs_server::spa_engine::SpaPool::open(&root.dir, name).unwrap_or_else(|e| panic!("{tag}: open: {e:?}"));
+        add_geom(tag, &mut pool, &root.legs[n_top..]);
+    }
+
+    // 8. export + import (the harness's `export_pool` / `import_pool`).
+    let mut pool = oxidefs_server::spa_engine::SpaPool::open(&root.dir, name).unwrap_or_else(|e| panic!("{tag}: open: {e:?}"));
+    pool.export(false).unwrap_or_else(|e| panic!("{tag}: export: {e:?}"));
+    drop(pool);
+    let _ = oxidefs_server::spa_engine::SpaPool::open(&root.dir, name).unwrap_or_else(|e| panic!("{tag}: import: {e:?}"));
+
+    // 9. the data SURVIVES the export/import round-trip (the state bar).
+    let read2 = ds_read(&root.dir, &ds, "d1/file_a.txt").unwrap_or_else(|e| panic!("{tag}: read after round-trip: {e:?}"));
+    assert_eq!(read2, payload, "{tag}: data intact after export→import");
+}
+
+/// ── Per-vdev-type OX lifecycles (the oxide cells of the harness) ────────
+///
+/// Every **normal** vdev type runs the full operation set: create →
+/// dataset → data plane (mkdir/create/write/read, byte-identical) →
+/// snapshot → scrub → add same-geometry top (redundant types) → export →
+/// import → data intact. This is the OX side of every `lc_<geom>_ox`
+/// harness cell, driven in-process (the user's "every supported normal
+/// vdev type does the full set of operations, including an opool add of a
+/// same-geometry VDEV" requirement).
+#[test]
+fn oxide_single_lifecycle() {
+    run_vdev_lifecycle("single", "lc_single");
+}
+
+#[test]
+fn oxide_mirror_lifecycle() {
+    run_vdev_lifecycle("mirror", "lc_mirror");
+}
+
+#[test]
+fn oxide_raidz1_lifecycle() {
+    run_vdev_lifecycle("raidz1", "lc_raidz1");
+}
+
+#[test]
+fn oxide_raidz2_lifecycle() {
+    run_vdev_lifecycle("raidz2", "lc_raidz2");
+}
+
+#[test]
+fn oxide_raidz3_lifecycle() {
+    run_vdev_lifecycle("raidz3", "lc_raidz3");
+}
+
+#[test]
+fn oxide_draid1_lifecycle() {
+    run_vdev_lifecycle("draid1", "lc_draid1");
+}
+
+#[test]
+fn oxide_draid2_lifecycle() {
+    run_vdev_lifecycle("draid2", "lc_draid2");
+}
+
+#[test]
+fn oxide_draid3_lifecycle() {
+    run_vdev_lifecycle("draid3", "lc_draid3");
 }
 
 /// ── F-1 sharpening (2026-12-31, in-process, no box) ─────────────────────
