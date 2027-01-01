@@ -1127,26 +1127,46 @@ the 12/03 green baseline and today), not a G-7 regression.
 > **second**) slot **1**. So C would refuse it too — the *check* is
 > correct (C-parity); the **ordering** is the defect.
 >
-> **CORRECTED (2026-12-31, deeper probe):** the slot **counter is
-> monotonic and fine** — `snapshot_slot` returns s1→**slot 2**, s2→**slot
-> 4** (probed at `crates/oxidefs-server/src/engine/datasets.rs:915`
-> `snapshot_slot`; the counter at `crates/oxidefs-zfs/src/zfsfs/fs.rs:371`
-> `next_txg_slot` advances correctly: 1→2→3→4). The defect is **not** the
-> counter: it is that the **allocated slot is not what ends up in the
-> snapshot's stored / readback `ds_creation_txg`** — s2's allocated slot is
-> 4, but its readback at the send is 1. Two suspects (not yet resolved):
-> (a) `DslPool::snapshot`'s OLD vs NEW layout path — `snapshot_old`
-> (`crates/oxidefs-zfs/src/dsl/pool/snaps.rs:138`) does NOT set
-> `snap.ds.ds_creation_txg` (only `DslDataset::new(...txg...)`'s
-> `creation_txg` default + the chain fields), while `snapshot_new`
-> (`snaps.rs:193`) sets it to `crtxg` — if the OLD path is taken, the
-> record's `ds_creation_txg` is left at `DslDataset::new`'s default (which
-> may be the fallback `txg`, not the allocated slot); (b) the `dataset_by_name`
-> readback at send (`datasets.rs:382-401`) reading a stale/disk copy rather
-> than the in-memory record. **Fix direction:** ensure the snapshot's stored
-> `ds_creation_txg` is the allocated (monotonic) slot on BOTH layout paths,
-> and that the send's anchor check reads the in-memory value. Verify:
-> `snapshot_source_anchor_gates` (the s1→s2 delta send) passes.
+> **DEFINITIVE ROOT CAUSE (2026-12-31, traced to the exact line — each
+> step verified in process, ~0.06s, no box):**
+> 1. **Layout is `Old`** — `snapshot_old`
+>    (`crates/oxidefs-zfs/src/dsl/pool/snaps.rs:138`), probed at the
+>    `DslPool::snapshot` dispatcher (`snaps.rs:86`).
+> 2. **The slot counter is monotonic** — s1→slot 2, s2→slot 4 (the
+>    zfsfs `next_txg_slot` counter at
+>    `crates/oxidefs-zfs/src/zfsfs/fs.rs:371` advances 1→2→3→4: the
+>    base write, s1, the delta write, s2).
+> 3. **SMOKING GUN** — `DslDataset::new` (`crates/oxidefs-zfs/src/dsl/
+>    dataset.rs:201`) receives `creation_txg=4` for s2 but stores
+>    **`1`**: `ds.ds_creation_txg = ondisk_txg(4)` = **1**, because
+>    `ondisk_txg` (`dataset.rs:170`) maps `TXG_INITIAL` → `1`:
+>    ```
+>    pub const TXG_INITIAL: u64 = 4;   // crates/oxidefs-core (C spa_create
+>    // sets the pool's first txg to 4; on-disk it is encoded as 1)
+>    pub fn ondisk_txg(inmem: u64) -> u64 {
+>        if inmem == crate::txg::TXG_INITIAL { 1 } else { inmem }
+>    }
+>    ```
+>    So s2's slot is **4** (`= TXG_INITIAL`), and `ondisk_txg(4)` collapses
+>    it to **1** — *below* s1's `2` → the creation order is **inverted** →
+>    `dsl_dataset_is_before(s2, s1)` (C `zfs-2.4.5/module/zfs/
+>    dsl_dataset.c:4932`: `earlier_txg=2 >= later->1` → `B_FALSE`) correctly
+>    refuses the s1→s2 delta.
+>
+> **The defect:** the zfsfs snapshot slot counter uses the same txg domain
+> as the pool's first txg (`TXG_INITIAL`=4), and `ondisk_txg` remaps that
+> value to 1 — so any snapshot whose slot lands on 4 is stored *before*
+> the earlier ones, inverting the chain. **Fix direction:** the snapshot
+> slot allocation (and the blocks it births) must live in a txg domain that
+> does not collide with `TXG_INITIAL` — e.g. the slot counter's base for
+> per-dataset snapshot slots should start at a value that maps cleanly
+> through `ondisk_txg` (avoid 4), so a later snapshot on a head always
+> stores a strictly higher `ds_creation_txg` than the previous one.
+> Verify: `snapshot_source_anchor_gates` (the s1→s2 delta send) passes and
+> the negative cases (later-snapshot anchor, cross-head anchor) still
+> refuse; re-run the zfsfs layout tests (the slot counter is also the COW
+> birth gate — a domain shift must keep `write_data`'s
+> `birth_word[1] <= snap_txg` classification correct).
 >
 > **Why this is a real C-parity gap, not a test bug:** in C each `zfs
 > snapshot` runs in its own (later) txg, so `s1.ds_creation_txg <
