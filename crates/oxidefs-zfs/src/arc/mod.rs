@@ -1082,7 +1082,27 @@ impl ArcCache {
         // cached buffer is now the canonical in-memory copy. `final_bp`
         // carries the resolved `psize` / `compress` / `cksum` (boxed: the
         // caller-side sret would be another 216 B on the hot path).
-        let final_bp = Box::new(z.bp());
+        let mut final_bp = Box::new(z.bp());
+        // G-11 (multi-top / special·log pools): the `TopRouter` dispatch
+        // helper `localize_top` rewrites `blk_dva[0].vdev` to `0` in place
+        // on the ZIO (so the top-local sub-executor sees its own top as
+        // index 0). That clobber is a *dispatch* detail — the routing was
+        // already captured by `top_for` BEFORE the rewrite, so the bytes
+        // land on the correct top. But `final_bp = z.bp()` would adopt the
+        // CLOBBERED vdev: a block physically written to the special/log
+        // top (pool-level vdev ≥ 1) would be persisted as `vdev = 0` with
+        // that top's local offset, and the next read would look for it on
+        // the data top → unreadable (the `ls`/`stat` ENOENT on a special
+        // pool, task #39). Restore ONLY the pool-level `vdev` the caller
+        // allocated (the sole field `localize_top` touches) — leaving the
+        // pipeline-resolved `asize`/`offset`/`gang` and the resolved
+        // psize/compress/cksum (incl. the encrypted MAC) exactly as
+        // `z.bp()` set them.
+        for (i, dv) in final_bp.blk_dva.iter_mut().enumerate() {
+            if !bp.blk_dva[i].is_empty() {
+                dv.vdev = bp.blk_dva[i].vdev;
+            }
+        }
         self.commit(zb, ZioBuf::from_vec(data.to_vec()), &final_bp);
         Ok(final_bp)
     }
