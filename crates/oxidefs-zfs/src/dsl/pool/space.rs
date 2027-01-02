@@ -24,6 +24,20 @@ impl DslPool {
         Some(g.allocated_runs())
     }
 
+    /// Exclude top `vdev` from the pool's **normal-class** allocation rotor,
+    /// keeping its group present (routable / freeable). C
+    /// `spa_preferred_class` (`spa_misc.c:2138-2180`) keeps a `Special` / `Log`
+    /// top in its *own* metaslab class, out of the normal class, so the pool's
+    /// own MOS / dataset blocks are not allocated onto it — the G-11 Bug 2
+    /// cross-top replica spread (a single top-agnostic rotor triplicated a
+    /// block's replicas across the data and special tops, double-allocating).
+    /// No-op when the pool has no C-model allocator or no such top.
+    pub fn exclude_from_rotor(&self, vdev: u64) {
+        if let Some(space) = &self.sb.c_space {
+            space.clear_rotor(vdev);
+        }
+    }
+
     /// The pool's used space (C `dsl_pool_space_used`): the bytes held by
     /// objects. A C-model pool (`c_space` set) is its space map's allocated
     /// space — the allocator uses the full `asize`, from 0 up, so there is no

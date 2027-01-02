@@ -876,6 +876,27 @@ impl Spa {
                             v.alloc_bias = b;
                         }
                     }
+                    // G-11 Bug 2: a Special / Log top is C's *own* metaslab
+                    // class (spa_preferred_class), not the pool's normal class —
+                    // so the pool's own MOS / dataset blocks are not allocated
+                    // onto it. The C-root open path installed its group in the
+                    // general rotor (c_root_superblock → set_c_space_multi),
+                    // which triplicated OX's own blocks *across* the data and
+                    // special tops (the cross-top spread → double allocation →
+                    // BadChecksum on the special / log data plane). Keep the
+                    // group present (so a block C placed on the special top is
+                    // still routable / freeable — the F-1 C-import stays green)
+                    // but pull it out of the normal-class rotor. The bias is
+                    // resolved by guid here (C vdev.c:3888); the top's vdev id
+                    // (the DVA vdev the rotor stamps) comes from the import's
+                    // per-top candidate that owns this guid.
+                    if !matches!(b, AllocBias::None) {
+                        if let Some(c) = candidates.iter().find(|c| c.get_u64("guid") == Some(guid)) {
+                            if let Some(id) = c.get_u64("id") {
+                                dsl.exclude_from_rotor(id);
+                            }
+                        }
+                    }
                 }
             }
         }

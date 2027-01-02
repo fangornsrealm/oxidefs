@@ -303,8 +303,16 @@ pub struct SpaSpace {
 struct SpaSpaceInner {
     /// The per-top groups, sorted by vdev id (= the top's 0-based child index
     /// in the root, C `spa.c:9189`; *not* the OX vdev-table index, which is
-    /// `vdevs[id + 1]` since the root is index 0).
-    groups: Vec<(u64, Arc<crate::metaslab::MetaslabGroup>)>,
+    /// `vdevs[id + 1]` since the root is index 0). `in_rotor` marks the tops
+    /// that are part of the pool's **normal-class** allocation rotor (C
+    /// `spa_preferred_class`, `spa_misc.c:2138-2180`): a `Special` / `Log`
+    /// top belongs to its *own* metaslab class and is **not** in the normal
+    /// class, so its group stays present (for routing / freeing a block C
+    /// placed there — the F-1 C-import stays green) but is excluded from the
+    /// alloc walk (G-11 Bug 2 — the special top was in the rotor and OX's own
+    /// MOS/dataset blocks were triplicated *across* the data and special tops,
+    /// double-allocating; C keeps a block's replicas within one class).
+    groups: Vec<(u64, Arc<crate::metaslab::MetaslabGroup>, bool)>,
     /// The rotor (C `mca_rotor`): index into `groups` for the next alloc walk.
     rotor: usize,
 }
@@ -315,19 +323,36 @@ impl SpaSpace {
     /// ([`DmuSuperblock::set_c_space`]) wraps the pool's single group here.
     pub fn new_single(vdev: u64, group: Arc<crate::metaslab::MetaslabGroup>) -> Arc<Self> {
         let mut groups = alloc::vec::Vec::with_capacity(1);
-        groups.push((vdev, group));
+        groups.push((vdev, group, true)); // a single top is a normal-class top
         Arc::new(Self {
             inner: Mutex::new(SpaSpaceInner { groups, rotor: 0 }),
         })
     }
 
     /// Add a top's group (inserted in vdev-id order) so it enters the rotor —
-    /// the `zpool add`'d top becomes allocatable. Phase 4 wires this in; the
-    /// method exists now for the API shape.
-    pub fn add_group(&self, vdev: u64, group: Arc<crate::metaslab::MetaslabGroup>) {
+    /// the `zpool add`'d top becomes allocatable. `in_rotor == false` adds a
+    /// group that is present (routable / freeable) but excluded from the
+    /// normal-class alloc walk (a `Special` / `Log` top — C
+    /// `spa_preferred_class`).
+    pub fn add_group(
+        &self,
+        vdev: u64,
+        group: Arc<crate::metaslab::MetaslabGroup>,
+        in_rotor: bool,
+    ) {
         let mut st = self.inner.lock();
-        let pos = st.groups.partition_point(|&(id, _)| id < vdev);
-        st.groups.insert(pos, (vdev, group));
+        let pos = st.groups.partition_point(|(id, _, _)| *id < vdev);
+        st.groups.insert(pos, (vdev, group, in_rotor));
+    }
+
+    /// Mark `vdev`'s group as **not** in the normal-class allocation rotor (a
+    /// `Special` / `Log` top: present for routing / freeing, excluded from
+    /// alloc — C `spa_preferred_class` keeps it in its own metaslab class).
+    pub fn clear_rotor(&self, vdev: u64) {
+        let mut st = self.inner.lock();
+        if let Some((_, _, r)) = st.groups.iter_mut().find(|(id, _, _)| *id == vdev) {
+            *r = false;
+        }
     }
 
     /// Remove a top's group (it exits the rotor and the space accounting) —
@@ -338,7 +363,7 @@ impl SpaSpace {
     pub fn remove_group(&self, vdev: u64) -> bool {
         let mut st = self.inner.lock();
         let before = st.groups.len();
-        st.groups.retain(|&(id, _)| id != vdev);
+        st.groups.retain(|(id, _, _)| *id != vdev);
         if st.groups.len() != before {
             st.rotor = st.rotor % st.groups.len().max(1);
             true
@@ -361,8 +386,8 @@ impl SpaSpace {
             .lock()
             .groups
             .iter()
-            .find(|&&(id, _)| id == vdev)
-            .map(|(_, g)| Arc::clone(g))
+            .find(|(id, _, _)| *id == vdev)
+            .map(|(_, g, _)| Arc::clone(g))
     }
 
     /// The first (lowest vdev id) group — the single group a phase-1 single-top
@@ -370,7 +395,7 @@ impl SpaSpace {
     /// accounting that predate per-top routing).
     #[must_use]
     pub fn first(&self) -> Option<Arc<crate::metaslab::MetaslabGroup>> {
-        self.inner.lock().groups.first().map(|(_, g)| Arc::clone(g))
+        self.inner.lock().groups.first().map(|(_, g, _)| Arc::clone(g))
     }
 
     /// The free space across all tops (C: pool free = Σ tops' free).
@@ -380,7 +405,7 @@ impl SpaSpace {
             .lock()
             .groups
             .iter()
-            .map(|(_, g)| g.free_space())
+            .map(|(_, g, _)| g.free_space())
             .sum()
     }
 
@@ -391,7 +416,7 @@ impl SpaSpace {
             .lock()
             .groups
             .iter()
-            .map(|(_, g)| g.alloc_space())
+            .map(|(_, g, _)| g.alloc_space())
             .sum()
     }
 
@@ -400,7 +425,7 @@ impl SpaSpace {
     #[must_use]
     pub fn charged_bytes(&self, asize: u64) -> u64 {
         match self.inner.lock().groups.first() {
-            Some((_, g)) => g.charged_bytes(asize),
+            Some((_, g, _)) => g.charged_bytes(asize),
             None => asize,
         }
     }
@@ -409,20 +434,38 @@ impl SpaSpace {
     /// `metaslab_alloc` class walk), returning `(vdev, offset)` for the top that
     /// satisfied it. `None` when no top has a contiguous free region of that
     /// size.
+    /// The rotor-eligible groups in vdev-id order (those in the pool's
+    /// normal-class rotor — `in_rotor == true`). A `Special` / `Log` top's
+    /// group is present (for routing / freeing) but **not** in this set: C's
+    /// `spa_preferred_class` keeps it in its own metaslab class, so the pool's
+    /// own MOS/dataset (normal-class) blocks must never allocate onto it.
+    #[must_use]
+    fn rotor_groups(st: &SpaSpaceInner) -> alloc::vec::Vec<(usize, u64)> {
+        let mut out = alloc::vec::Vec::new();
+        for (i, &(id, _, in_rotor)) in st.groups.iter().enumerate() {
+            if in_rotor {
+                out.push((i, id));
+            }
+        }
+        out
+    }
+
     pub fn alloc(&self, asize: u64) -> Option<(u64, u64)> {
         let mut st = self.inner.lock();
-        let n = st.groups.len();
+        // The rotor spans the rotor-eligible groups (the normal class); a
+        // special / log top is present but excluded (G-11 Bug 2).
+        let rg = Self::rotor_groups(&st);
+        let n = rg.len();
         if n == 0 {
             return None;
         }
-        // Walk starting at the rotor; on success advance the rotor past the
-        // group that served it (C `mca_rotor`), wrapping.
+        // Walk starting at the rotor (index into `rg`); on success advance the
+        // rotor past the group that served it (C `mca_rotor`), wrapping.
         for step in 0..n {
-            let idx = (st.rotor + step) % n;
-            let vdev = st.groups[idx].0;
-            let off = st.groups[idx].1.alloc(asize);
+            let (gi, vdev) = rg[(st.rotor % n + step) % n];
+            let off = st.groups[gi].1.alloc(asize);
             if let Some(off) = off {
-                st.rotor = (idx + 1) % n;
+                st.rotor = (st.rotor % n + 1) % n;
                 return Some((vdev, off));
             }
         }
@@ -448,23 +491,27 @@ impl SpaSpace {
         allocator: u32,
     ) -> Option<(u64, u64)> {
         let mut st = self.inner.lock();
-        let n = st.groups.len();
+        // The rotor-eligible groups (the normal class). A special / log top is
+        // present for routing/free but never an alloc target — C keeps a block's
+        // ditto replicas within one class, so spreading them onto the special
+        // top (the old cross-top spread) is the G-11 Bug 2 double-allocation.
+        let rg = Self::rotor_groups(&st);
+        let n = rg.len();
         if n == 0 {
             return None;
         }
         let start = match prior_dvas.last() {
-            Some(&(prev, _)) => match st.groups.iter().position(|&(id, _)| id == prev) {
+            Some(&(prev, _)) => match rg.iter().position(|&(i, id)| id == prev) {
                 Some(p) => (p + 1) % n, // C `mg_next`
-                None => st.rotor,
+                None => st.rotor % n,
             },
-            None => st.rotor,
+            None => st.rotor % n,
         };
         for step in 0..n {
-            let idx = (start + step) % n;
-            let vdev = st.groups[idx].0;
-            let off = st.groups[idx].1.alloc_dva(asize, prior_dvas, allocator);
+            let (gi, vdev) = rg[(start + step) % n];
+            let off = st.groups[gi].1.alloc_dva(asize, prior_dvas, allocator);
             if let Some(off) = off {
-                st.rotor = (idx + 1) % n;
+                st.rotor = (st.rotor % n + 1) % n;
                 return Some((vdev, off));
             }
         }
@@ -486,8 +533,8 @@ impl SpaSpace {
         let group = st
             .groups
             .iter()
-            .find(|&&(id, _)| id == vdev)
-            .map(|(_, g)| g)
+            .find(|(id, _, _)| *id == vdev)
+            .map(|(_, g, _)| g)
             .ok_or_else(|| Error::Corrupt)?;
         match group.free(offset, size) {
             Ok(()) => Ok(()),
@@ -809,22 +856,34 @@ impl DmuSuperblock {
     /// rotor, and a ditto replica naming **any** top is freed / allocated on
     /// that top (the single-group [`Self::set_c_space`] could only model vdev 0).
     ///
-    /// `groups` is `(vdev id, group)` in any order (sorted by vdev id on
-    /// install so the rotor is deterministic). A single-top pool is the
-    /// one-entry case (byte-identical to [`Self::set_c_space`]). An empty list
-    /// is a no-op (no C-model allocator — a legacy pool).
-    pub fn set_c_space_multi(&mut self, groups: Vec<(u64, Arc<crate::metaslab::MetaslabGroup>)>) {
+    /// `groups` is `(vdev id, group, in_rotor)` in any order (sorted by vdev id
+    /// on install so the rotor is deterministic). `in_rotor` marks a top that is
+    /// part of the pool's **normal-class** allocation rotor (C
+    /// `spa_preferred_class`): a `Special` / `Log` top's group is present (so a
+    /// block C placed there is still routable / freeable — the F-1 C-import
+    /// stays green) but **not** in the rotor, so the pool's own MOS/dataset
+    /// blocks are not allocated onto it (G-11 Bug 2 — the cross-top replica
+    /// spread double-allocated). A single-top pool is the one-entry case
+    /// (byte-identical to [`Self::set_c_space`]). An empty list is a no-op (no
+    /// C-model allocator — a legacy pool).
+    pub fn set_c_space_multi(
+        &mut self,
+        groups: Vec<(u64, Arc<crate::metaslab::MetaslabGroup>, bool)>,
+    ) {
         if groups.is_empty() {
             return;
         }
         let mut groups = groups;
         // Vdev ids are unique — total order, unstable avoids the stable path's
         // 4K stack scratch (kernel 16 KiB task stack).
-        groups.sort_unstable_by_key(|(id, _)| *id);
-        let (first_id, first) = groups.remove(0);
+        groups.sort_unstable_by_key(|(id, _, _)| *id);
+        let (first_id, first, first_rotor) = groups.remove(0);
         let space = SpaSpace::new_single(first_id, first);
-        for (id, g) in groups {
-            space.add_group(id, g);
+        if !first_rotor {
+            space.clear_rotor(first_id);
+        }
+        for (id, g, rotor) in groups {
+            space.add_group(id, g, rotor);
         }
         self.c_space = Some(space);
     }

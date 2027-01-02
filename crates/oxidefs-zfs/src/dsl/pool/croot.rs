@@ -950,7 +950,7 @@ pub(super) fn c_root_superblock(
     // distinguishable from the sentinel and unit 0 is an ordinary allocable
     // unit — C's space map may legitimately leave it free (the O9 D2 pool)
     // and OX may legitimately allocate it.
-    sb.set_c_space_multi(groups);
+    sb.set_c_space_multi(groups.into_iter().map(|(id,g)|(id,g,true)).collect());
     Ok((Box::new(sb), top_space_maps, log_sm_objs))
 }
 
